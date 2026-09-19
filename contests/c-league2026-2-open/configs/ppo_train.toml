@@ -8,7 +8,7 @@ seed_stride = 1
 device = "cuda"
 compile = true
 artifact_dir = "contests/c-league2026-2-open/artifacts/ppo"
-checkpoint_interval_updates = 40
+checkpoint_interval_updates = 80
 optimizer = "modula"
 
 [ppo]
@@ -28,8 +28,8 @@ proximal_ewma_com = 256.0
 enabled = true
 project = "ahcrl-meta-c_league2026_2_open"
 name = "c_league2026_2_open-ppo-ewma-com256"
-tags = ["c_league2026_2_open", "ppo-ewma", "ewma"]
+tags = ["c_league2026_2_open", "ppo-ewma", "ewma", "modula"]
 
 [model]
-channels = 128
-blocks = 4
+channels = 64
+blocks = 2
