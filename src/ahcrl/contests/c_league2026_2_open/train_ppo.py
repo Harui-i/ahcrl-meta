@@ -171,10 +171,20 @@ def collect_rollout(
     with torch.inference_mode():
         next_target, next_occupied, _ = _model_observations(obs, device)
         next_value = model.value_predictions(next_target, next_occupied).float().cpu()  # type: ignore[attr-defined]
-        values = model.value_predictions(
-            stored["target"].flatten(0, 1).to(device),
-            stored["occupied"].flatten(0, 1).to(device),
-        )  # type: ignore[attr-defined]
+        flat_target = stored["target"].flatten(0, 1)
+        flat_occupied = stored["occupied"].flatten(0, 1)
+        value_batch_size = max(int(args.minibatch_size), 1)
+        value_chunks: list[torch.Tensor] = []
+        for start in range(0, flat_target.shape[0], value_batch_size):
+            value_chunks.append(
+                model.value_predictions(  # type: ignore[attr-defined]
+                    flat_target[start : start + value_batch_size].to(device),
+                    flat_occupied[start : start + value_batch_size].to(device),
+                )
+                .float()
+                .cpu()
+            )
+        values = torch.cat(value_chunks)
     stored["values"] = values.float().cpu().reshape(args.rollout_steps, args.num_envs)
     rewards = stored["rewards"]
     scaled_rewards = scaler.scale(rewards) if scaler is not None else rewards
