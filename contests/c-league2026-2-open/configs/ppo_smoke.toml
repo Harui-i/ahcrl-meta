@@ -9,6 +9,7 @@ device = "cpu"
 compile = false
 artifact_dir = "contests/c-league2026-2-open/artifacts/ppo"
 checkpoint_interval_updates = 1
+optimizer = "modula"
 
 [ppo]
 lr = 0.3

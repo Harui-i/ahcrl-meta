@@ -9,6 +9,7 @@ device = "cuda"
 compile = true
 artifact_dir = "contests/c-league2026-2-open/artifacts/ppo"
 checkpoint_interval_updates = 40
+optimizer = "modula"
 
 [ppo]
 lr = 0.3

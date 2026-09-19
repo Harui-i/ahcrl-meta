@@ -34,6 +34,7 @@ CONFIG_DEFAULTS = {
     "wandb_tags": [],
     "model_channels": 1,
     "model_blocks": 1,
+    "optimizer": "adamw",
 }
 
 
