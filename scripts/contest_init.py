@@ -19,21 +19,26 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def normalize_contest(value: str) -> tuple[str, str]:
-    match = re.fullmatch(r"(?:ahc[-_]?)?(\d{1,3})", value.strip().lower())
-    if match is None:
-        raise ValueError(f"invalid contest name: {value!r}; use e.g. ahc068")
+    normalized = value.strip().lower()
+    match = re.fullmatch(r"(?:ahc[-_]?)?(\d{1,3})", normalized)
+    if match is not None:
+        number_text = f"{int(match.group(1)):03d}"
+        return f"ahc{number_text}", f"ahc-{number_text}"
 
-    number = int(match.group(1))
-    if not 0 <= number <= 999:
-        raise ValueError(f"contest number must be between 0 and 999: {number}")
+    if re.fullmatch(r"[a-z][a-z0-9-]*", normalized) is None:
+        raise ValueError(f"invalid contest name: {value!r}; use e.g. ahc068 or c-league2026-2-open")
+    return normalized.replace("-", "_"), normalized
 
-    number_text = f"{number:03d}"
-    return f"ahc{number_text}", f"ahc-{number_text}"
+
+def rust_type_stem(slug: str) -> str:
+    """Return a PascalCase Rust identifier based on a normalized contest slug."""
+    return "".join(part[:1].upper() + part[1:] for part in slug.split("_"))
 
 
 def render(template: str, *, slug: str, directory: str) -> str:
-    factory_name = f"Ahc{slug.removeprefix('ahc')}Factory"
-    env_name = f"Ahc{slug.removeprefix('ahc')}Env"
+    type_stem = rust_type_stem(slug)
+    factory_name = f"{type_stem}Factory"
+    env_name = f"{type_stem}Env"
     return (
         template.replace("__SLUG__", slug)
         .replace("__DIRECTORY__", directory)
@@ -278,7 +283,9 @@ impl ContestEnv for __ENV__ {
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("contest", help="contest name, for example ahc068 or ahc-068")
+    parser.add_argument(
+        "contest", help="AtCoder contest ID, for example ahc068 or c-league2026-2-open"
+    )
     parser.add_argument(
         "--tools-url",
         default=None,
