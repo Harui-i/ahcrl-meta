@@ -39,7 +39,10 @@ git diff --no-index /dev/null contests/ahc-063/tools/src/rl_bridge.rs
 
 ```bash
 PYTHONPATH=src uv run python3 -m ahcrl.contests.c_league2026_2_open.train_ppo \
-  --config contests/c-league2026-2-open/configs/ppo_smoke.toml
+  --config contests/c-league2026-2-open/configs/ppo_smoke.toml \
+  --wandb-project ahcrl-meta-c-league2026-2 \
+  --wandb-name c-league2026-2-smoke \
+  --wandb-mode online
 ```
 
 チェックポイントは `contests/c-league2026-2-open/artifacts/ppo/` に保存される。
