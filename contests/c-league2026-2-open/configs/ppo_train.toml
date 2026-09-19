@@ -11,7 +11,7 @@ artifact_dir = "contests/c-league2026-2-open/artifacts/ppo"
 checkpoint_interval_updates = 40
 
 [ppo]
-lr = 0.0003
+lr = 0.3
 gamma = 0.99
 gae_lambda = 0.95
 clip = 0.2

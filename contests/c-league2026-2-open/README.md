@@ -30,3 +30,16 @@ AHC063 の実例では、公式toolsからのソース差分はこの bridge と
 git diff --no-index contests/ahc-063/eval/ahc063/tools/src/lib.rs contests/ahc-063/tools/src/lib.rs
 git diff --no-index /dev/null contests/ahc-063/tools/src/rl_bridge.rs
 ```
+
+## PPO-EWMA smoke training
+
+`src/ahcrl/contests/c_league2026_2_open/` に、公式simulatorへ接続した
+120-action環境とModula対応Actor-Criticを実装している。smoke設定は
+`lr = 0.3`、`optimizer = "modula"`、`proximal_ewma = true` である。
+
+```bash
+PYTHONPATH=src uv run python3 -m ahcrl.contests.c_league2026_2_open.train_ppo \
+  --config contests/c-league2026-2-open/configs/ppo_smoke.toml
+```
+
+チェックポイントは `contests/c-league2026-2-open/artifacts/ppo/` に保存される。

@@ -1,3 +1,6 @@
-"""コンテスト固有の観測エンコーダ。"""
+"""C-League A の固定shape観測定義。"""
 
-# TODO: Rust・Python・提出用 C++ で共有する観測レイアウトを定義する。
+BOARD_SIZE = 30
+ACTION_COUNT = 4 * BOARD_SIZE
+
+OBSERVATION_KEYS = ("target", "occupied", "action_mask")
