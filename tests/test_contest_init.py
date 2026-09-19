@@ -31,6 +31,7 @@ CONFIG_DEFAULTS = {
     "wandb_enabled": False,
     "wandb_project": "project",
     "wandb_name": None,
+    "wandb_mode": "online",
     "wandb_tags": [],
     "model_channels": 1,
     "model_blocks": 1,

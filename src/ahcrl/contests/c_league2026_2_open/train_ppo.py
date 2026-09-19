@@ -80,7 +80,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "wandb_project": "ahcrl-meta-c_league2026_2_open",
     "wandb_entity": None,
     "wandb_name": None,
-    "wandb_mode": "offline",
+    "wandb_mode": "online",
     "wandb_tags": [],
 }
 RUNTIME_KEYS = {"run_dir", "resume_dir"}
@@ -343,6 +343,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--wandb", dest="wandb_enabled", action="store_true", default=argparse.SUPPRESS
     )
+    parser.add_argument(
+        "--no-wandb",
+        "--no-wandb-enabled",
+        dest="wandb_enabled",
+        action="store_false",
+        default=argparse.SUPPRESS,
+    )
+    parser.add_argument("--wandb-project", default=argparse.SUPPRESS)
+    parser.add_argument("--wandb-entity", default=argparse.SUPPRESS)
+    parser.add_argument("--wandb-name", default=argparse.SUPPRESS)
+    parser.add_argument(
+        "--wandb-mode",
+        choices=("online", "offline", "disabled"),
+        default=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--wandb-tag",
+        dest="wandb_tags",
+        action="append",
+        default=argparse.SUPPRESS,
+    )
     cli = vars(parser.parse_args(argv))
     config_path = cli.pop("config", None)
     resume_dir = cli.pop("resume_dir", None)
@@ -351,10 +372,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         cli_values=cli,
         config_path=config_path,
         resume_dir=resume_dir,
-        allowed_resume_override_keys={"total_steps", "lr", "epochs"},
+        allowed_resume_override_keys={
+            "total_steps",
+            "lr",
+            "epochs",
+            "wandb_enabled",
+            "wandb_project",
+            "wandb_entity",
+            "wandb_name",
+            "wandb_mode",
+            "wandb_tags",
+        },
         path_keys=("artifact_dir",),
     )
     config["resume_dir"] = resume_dir
+    if config["checkpoint_interval_updates"] <= 0:
+        raise ValueError("checkpoint_interval_updates must be positive")
+    if config["minibatch_size"] <= 0:
+        raise ValueError("minibatch_size must be positive")
     return argparse.Namespace(**config)
 
 
@@ -428,18 +463,22 @@ def main() -> None:
             )
             global_step += args.num_envs * args.rollout_steps
             update += 1
-            checkpoint = save_training_checkpoint(
-                args.run_dir,
-                model=raw_model,
-                optimizer=optimizer,
-                config=saved_config,
-                progress=TrainingProgress(global_step=global_step, update=update),
-                extras={
-                    "master_weights": master.state_dict(),
-                    "proximal_policy_ewma": None if proximal is None else proximal.state_dict(),
-                    "reward_scaler": None if scaler is None else scaler.state_dict(),
-                },
-            )
+            checkpoint = None
+            if update % args.checkpoint_interval_updates == 0 or global_step >= args.total_steps:
+                checkpoint = save_training_checkpoint(
+                    args.run_dir,
+                    model=raw_model,
+                    optimizer=optimizer,
+                    config=saved_config,
+                    progress=TrainingProgress(global_step=global_step, update=update),
+                    extras={
+                        "master_weights": master.state_dict(),
+                        "proximal_policy_ewma": (
+                            None if proximal is None else proximal.state_dict()
+                        ),
+                        "reward_scaler": None if scaler is None else scaler.state_dict(),
+                    },
+                )
             metrics = build_standard_ppo_metrics(
                 update=update,
                 global_step=global_step,
