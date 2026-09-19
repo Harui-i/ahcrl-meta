@@ -34,7 +34,7 @@ git diff --no-index /dev/null contests/ahc-063/tools/src/rl_bridge.rs
 ## PPO-EWMA smoke training
 
 `src/ahcrl/contests/c_league2026_2_open/` に、公式simulatorへ接続した
-120-action環境とModula対応Actor-Criticを実装している。smoke設定は
+121-action（120個の投入操作＋終了）環境とModula対応Actor-Criticを実装している。smoke設定は
 `lr = 0.3`、`optimizer = "modula"`、`proximal_ewma = true` である。
 
 ```bash

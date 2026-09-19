@@ -3,7 +3,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 const N: usize = 30;
-const ACTION_COUNT: usize = 4 * N;
+const DIRECTION_ACTION_COUNT: usize = 4 * N;
+const TERMINATE_ACTION: u32 = DIRECTION_ACTION_COUNT as u32;
+const ACTION_COUNT: usize = DIRECTION_ACTION_COUNT + 1;
 const MAX_STEPS: usize = N * N;
 
 /// Python に提供するコンテスト固有環境の factory。
@@ -72,8 +74,8 @@ impl CLeague20262OpenEnv {
 
     fn operation(action: u32) -> Result<tools::Operation, String> {
         let action = usize::try_from(action).map_err(|_| "action is out of range".to_owned())?;
-        if action >= ACTION_COUNT {
-            return Err(format!("action must be less than {ACTION_COUNT}"));
+        if action >= DIRECTION_ACTION_COUNT {
+            return Err(format!("action must be less than {DIRECTION_ACTION_COUNT}"));
         }
         Ok(tools::Operation {
             d: action / N,
@@ -92,7 +94,7 @@ impl CLeague20262OpenEnv {
     }
 
     fn has_legal_action(&self) -> bool {
-        (0..ACTION_COUNT).any(|action| {
+        (0..DIRECTION_ACTION_COUNT).any(|action| {
             Self::operation(action as u32)
                 .map(|operation| self.entrance_empty(operation))
                 .unwrap_or(false)
@@ -115,6 +117,9 @@ impl CLeague20262OpenEnv {
 
 impl ContestEnv for CLeague20262OpenEnv {
     fn validate_action(&self, action: u32) -> Result<(), String> {
+        if action == TERMINATE_ACTION {
+            return Ok(());
+        }
         let operation = Self::operation(action)?;
         if !self.entrance_empty(operation) {
             return Err("the selected entrance is occupied".to_owned());
@@ -133,6 +138,13 @@ impl ContestEnv for CLeague20262OpenEnv {
     fn step(&mut self, action: u32) -> Result<StepOutcome, String> {
         self.validate_action(action)?;
         let before = self.state.score(&self.input);
+        if action == TERMINATE_ACTION {
+            return Ok(StepOutcome {
+                reward: 0.0,
+                done: true,
+                score: before,
+            });
+        }
         self.state.apply(Self::operation(action)?)?;
         self.steps += 1;
         let score = self.state.score(&self.input);
@@ -151,6 +163,9 @@ impl ContestEnv for CLeague20262OpenEnv {
             }
             "action_mask" => Self::write_u8(
                 (0..ACTION_COUNT).map(|action| {
+                    if action as u32 == TERMINATE_ACTION {
+                        return true;
+                    }
                     Self::operation(action as u32)
                         .map(|operation| self.entrance_empty(operation))
                         .unwrap_or(false)
@@ -163,5 +178,28 @@ impl ContestEnv for CLeague20262OpenEnv {
 
     fn write_metric(&self, name: &str, _destination: &mut [u8]) -> Result<(), String> {
         Err(format!("unknown metric: {name}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminate_action_finishes_without_changing_score() {
+        let mut env = CLeague20262OpenEnv::from_seed(0, &Default::default()).unwrap();
+        let initial_score = env.initial_outcome().score;
+        let outcome = env.step(TERMINATE_ACTION).unwrap();
+        assert!(outcome.done);
+        assert_eq!(outcome.reward, 0.0);
+        assert_eq!(outcome.score, initial_score);
+    }
+
+    #[test]
+    fn terminate_action_is_always_masked_in() {
+        let env = CLeague20262OpenEnv::from_seed(0, &Default::default()).unwrap();
+        let mut mask = vec![0_u8; ACTION_COUNT];
+        env.write_observation("action_mask", &mut mask).unwrap();
+        assert_eq!(mask[TERMINATE_ACTION as usize], 1);
     }
 }

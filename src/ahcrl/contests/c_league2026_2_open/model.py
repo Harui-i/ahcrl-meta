@@ -18,7 +18,7 @@ from ahcrl.nn.modula import (
     validate_modula_graph,
 )
 
-from .encoder import ACTION_COUNT, BOARD_SIZE
+from .encoder import ACTION_COUNT, ACTION_FEATURE_COUNT, BOARD_SIZE
 
 
 def _board_encoder(channels: int) -> ModularSequential:
@@ -37,16 +37,16 @@ class PolicyNetwork(nn.Module):
             raise ValueError("model_blocks must be positive")
         self.encoder = _board_encoder(channels)
         self.head = ModularSequential(
-            ModularLinear(channels + 2, channels * 2),
+            ModularLinear(channels + ACTION_FEATURE_COUNT, channels * 2),
             UnitGELU(),
             ModularReadoutLinear(channels * 2, 1, bias=False),
         )
+        action_ids = torch.arange(ACTION_COUNT, dtype=torch.long)
+        terminate = (action_ids == ACTION_COUNT - 1).float()
+        direction = (action_ids // BOARD_SIZE).clamp(max=3).float() / 3.0
+        line = (action_ids % BOARD_SIZE).float() / (BOARD_SIZE - 1)
         action_features = torch.stack(
-            (
-                torch.arange(ACTION_COUNT, dtype=torch.float32) // BOARD_SIZE / 3.0,
-                torch.arange(ACTION_COUNT, dtype=torch.float32) % BOARD_SIZE / (BOARD_SIZE - 1),
-            ),
-            dim=-1,
+            (direction * (1.0 - terminate), line * (1.0 - terminate), terminate), dim=-1
         )
         self.register_buffer("action_features", action_features)
 
