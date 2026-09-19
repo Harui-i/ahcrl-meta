@@ -1,18 +1,23 @@
-use ahcrl_env_core::{ContestEnv, EnvFactory, EnvSpec, StepOutcome};
+use ahcrl_env_core::{ContestEnv, DType, EnvFactory, EnvSpec, StepOutcome, TensorSpec};
 use serde::Deserialize;
 use serde_json::Value;
+
+const N: usize = 30;
+const ACTION_COUNT: usize = 4 * N;
+const MAX_STEPS: usize = N * N;
 
 /// Python に提供するコンテスト固有環境の factory。
 pub struct CLeague20262OpenFactory {
     config: CLeague20262OpenEnvConfig,
 }
 
-/// 1問の環境。公式 simulator の状態をここに保持する。
+/// 1問の環境。状態遷移と採点は公式 tools の型をそのまま使う。
 pub struct CLeague20262OpenEnv {
-    _seed: u64,
+    input: tools::Input,
+    state: tools::State,
+    steps: usize,
 }
 
-/// Python 側から渡すコンテスト固有設定。
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CLeague20262OpenEnvConfig {}
@@ -21,14 +26,32 @@ impl EnvFactory for CLeague20262OpenFactory {
     type Env = CLeague20262OpenEnv;
 
     fn from_config(config: Value) -> Result<Self, String> {
-        // TODO: 設定項目を追加したら、ここで deserialize と検証を行う。
         let config = serde_json::from_value(config).map_err(|error| error.to_string())?;
         Ok(Self { config })
     }
 
     fn spec(&self) -> EnvSpec {
-        // TODO: Python と共有する observation / metric の TensorSpec を返す。
-        panic!("TODO: コンテスト環境の仕様を定義する")
+        EnvSpec {
+            protocol_version: ahcrl_env_core::PROTOCOL_VERSION,
+            observations: vec![
+                TensorSpec {
+                    name: "target".to_owned(),
+                    dtype: DType::U8,
+                    shape: vec![N, N],
+                },
+                TensorSpec {
+                    name: "occupied".to_owned(),
+                    dtype: DType::U8,
+                    shape: vec![N, N],
+                },
+                TensorSpec {
+                    name: "action_mask".to_owned(),
+                    dtype: DType::U8,
+                    shape: vec![ACTION_COUNT],
+                },
+            ],
+            metrics: Vec::new(),
+        }
     }
 
     fn create(&self, seed: u64) -> Result<Self::Env, String> {
@@ -37,35 +60,108 @@ impl EnvFactory for CLeague20262OpenFactory {
 }
 
 impl CLeague20262OpenEnv {
-    /// seed から公式入力を生成して1問の環境を作る。
     pub fn from_seed(seed: u64, _config: &CLeague20262OpenEnvConfig) -> Result<Self, String> {
-        // TODO: `tools::gen(seed)` と公式 simulator の `new` を呼び、状態を初期化する。
-        Ok(Self { _seed: seed })
+        let input = tools::generate(seed, &tools::GenOption::default());
+        let state = tools::State::new(&input);
+        Ok(Self {
+            input,
+            state,
+            steps: 0,
+        })
+    }
+
+    fn operation(action: u32) -> Result<tools::Operation, String> {
+        let action = usize::try_from(action).map_err(|_| "action is out of range".to_owned())?;
+        if action >= ACTION_COUNT {
+            return Err(format!("action must be less than {ACTION_COUNT}"));
+        }
+        Ok(tools::Operation {
+            d: action / N,
+            k: action % N,
+        })
+    }
+
+    fn entrance_empty(&self, operation: tools::Operation) -> bool {
+        match operation.d {
+            0 => !self.state.occupied[operation.k][0],
+            1 => !self.state.occupied[operation.k][N - 1],
+            2 => !self.state.occupied[0][operation.k],
+            3 => !self.state.occupied[N - 1][operation.k],
+            _ => false,
+        }
+    }
+
+    fn has_legal_action(&self) -> bool {
+        (0..ACTION_COUNT).any(|action| {
+            Self::operation(action as u32)
+                .map(|operation| self.entrance_empty(operation))
+                .unwrap_or(false)
+        })
+    }
+
+    fn write_u8(values: impl Iterator<Item = bool>, destination: &mut [u8]) -> Result<(), String> {
+        let values: Vec<u8> = values.map(u8::from).collect();
+        if destination.len() != values.len() {
+            return Err(format!(
+                "expected {} bytes, got {}",
+                values.len(),
+                destination.len()
+            ));
+        }
+        destination.copy_from_slice(&values);
+        Ok(())
     }
 }
 
 impl ContestEnv for CLeague20262OpenEnv {
-    fn validate_action(&self, _action: u32) -> Result<(), String> {
-        Err("TODO: コンテストの action を検証する".to_owned())
+    fn validate_action(&self, action: u32) -> Result<(), String> {
+        let operation = Self::operation(action)?;
+        if !self.entrance_empty(operation) {
+            return Err("the selected entrance is occupied".to_owned());
+        }
+        Ok(())
     }
 
     fn initial_outcome(&self) -> StepOutcome {
         StepOutcome {
             reward: 0.0,
             done: false,
-            score: 0,
+            score: self.state.score(&self.input),
         }
     }
 
-    fn step(&mut self, _action: u32) -> Result<StepOutcome, String> {
-        Err("TODO: 公式 simulator を1ターン進める".to_owned())
+    fn step(&mut self, action: u32) -> Result<StepOutcome, String> {
+        self.validate_action(action)?;
+        let before = self.state.score(&self.input);
+        self.state.apply(Self::operation(action)?)?;
+        self.steps += 1;
+        let score = self.state.score(&self.input);
+        Ok(StepOutcome {
+            reward: (score - before) as f32,
+            done: self.steps >= MAX_STEPS || !self.has_legal_action(),
+            score,
+        })
     }
 
-    fn write_observation(&self, _name: &str, _destination: &mut [u8]) -> Result<(), String> {
-        Err("TODO: 観測 tensor を書き込む".to_owned())
+    fn write_observation(&self, name: &str, destination: &mut [u8]) -> Result<(), String> {
+        match name {
+            "target" => Self::write_u8(self.input.target.iter().flatten().copied(), destination),
+            "occupied" => {
+                Self::write_u8(self.state.occupied.iter().flatten().copied(), destination)
+            }
+            "action_mask" => Self::write_u8(
+                (0..ACTION_COUNT).map(|action| {
+                    Self::operation(action as u32)
+                        .map(|operation| self.entrance_empty(operation))
+                        .unwrap_or(false)
+                }),
+                destination,
+            ),
+            _ => Err(format!("unknown observation: {name}")),
+        }
     }
 
-    fn write_metric(&self, _name: &str, _destination: &mut [u8]) -> Result<(), String> {
-        Err("TODO: metric tensor を書き込む".to_owned())
+    fn write_metric(&self, name: &str, _destination: &mut [u8]) -> Result<(), String> {
+        Err(format!("unknown metric: {name}"))
     }
 }
