@@ -7,7 +7,7 @@ from typing import cast
 import torch
 from torch import nn
 
-from ahcrl.nn.fusion_blocks import UnitGELU
+from ahcrl.nn.fusion_blocks import SequenceStack, UnitGELU
 from ahcrl.nn.modula import (
     ModulaGraphNode,
     ModularEmbedding,
@@ -23,25 +23,35 @@ from .encoder import ACTION_COUNT, BOARD_SIZE
 
 BOARD_EMBEDDING_DIM = 8
 ACTION_EMBEDDING_DIM = 8
+LINE_ACTION_COUNT = 4 * BOARD_SIZE
+TERMINATE_ACTION_TYPE = 4
+LINE_SEQUENCE_BLOCKS = 1
 
 
 class _BoardEncoder(nn.Module):
-    """Embed binary board fields before processing them with a ConvNeXt trunk."""
+    """Embed binary board fields and absolute coordinates with a ConvNeXt trunk."""
 
     def __init__(self, channels: int, blocks: int) -> None:
         super().__init__()
         self.target_embedding = ModularEmbedding(2, BOARD_EMBEDDING_DIM)
         self.occupied_embedding = ModularEmbedding(2, BOARD_EMBEDDING_DIM)
         self.trunk = make_trunk(
-            in_channels=BOARD_EMBEDDING_DIM * 2,
+            in_channels=BOARD_EMBEDDING_DIM * 2 + 2,
             channels=channels,
             blocks=blocks,
         )
+        coordinate = torch.linspace(-1.0, 1.0, BOARD_SIZE)
+        row, column = torch.meshgrid(coordinate, coordinate, indexing="ij")
+        self.register_buffer("board_coordinates", torch.stack((row, column)).unsqueeze(0))
 
     def forward(self, target: torch.Tensor, occupied: torch.Tensor) -> torch.Tensor:
         target_features = self.target_embedding(target.long()).permute(0, 3, 1, 2)
         occupied_features = self.occupied_embedding(occupied.long()).permute(0, 3, 1, 2)
-        return self.trunk(torch.cat((target_features, occupied_features), dim=1))
+        board_coordinates = cast(torch.Tensor, self.board_coordinates)
+        coordinates = board_coordinates.to(dtype=target_features.dtype).expand(
+            target_features.shape[0], -1, -1, -1
+        )
+        return self.trunk(torch.cat((target_features, occupied_features, coordinates), dim=1))
 
 
 class PolicyNetwork(nn.Module):
@@ -50,36 +60,70 @@ class PolicyNetwork(nn.Module):
         if blocks < 1:
             raise ValueError("model_blocks must be positive")
         self.encoder = _BoardEncoder(channels, blocks)
-        self.direction_embedding = ModularEmbedding(4, ACTION_EMBEDDING_DIM)
-        self.terminate_embedding = ModularEmbedding(2, ACTION_EMBEDDING_DIM)
+        self.line_position_embedding = ModularEmbedding(BOARD_SIZE, channels)
+        self.line_encoder = SequenceStack(channels, LINE_SEQUENCE_BLOCKS)
+        self.action_type_embedding = ModularEmbedding(
+            TERMINATE_ACTION_TYPE + 1, ACTION_EMBEDDING_DIM
+        )
         self.head = ModularSequential(
-            ModularLinear(channels + ACTION_EMBEDDING_DIM * 2 + 1, channels * 2),
+            ModularLinear(channels * 3 + ACTION_EMBEDDING_DIM, channels * 2),
             UnitGELU(),
             ModularReadoutLinear(channels * 2, 1, bias=False),
         )
-        action_ids = torch.arange(ACTION_COUNT, dtype=torch.long)
-        self.register_buffer("action_directions", (action_ids // BOARD_SIZE).clamp(max=3))
-        self.register_buffer("action_terminates", action_ids == ACTION_COUNT - 1)
-        self.register_buffer("action_lines", (action_ids % BOARD_SIZE).float() / (BOARD_SIZE - 1))
+        self.register_buffer("line_positions", torch.arange(BOARD_SIZE, dtype=torch.long))
+        self.register_buffer(
+            "action_types",
+            torch.cat(
+                (
+                    torch.arange(4, dtype=torch.long).repeat_interleave(BOARD_SIZE),
+                    torch.tensor((TERMINATE_ACTION_TYPE,), dtype=torch.long),
+                )
+            ),
+        )
+
+    @staticmethod
+    def _extract_action_lines(features: torch.Tensor) -> torch.Tensor:
+        """Return all regular actions' lines in their entrance-to-depth order.
+
+        The result is ordered by the Rust environment's action mapping:
+        left rows, right rows, top columns, and bottom columns.
+        """
+        left = features.permute(0, 2, 3, 1)
+        right = left.flip(dims=(2,))
+        top = features.permute(0, 3, 2, 1)
+        bottom = top.flip(dims=(2,))
+        return torch.cat((left, right, top, bottom), dim=1)
 
     def forward(self, target: torch.Tensor, occupied: torch.Tensor) -> torch.Tensor:
-        features = self.encoder(target, occupied).mean(dim=(-2, -1))
-        action_directions = cast(torch.Tensor, self.action_directions)
-        action_terminates = cast(torch.Tensor, self.action_terminates)
-        action_lines = cast(torch.Tensor, self.action_lines)
-        directions = self.direction_embedding(action_directions)[None].expand(
-            features.shape[0], -1, -1
+        spatial_features = self.encoder(target, occupied)
+        global_features = spatial_features.mean(dim=(-2, -1))
+        lines = self._extract_action_lines(spatial_features)
+        line_positions = cast(torch.Tensor, self.line_positions)
+        lines = lines + self.line_position_embedding(line_positions)[None, None]
+        encoded_lines = self.line_encoder(
+            lines.flatten(0, 1),
+            torch.ones(
+                lines.shape[0] * LINE_ACTION_COUNT,
+                BOARD_SIZE,
+                dtype=torch.bool,
+                device=lines.device,
+            ),
         )
-        terminates = self.terminate_embedding(action_terminates.long())[None].expand(
-            features.shape[0], -1, -1
+        line_features = torch.cat(
+            (encoded_lines.mean(dim=1), encoded_lines.amax(dim=1)), dim=-1
+        ).unflatten(0, (global_features.shape[0], LINE_ACTION_COUNT))
+        termination_line_features = global_features.new_zeros(
+            global_features.shape[0], 1, global_features.shape[1] * 2
         )
-        lines = action_lines.to(device=features.device, dtype=features.dtype)[None, :, None]
+        action_line_features = torch.cat((line_features, termination_line_features), dim=1)
+        action_types = cast(torch.Tensor, self.action_types)
         inputs = torch.cat(
             (
-                features[:, None, :].expand(-1, ACTION_COUNT, -1),
-                directions,
-                terminates,
-                lines.expand(features.shape[0], -1, -1),
+                global_features[:, None, :].expand(-1, ACTION_COUNT, -1),
+                action_line_features,
+                self.action_type_embedding(action_types)[None].expand(
+                    global_features.shape[0], -1, -1
+                ),
             ),
             dim=-1,
         )
