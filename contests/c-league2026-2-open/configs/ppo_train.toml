@@ -32,5 +32,5 @@ name = "c_league2026_2_open-ppo-ewma-com256"
 tags = ["c_league2026_2_open", "ppo-ewma", "ewma", "modula"]
 
 [model]
-channels = 64
+channels = 32
 blocks = 2
