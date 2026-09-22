@@ -7,6 +7,7 @@ seed_start = 0
 seed_stride = 1
 device = "cuda"
 compile = true
+amp_bf16 = true
 artifact_dir = "contests/c-league2026-2-open/artifacts/ppo"
 checkpoint_interval_updates = 80
 optimizer = "modula"

@@ -53,6 +53,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "seed_stride": 1,
     "device": "cpu",
     "compile": False,
+    "amp_bf16": True,
     "lr": 0.3,
     "optimizer": "modula",
     "weight_decay": 0.0,
@@ -105,6 +106,15 @@ def _tensor(array: np.ndarray, device: torch.device, *, mask: bool = False) -> t
     return result.float()
 
 
+def _bf16_autocast(args: argparse.Namespace, device: torch.device) -> torch.autocast:
+    """Return CUDA bf16 autocast, while keeping CPU smoke runs in FP32."""
+    return torch.autocast(
+        device_type=device.type,
+        dtype=torch.bfloat16,
+        enabled=args.amp_bf16 and device.type == "cuda",
+    )
+
+
 def _model_observations(
     obs: dict[str, np.ndarray], device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -145,7 +155,7 @@ def collect_rollout(
     buffer.reset()
     for step in range(args.rollout_steps):
         target, occupied, mask = _model_observations(obs, device)
-        with torch.inference_mode():
+        with torch.inference_mode(), _bf16_autocast(args, device):
             logits = model.policy_logits(target, occupied)  # type: ignore[attr-defined]
             dist = Categorical(logits=logits.float().masked_fill(~mask, -1e9))
             action = dist.sample()
@@ -168,7 +178,7 @@ def collect_rollout(
             next_seed_start += args.num_envs * args.seed_stride
 
     stored = buffer.as_dict()
-    with torch.inference_mode():
+    with torch.inference_mode(), _bf16_autocast(args, device):
         next_target, next_occupied, _ = _model_observations(obs, device)
         next_value = model.value_predictions(next_target, next_occupied).float().cpu()  # type: ignore[attr-defined]
         flat_target = stored["target"].flatten(0, 1)
@@ -250,17 +260,20 @@ def update_model(
         permutation = torch.randperm(target.shape[0], device=device)
         for start in range(0, target.shape[0], args.minibatch_size):
             index = permutation[start : start + args.minibatch_size]
-            logits, value = model(target[index], occupied[index])
+            with _bf16_autocast(args, device):
+                logits, value = model(target[index], occupied[index])
+                proximal_logits = None
+                if proximal is not None:
+                    with torch.inference_mode():
+                        proximal_logits = proximal.model(target[index], occupied[index])
             dist = Categorical(logits=logits.float().masked_fill(~masks[index], -1e9))
             new_logprob = dist.log_prob(actions[index])
             proximal_logprob = None
-            if proximal is not None:
-                with torch.inference_mode():
-                    proximal_logits = proximal.model(target[index], occupied[index])
-                    proximal_dist = Categorical(
-                        logits=proximal_logits.float().masked_fill(~masks[index], -1e9)
-                    )
-                    proximal_logprob = proximal_dist.log_prob(actions[index])
+            if proximal_logits is not None:
+                proximal_dist = Categorical(
+                    logits=proximal_logits.float().masked_fill(~masks[index], -1e9)
+                )
+                proximal_logprob = proximal_dist.log_prob(actions[index])
             result = policy_surrogate(
                 new_logprob=new_logprob,
                 behavior_logprob=old_logprob[index],
