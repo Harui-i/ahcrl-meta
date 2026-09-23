@@ -45,6 +45,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "artifact_dir": ROOT / "contests/c-league2026-2-open/artifacts/supervised",
     "epochs": 20,
     "batch_size": 256,
+    "log_interval_steps": 100,
+    "validation_interval_steps": 1_000,
     "optimizer": "modula",
     "lr": 0.3,
     "weight_decay": 0.0,
@@ -190,6 +192,9 @@ def _validate_config(config: dict[str, Any]) -> None:
     for key in ("epochs", "batch_size", "model_channels", "model_blocks"):
         if isinstance(config[key], bool) or not isinstance(config[key], int) or config[key] <= 0:
             raise ValueError(f"{key} must be a positive integer")
+    for key in ("log_interval_steps", "validation_interval_steps"):
+        if isinstance(config[key], bool) or not isinstance(config[key], int) or config[key] <= 0:
+            raise ValueError(f"{key} must be a positive integer")
     if isinstance(config["num_workers"], bool) or not isinstance(config["num_workers"], int):
         raise ValueError("num_workers must be a non-negative integer")
     if config["num_workers"] < 0:
@@ -305,46 +310,64 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return argparse.Namespace(**config)
 
 
-def _epoch(
+def _train_batch(
+    model: PolicyNetwork,
+    batch: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | list[torch.Tensor],
+    device: torch.device,
+    optimizer: OptimizerLike,
+    master_weights: FP32MasterWeights,
+    max_grad_norm: float,
+) -> tuple[float, float, int, float]:
+    model.train()
+    target, occupied, actions = batch
+    target = target.to(device=device, dtype=torch.float32)
+    occupied = occupied.to(device=device, dtype=torch.float32)
+    actions = actions.to(device=device)
+    mask = _action_mask(occupied.bool())
+    logits = model(target, occupied).float().masked_fill(~mask, -1e9)
+    loss = nn.functional.cross_entropy(logits, actions)
+    model.zero_grad(set_to_none=True)
+    optimizer.zero_grad(set_to_none=True)
+    loss.backward()
+    master_weights.copy_gradients_from_model()
+    if isinstance(optimizer, HybridModularOptimizer):
+        grad_norm = optimizer.validate_gradients()
+    else:
+        grad_norm = float(nn.utils.clip_grad_norm_(master_weights.parameters, max_grad_norm).item())
+    optimizer.step()
+    master_weights.copy_master_to_model()
+    count = actions.numel()
+    return (
+        float(loss.detach().item()),
+        float((logits.argmax(dim=-1) == actions).float().mean().item()),
+        count,
+        grad_norm,
+    )
+
+
+def _evaluate(
     model: PolicyNetwork,
     loader: DataLoader[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
     device: torch.device,
-    optimizer: OptimizerLike | None,
-    master_weights: FP32MasterWeights | None,
-    max_grad_norm: float,
 ) -> tuple[float, float, int]:
-    training = optimizer is not None
-    model.train(training)
+    model.eval()
     loss_total = 0.0
     correct = 0
     example_count = 0
-    for target, occupied, actions in loader:
-        target = target.to(device=device, dtype=torch.float32)
-        occupied = occupied.to(device=device, dtype=torch.float32)
-        actions = actions.to(device=device)
-        mask = _action_mask(occupied.bool())
-        with torch.set_grad_enabled(training):
+    with torch.inference_mode():
+        for target, occupied, actions in loader:
+            target = target.to(device=device, dtype=torch.float32)
+            occupied = occupied.to(device=device, dtype=torch.float32)
+            actions = actions.to(device=device)
+            mask = _action_mask(occupied.bool())
             logits = model(target, occupied).float().masked_fill(~mask, -1e9)
             loss = nn.functional.cross_entropy(logits, actions)
-            if training:
-                assert optimizer is not None
-                assert master_weights is not None
-                model.zero_grad(set_to_none=True)
-                optimizer.zero_grad(set_to_none=True)
-                loss.backward()
-                master_weights.copy_gradients_from_model()
-                if isinstance(optimizer, HybridModularOptimizer):
-                    optimizer.validate_gradients()
-                else:
-                    nn.utils.clip_grad_norm_(master_weights.parameters, max_grad_norm)
-                optimizer.step()
-                master_weights.copy_master_to_model()
-        count = actions.numel()
-        loss_total += float(loss.detach().item()) * count
-        correct += int((logits.argmax(dim=-1) == actions).sum().item())
-        example_count += count
+            count = actions.numel()
+            loss_total += float(loss.item()) * count
+            correct += int((logits.argmax(dim=-1) == actions).sum().item())
+            example_count += count
     if example_count == 0:
-        raise ValueError("dataset split contains no teacher actions")
+        raise ValueError("validation split contains no teacher actions")
     return loss_total / example_count, correct / example_count, example_count
 
 
@@ -422,6 +445,7 @@ def main() -> None:
         started = time.time()
         best_validation_loss = float("inf")
         cumulative_examples = 0
+        optimizer_step = 0
         try:
             wandb_run = init_wandb(
                 WandbConfig(
@@ -434,65 +458,136 @@ def main() -> None:
                 ),
                 resolved_config=resolved_config,
                 run_id=None,
-                step_metric="epoch",
+                step_metric="optimizer_step",
             )
             for epoch_index in range(args.epochs):
                 epoch_started = time.time()
-                train_loss, train_accuracy, train_count = _epoch(
-                    model,
-                    train_loader,
-                    device,
-                    optimizer,
-                    master_weights,
-                    args.max_grad_norm,
-                )
-                validation_loss, validation_accuracy, validation_count = _epoch(
-                    model,
-                    validation_loader,
-                    device,
-                    None,
-                    master_weights,
-                    args.max_grad_norm,
-                )
-                cumulative_examples += train_count
                 epoch = epoch_index + 1
-                epoch_seconds = time.time() - epoch_started
-                metrics = {
-                    "epoch": epoch,
-                    "train/loss": train_loss,
-                    "train/accuracy": train_accuracy,
-                    "validation/loss": validation_loss,
-                    "validation/accuracy": validation_accuracy,
-                    "summary/learning_rate": args.lr,
-                    "summary/train_examples": train_count,
-                    "summary/validation_examples": validation_count,
-                    "summary/cumulative_examples": cumulative_examples,
-                    "timing/epoch_seconds": epoch_seconds,
-                    "timing/elapsed_seconds": time.time() - started,
-                } | optimizer_metrics(optimizer)
-                print(
-                    f"epoch={epoch} train_loss={train_loss:.5f} "
-                    f"train_accuracy={train_accuracy:.4f} "
-                    f"validation_loss={validation_loss:.5f} "
-                    f"validation_accuracy={validation_accuracy:.4f} "
-                    f"seconds={epoch_seconds:.1f}",
-                    flush=True,
-                )
-                if validation_loss < best_validation_loss:
-                    best_validation_loss = validation_loss
-                    torch.save(
-                        {
-                            "format": "c_league2026_2_supervised_policy_v1",
-                            "model_channels": args.model_channels,
-                            "model_blocks": args.model_blocks,
-                            "policy": model.state_dict(),
-                            "best_validation_loss": best_validation_loss,
-                            "epoch": epoch,
-                        },
-                        run_dir / "checkpoints" / "policy_best.pt",
+                epoch_loss_total = 0.0
+                epoch_correct = 0.0
+                epoch_examples = 0
+                epoch_updates = 0
+                window_loss_total = 0.0
+                window_correct = 0.0
+                window_examples = 0
+                window_updates = 0
+                window_grad_norm_total = 0.0
+                window_train_seconds = 0.0
+                last_validation_step = -1
+
+                for batch in train_loader:
+                    step_started = time.perf_counter()
+                    loss, accuracy, count, grad_norm = _train_batch(
+                        model,
+                        batch,
+                        device,
+                        optimizer,
+                        master_weights,
+                        args.max_grad_norm,
                     )
-                if wandb_run is not None:
-                    wandb_run.log(metrics, step=epoch)
+                    window_train_seconds += time.perf_counter() - step_started
+                    optimizer_step += 1
+                    cumulative_examples += count
+                    epoch_updates += 1
+                    epoch_examples += count
+                    epoch_loss_total += loss * count
+                    epoch_correct += accuracy * count
+                    window_updates += 1
+                    window_examples += count
+                    window_loss_total += loss * count
+                    window_correct += accuracy * count
+                    window_grad_norm_total += grad_norm
+
+                    is_epoch_end = epoch_updates == len(train_loader)
+                    should_validate = (
+                        optimizer_step % args.validation_interval_steps == 0 or is_epoch_end
+                    )
+                    should_log = (
+                        optimizer_step % args.log_interval_steps == 0
+                        or should_validate
+                        or is_epoch_end
+                    )
+                    validation_metrics: dict[str, float | int] = {}
+                    if should_validate:
+                        validation_started = time.perf_counter()
+                        validation_loss, validation_accuracy, validation_count = _evaluate(
+                            model, validation_loader, device
+                        )
+                        validation_seconds = time.perf_counter() - validation_started
+                        validation_metrics = {
+                            "validation/loss": validation_loss,
+                            "validation/accuracy": validation_accuracy,
+                            "summary/validation_examples": validation_count,
+                            "timing/validation_seconds": validation_seconds,
+                        }
+                        last_validation_step = optimizer_step
+                        if validation_loss < best_validation_loss:
+                            best_validation_loss = validation_loss
+                            torch.save(
+                                {
+                                    "format": "c_league2026_2_supervised_policy_v1",
+                                    "model_channels": args.model_channels,
+                                    "model_blocks": args.model_blocks,
+                                    "policy": model.state_dict(),
+                                    "best_validation_loss": best_validation_loss,
+                                    "epoch": epoch,
+                                    "optimizer_step": optimizer_step,
+                                },
+                                run_dir / "checkpoints" / "policy_best.pt",
+                            )
+
+                    if should_log:
+                        metrics: dict[str, float | int] = {
+                            "optimizer_step": optimizer_step,
+                            "epoch": epoch,
+                            "train/loss": window_loss_total / window_examples,
+                            "train/accuracy": window_correct / window_examples,
+                            "train/grad_norm": window_grad_norm_total / window_updates,
+                            "train/window_updates": window_updates,
+                            "train/window_examples": window_examples,
+                            "train/examples_per_second": window_examples
+                            / max(window_train_seconds, 1e-9),
+                            "summary/learning_rate": args.lr,
+                            "summary/cumulative_examples": cumulative_examples,
+                            "timing/elapsed_seconds": time.time() - started,
+                        }
+                        if is_epoch_end:
+                            epoch_seconds = time.time() - epoch_started
+                            metrics.update(
+                                {
+                                    "epoch/train_loss": epoch_loss_total / epoch_examples,
+                                    "epoch/train_accuracy": epoch_correct / epoch_examples,
+                                    "epoch/train_examples": epoch_examples,
+                                    "epoch/updates": epoch_updates,
+                                    "timing/epoch_seconds": epoch_seconds,
+                                }
+                            )
+                        metrics.update(validation_metrics)
+                        metrics.update(optimizer_metrics(optimizer))
+                        validation_suffix = ""
+                        if validation_metrics:
+                            validation_suffix = (
+                                f" validation_loss={validation_metrics['validation/loss']:.5f}"
+                                " validation_accuracy="
+                                f"{validation_metrics['validation/accuracy']:.4f}"
+                            )
+                        print(
+                            f"step={optimizer_step} epoch={epoch} "
+                            f"train_loss={metrics['train/loss']:.5f} "
+                            f"train_accuracy={metrics['train/accuracy']:.4f} "
+                            f"window_updates={window_updates}{validation_suffix}",
+                            flush=True,
+                        )
+                        if wandb_run is not None:
+                            wandb_run.log(metrics, step=optimizer_step)
+                        window_loss_total = 0.0
+                        window_correct = 0.0
+                        window_examples = 0
+                        window_updates = 0
+                        window_grad_norm_total = 0.0
+                        window_train_seconds = 0.0
+                if last_validation_step != optimizer_step:
+                    raise RuntimeError("final training update was not validated")
             print(f"run_dir={run_dir}", flush=True)
         finally:
             finish_wandb(wandb_run)

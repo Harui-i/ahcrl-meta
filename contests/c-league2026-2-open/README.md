@@ -63,6 +63,9 @@ cargo run --release --manifest-path contests/c-league2026-2-open/rl-tools/Cargo.
 [`configs/supervised_train.toml`](configs/supervised_train.toml) にあり、runごとの
 設定・ベストpolicy checkpointは `artifacts/supervised/` に保存される。
 optimizerは `modula` / `adamw` を選択でき、デフォルトはPPOと同じ `modula`・`lr = 0.3`。
+W&Bはoptimizer updateをstep軸にし、既定では100 updateごとにtrain指標、1,000 updateごとと
+各epochの終わりにvalidation指標を記録する。間隔はTOMLの
+`log_interval_steps` / `validation_interval_steps` で変更できる。
 
 ```bash
 PYTHONPATH=src uv run python3 -m ahcrl.contests.c_league2026_2_open.train_supervised \

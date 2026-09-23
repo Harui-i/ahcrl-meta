@@ -27,15 +27,16 @@ def _pack_board(board: np.ndarray) -> bytes:
     return np.packbits(board.astype(np.uint8).ravel(), bitorder="little").tobytes()
 
 
-def _write_dataset(path: Path) -> tuple[np.ndarray, np.ndarray]:
+def _write_dataset(path: Path, episode_count: int = 2) -> tuple[np.ndarray, np.ndarray]:
     target = np.zeros((BOARD_SIZE, BOARD_SIZE), dtype=np.uint8)
     target[0, 0] = 1
     occupied = np.zeros_like(target)
     occupied[0, 0] = 1
     with path.open("wb") as file:
         file.write(MAGIC)
-        file.write(struct.pack("<Q", 2))
-        for seed, action in ((10, 30), (11, 31)):
+        file.write(struct.pack("<Q", episode_count))
+        for index in range(episode_count):
+            seed, action = 10 + index, 30 + index
             file.write(struct.pack("<Q", seed))
             file.write(_pack_board(target))
             file.write(struct.pack("<H", 1))
@@ -100,6 +101,8 @@ def test_supervised_config_reads_toml_and_cli_overrides(tmp_path: Path) -> None:
     assert defaults.lr == 0.3
     assert adamw.optimizer == "adamw"
     assert adamw.lr == 0.001
+    assert defaults.log_interval_steps == 100
+    assert defaults.validation_interval_steps == 1_000
 
 
 def test_supervised_config_rejects_unknown_keys(tmp_path: Path) -> None:
@@ -148,13 +151,14 @@ def test_supervised_training_logs_to_wandb_and_saves_best_policy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     dataset_path = tmp_path / "teacher.bin"
-    _write_dataset(dataset_path)
+    _write_dataset(dataset_path, episode_count=6)
     run_root = tmp_path / "runs"
     config_path = tmp_path / "supervised.toml"
     config_path.write_text(
         f'[training]\ndataset = "{dataset_path}"\nartifact_dir = "{run_root}"\n'
-        'epochs = 1\nbatch_size = 2\nlr = 0.001\nweight_decay = 0.0\noptimizer = "adamw"\n'
-        'validation_fraction = 0.5\nseed = 7\ndevice = "cpu"\nnum_workers = 0\n'
+        "epochs = 1\nbatch_size = 1\nlog_interval_steps = 2\n"
+        'validation_interval_steps = 3\nlr = 0.001\nweight_decay = 0.0\noptimizer = "adamw"\n'
+        'validation_fraction = 0.34\nseed = 7\ndevice = "cpu"\nnum_workers = 0\n'
         "[model]\nchannels = 4\nblocks = 1\n"
         '[wandb]\nenabled = true\nmode = "offline"\nproject = "test-project"\n'
     )
@@ -184,12 +188,11 @@ def test_supervised_training_logs_to_wandb_and_saves_best_policy(
     assert settings.enabled is True
     assert resolved_config["model_channels"] == 4
     assert run_id is None
-    assert step_metric == "epoch"
-    assert len(logged) == 1
-    metrics, step = logged[0]
-    assert step == 1
-    assert "train/loss" in metrics
-    assert "validation/accuracy" in metrics
+    assert step_metric == "optimizer_step"
+    assert [step for _, step in logged] == [2, 3, 4]
+    assert "train/loss" in logged[0][0]
+    assert "validation/accuracy" in logged[1][0]
+    assert "epoch/train_loss" in logged[2][0]
     run_dir = next(run_root.iterdir())
     assert (run_dir / "config.json").is_file()
     assert (run_dir / "checkpoints" / "policy_best.pt").is_file()
