@@ -26,6 +26,7 @@ g++ -std=c++20 -O2 -D_GLIBCXX_USE_CXX11_ABI=\"${TORCH_ABI}\" ${TORCH_FLAGS} main
 
 [[test.test_steps]]
 program = "./a.out"
+args = []
 stdin = "../tools/in/{SEED04}.txt"
 stdout = "../tools/out/{SEED04}.txt"
 stderr = "../tools/err/{SEED04}.txt"
