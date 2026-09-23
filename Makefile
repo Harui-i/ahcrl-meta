@@ -9,9 +9,13 @@ help: ## 利用可能なコマンドを表示する
 contest-init: ## 新しいAHCの共通ディレクトリと設定雛形を作る
 	@python3 scripts/contest_init.py "$(if $(CONTEST),$(CONTEST),$(word 2,$(MAKECMDGOALS)))" $(if $(TOOLS_URL),--tools-url "$(TOOLS_URL)",)
 
-# `make contest-init ahc068` の ahc068 を make の独立したゴールとして
-# 扱えるようにするための no-op パターンゴール。実際の処理は上のレシピで行う。
+# `make contest-init ahc068` や `make contest-init c-league2026-2-open` の
+# コンテストIDを make の独立したゴールとして扱うための no-op パターンゴール。
+# 実際の処理は上のレシピで行う。
 ahc%:
+	@:
+
+c-%:
 	@:
 
 ruff: ## Ruff による lint を実行する

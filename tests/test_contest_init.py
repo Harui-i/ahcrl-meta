@@ -31,9 +31,11 @@ CONFIG_DEFAULTS = {
     "wandb_enabled": False,
     "wandb_project": "project",
     "wandb_name": None,
+    "wandb_mode": "online",
     "wandb_tags": [],
     "model_channels": 1,
     "model_blocks": 1,
+    "optimizer": "adamw",
 }
 
 
@@ -41,6 +43,18 @@ def test_normalize_contest_accepts_common_spellings() -> None:
     assert contest_init.normalize_contest("ahc068") == ("ahc068", "ahc-068")
     assert contest_init.normalize_contest("ahc-068") == ("ahc068", "ahc-068")
     assert contest_init.normalize_contest("68") == ("ahc068", "ahc-068")
+
+
+def test_normalize_contest_accepts_non_ahc_atcoder_contest_ids() -> None:
+    assert contest_init.normalize_contest("c-league2026-2-open") == (
+        "c_league2026_2_open",
+        "c-league2026-2-open",
+    )
+
+
+def test_rust_type_stem_is_a_pascal_case_identifier() -> None:
+    assert contest_init.rust_type_stem("ahc068") == "Ahc068"
+    assert contest_init.rust_type_stem("c_league2026_2_open") == "CLeague20262Open"
 
 
 def test_starter_pahcer_config_is_valid_toml() -> None:
@@ -112,6 +126,18 @@ def test_contest_check_make_target_accepts_generated_directory_name() -> None:
     )
 
     assert "contests/ahc-068/rl-tools/Cargo.toml" in result.stdout
+
+
+def test_make_contest_init_accepts_c_league_contest_id() -> None:
+    result = subprocess.run(
+        ["make", "-n", "contest-init", "c-league2026-2-open"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    assert 'scripts/contest_init.py "c-league2026-2-open"' in result.stdout
 
 
 def test_main_creates_layout_and_preserves_existing_files(tmp_path, monkeypatch) -> None:
