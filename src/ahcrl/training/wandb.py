@@ -21,6 +21,7 @@ def init_wandb(
     *,
     resolved_config: dict[str, Any],
     run_id: str | None,
+    step_metric: str = "summary/cumulative_env_steps",
 ) -> Any | None:
     if not settings.enabled:
         return None
@@ -37,8 +38,8 @@ def init_wandb(
         id=run_id,
         resume="must" if run_id is not None else None,
     )
-    wandb.define_metric("summary/cumulative_env_steps")
-    wandb.define_metric("*", step_metric="summary/cumulative_env_steps")
+    wandb.define_metric(step_metric)
+    wandb.define_metric("*", step_metric=step_metric)
     return run
 
 

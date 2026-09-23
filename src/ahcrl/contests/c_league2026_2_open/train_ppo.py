@@ -40,6 +40,7 @@ from ahcrl.training.ppo import policy_surrogate
 
 from .encoder import ACTION_COUNT
 from .model import PPOModel
+from .train_supervised import load_policy_checkpoint
 
 ROOT = Path(__file__).resolve().parents[4]
 RL_TOOLS_MANIFEST = ROOT / "contests" / "c-league2026-2-open" / "rl-tools" / "Cargo.toml"
@@ -84,7 +85,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "wandb_mode": "online",
     "wandb_tags": [],
 }
-RUNTIME_KEYS = {"run_dir", "resume_dir"}
+RUNTIME_KEYS = {"run_dir", "resume_dir", "init_checkpoint"}
 WANDB_KEYS = {
     "wandb_enabled",
     "wandb_project",
@@ -335,6 +336,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--resume-dir", type=Path, default=argparse.SUPPRESS)
+    parser.add_argument("--init-checkpoint", type=Path, default=argparse.SUPPRESS)
     for key, default in DEFAULT_CONFIG.items():
         if key in WANDB_KEYS:
             continue
@@ -380,6 +382,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     cli = vars(parser.parse_args(argv))
     config_path = cli.pop("config", None)
     resume_dir = cli.pop("resume_dir", None)
+    init_checkpoint = cli.pop("init_checkpoint", None)
+    if resume_dir is not None and init_checkpoint is not None:
+        raise ValueError("resume_dir and init_checkpoint are mutually exclusive")
     config = resolve_config(
         DEFAULT_CONFIG,
         cli_values=cli,
@@ -399,6 +404,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         path_keys=("artifact_dir",),
     )
     config["resume_dir"] = resume_dir
+    config["init_checkpoint"] = init_checkpoint
     if config["checkpoint_interval_updates"] <= 0:
         raise ValueError("checkpoint_interval_updates must be positive")
     if config["minibatch_size"] <= 0:
@@ -413,6 +419,18 @@ def main() -> None:
     torch.manual_seed(args.seed_start)
     np.random.seed(args.seed_start)
     raw_model = create_model(args, device)
+    learnable_parameters = sum(
+        parameter.numel() for parameter in raw_model.parameters() if parameter.requires_grad
+    )
+    print(f"learnable parameters: {learnable_parameters:,}", flush=True)
+    if args.init_checkpoint is not None:
+        load_policy_checkpoint(
+            args.init_checkpoint,
+            policy=raw_model.policy,
+            device=device,
+            model_channels=args.model_channels,
+            model_blocks=args.model_blocks,
+        )
     if args.optimizer == "modula":
         print(f"modula input sensitivity: {validate_modula_graph(raw_model.modula_graph()):g}")
     master = FP32MasterWeights(raw_model)
@@ -421,6 +439,7 @@ def main() -> None:
         isinstance(optimizer, HybridModularOptimizer)
         and args.modula_initialize
         and args.resume_dir is None
+        and args.init_checkpoint is None
     ):
         optimizer.initialize_modular_parameters()
         master.copy_master_to_model()

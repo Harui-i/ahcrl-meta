@@ -1,0 +1,29 @@
+[training]
+dataset = "contests/c-league2026-2-open/artifacts/teacher/teacher_data.bin"
+artifact_dir = "contests/c-league2026-2-open/artifacts/supervised"
+epochs = 20
+batch_size = 256
+optimizer = "modula"
+lr = 0.3
+weight_decay = 0.0
+modula_momentum = 0.95
+modula_nesterov = true
+modula_diagnostics_interval = 10
+modula_initialize = true
+modula_project = true
+max_grad_norm = 0.5
+validation_fraction = 0.1
+seed = 0
+device = "auto"
+num_workers = 0
+
+[model]
+channels = 32
+blocks = 2
+
+[wandb]
+enabled = true
+mode = "online"
+project = "ahcrl-meta-c_league2026_2_open"
+name = "c_league2026_2_open-supervised-teacher"
+tags = ["c_league2026_2_open", "supervised", "imitation"]

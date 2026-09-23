@@ -46,3 +46,33 @@ PYTHONPATH=src uv run python3 -m ahcrl.contests.c_league2026_2_open.train_ppo \
 ```
 
 チェックポイントは `contests/c-league2026-2-open/artifacts/ppo/` に保存される。
+
+## 教師データ生成と教師あり学習
+
+Rust教師を公式generatorとsimulatorで実行し、各操作直前のtarget/occupiedと正解actionを
+bit-packed datasetとして保存する。
+
+```bash
+cargo run --release --manifest-path contests/c-league2026-2-open/rl-tools/Cargo.toml \
+  --bin generate_teacher_data -- \
+  --seed-start 0 --num-seeds 1000 \
+  --output contests/c-league2026-2-open/artifacts/teacher/teacher_data.bin
+```
+
+教師あり学習の設定は
+[`configs/supervised_train.toml`](configs/supervised_train.toml) にあり、runごとの
+設定・ベストpolicy checkpointは `artifacts/supervised/` に保存される。
+optimizerは `modula` / `adamw` を選択でき、デフォルトはPPOと同じ `modula`・`lr = 0.3`。
+
+```bash
+PYTHONPATH=src uv run python3 -m ahcrl.contests.c_league2026_2_open.train_supervised \
+  --config contests/c-league2026-2-open/configs/supervised_train.toml
+```
+
+学習済みpolicyをPPOの初期値にする場合は、同じ `model.channels` / `model.blocks` を指定する。
+
+```bash
+PYTHONPATH=src uv run python3 -m ahcrl.contests.c_league2026_2_open.train_ppo \
+  --config contests/c-league2026-2-open/configs/ppo_train.toml \
+  --init-checkpoint contests/c-league2026-2-open/artifacts/supervised/<run>/checkpoints/policy_best.pt
+```
