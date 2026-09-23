@@ -1,3 +1,462 @@
-"""コンテスト固有の PPO-EWMA エントリポイント。"""
+"""AHC058 PPO-EWMA trainer with shared checkpointing, W&B, and Modula support."""
 
-# TODO: Rust環境とモデルの完成後、コンテスト固有の PPO-EWMA loop を実装する。
+from __future__ import annotations
+
+import argparse
+import time
+from pathlib import Path
+from typing import Any, cast
+
+import numpy as np
+import torch
+from torch import nn
+from torch.distributions import Categorical
+
+from ahcrl.contests.ahc058.encoder import ACTION_COUNT, NUM_FEATURES
+from ahcrl.contests.ahc058.model import PPOModel
+from ahcrl.contests.ahc061.train_ppo import ProximalPolicyEWMA, RunningRewardScaler
+from ahcrl.envs import RustVecEnv, cargo_server_command
+from ahcrl.nn.modula import validate_modula_graph
+from ahcrl.training import (
+    FP32MasterWeights,
+    HybridModularOptimizer,
+    RolloutBuffer,
+    RolloutFieldSpec,
+    TrainingProgress,
+    WandbConfig,
+    build_optimizer,
+    build_standard_ppo_metrics,
+    config_for_save,
+    finish_wandb,
+    get_wandb_run_id,
+    init_wandb,
+    load_latest_training_checkpoint,
+    optimizer_metrics,
+    prepare_run_dir,
+    resolve_config,
+    save_training_checkpoint,
+    update_run_state,
+    write_config,
+)
+from ahcrl.training.ppo import policy_surrogate
+
+ROOT = Path(__file__).resolve().parents[4]
+RL_TOOLS_MANIFEST = ROOT / "contests/ahc-058/rl-tools/Cargo.toml"
+DEFAULT_CONFIG: dict[str, Any] = {
+    "num_envs": 64,
+    "env_workers": 0,
+    "total_steps": 2_000_000,
+    "rollout_steps": 128,
+    "seed_start": 0,
+    "seed_stride": 1,
+    "device": "auto",
+    "compile": True,
+    "lr": 0.3,
+    "optimizer": "modula",
+    "weight_decay": 0.0,
+    "modula_target_kl": 0.03,
+    "modula_momentum": 0.95,
+    "modula_nesterov": True,
+    "modula_diagnostics_interval": 100,
+    "modula_initialize": True,
+    "modula_project": True,
+    # With log-apple delta rewards, gamma=1 makes the undiscounted return
+    # exactly equal to log2(final apples) - log2(initial apples).
+    "gamma": 1.0,
+    "gae_lambda": 0.95,
+    "clip": 0.2,
+    "epochs": 1,
+    "minibatch_size": 1024,
+    "entropy_coef": 0.001,
+    "value_coef": 0.5,
+    "max_grad_norm": 0.5,
+    "proximal_ewma": True,
+    "proximal_ewma_com": 256.0,
+    # Per-step normalization changes the weighting of gains over time.
+    "reward_scale": False,
+    "artifact_dir": ROOT / "contests/ahc-058/artifacts/ppo",
+    "checkpoint_interval_updates": 20,
+    "model_channels": 128,
+    "model_blocks": 2,
+    "wandb_enabled": False,
+    "wandb_project": "ahcrl-meta-ahc058",
+    "wandb_entity": None,
+    "wandb_name": None,
+    "wandb_mode": "online",
+    "wandb_tags": [],
+}
+RUNTIME_KEYS = {"run_dir", "resume_dir", "init_checkpoint"}
+WANDB_KEYS = {
+    "wandb_enabled",
+    "wandb_project",
+    "wandb_entity",
+    "wandb_name",
+    "wandb_mode",
+    "wandb_tags",
+}
+
+
+def create_model(args: argparse.Namespace, device: torch.device) -> PPOModel:
+    return PPOModel(args.model_channels, args.model_blocks).to(device)
+
+
+def _tensor(array: np.ndarray, device: torch.device) -> torch.Tensor:
+    return torch.from_numpy(array.copy()).to(device=device, dtype=torch.float32)
+
+
+def _make_buffer(args: argparse.Namespace) -> RolloutBuffer:
+    cpu = torch.device("cpu")
+    return RolloutBuffer(
+        args.rollout_steps,
+        args.num_envs,
+        {
+            "features": RolloutFieldSpec((NUM_FEATURES,), torch.float32, cpu),
+            "masks": RolloutFieldSpec((ACTION_COUNT,), torch.bool, cpu),
+            "actions": RolloutFieldSpec((), torch.int64, cpu),
+            "logprobs": RolloutFieldSpec((), torch.float32, cpu),
+            "rewards": RolloutFieldSpec((), torch.float32, cpu),
+            "dones": RolloutFieldSpec((), torch.float32, cpu),
+            "scores": RolloutFieldSpec((), torch.int64, cpu),
+        },
+    )
+
+
+def collect_rollout(
+    model: nn.Module,
+    env: RustVecEnv,
+    args: argparse.Namespace,
+    device: torch.device,
+    scaler: RunningRewardScaler | None,
+    seed_cursor: int,
+    buffer: RolloutBuffer,
+) -> tuple[dict[str, torch.Tensor], int]:
+    buffer.reset()
+    obs = env.obs
+    for step in range(args.rollout_steps):
+        features = _tensor(obs["features"], device)
+        masks = torch.from_numpy(obs["mask"].copy()).to(device=device, dtype=torch.bool)
+        with torch.inference_mode():
+            logits = cast(Any, model).policy_logits(features)
+            dist = Categorical(logits=logits.float().masked_fill(~masks, -1e9))
+            actions = dist.sample()
+            logprobs = dist.log_prob(actions)
+        result = env.step(actions.cpu().numpy())
+        buffer.store(
+            step,
+            features=features.cpu(),
+            masks=masks.cpu(),
+            actions=actions.cpu(),
+            logprobs=logprobs.cpu(),
+            rewards=torch.from_numpy(result.reward.copy()),
+            dones=torch.from_numpy(result.done.astype(np.float32)),
+            scores=torch.from_numpy(result.score.copy()),
+        )
+        if result.done.any():
+            seed_cursor += args.num_envs * args.seed_stride
+            env.reset_done(result.done, seed_cursor, args.seed_stride)
+        obs = env.obs
+    stored = buffer.as_dict()
+    with torch.inference_mode():
+        next_features = _tensor(obs["features"], device)
+        next_values = cast(Any, model).value_predictions(next_features).float().cpu()
+        values = (
+            cast(Any, model)
+            .value_predictions(stored["features"].flatten(0, 1).to(device))
+            .float()
+            .cpu()
+        )
+    values = values.reshape(args.rollout_steps, args.num_envs)
+    rewards = scaler.scale(stored["rewards"]) if scaler is not None else stored["rewards"]
+    advantages = torch.zeros_like(rewards)
+    gae = torch.zeros(args.num_envs)
+    for t in reversed(range(args.rollout_steps)):
+        nv = next_values if t == args.rollout_steps - 1 else values[t + 1]
+        nonterminal = 1.0 - stored["dones"][t]
+        gae = (
+            rewards[t]
+            + args.gamma * nv * nonterminal
+            - values[t]
+            + args.gamma * args.gae_lambda * nonterminal * gae
+        )
+        advantages[t] = gae
+    return stored | {
+        "scaled_rewards": rewards,
+        "values": values,
+        "advantages": advantages,
+        "returns": advantages + values,
+    }, seed_cursor
+
+
+def update_model(
+    model: nn.Module,
+    raw_model: PPOModel,
+    optimizer: Any,
+    rollout: dict[str, torch.Tensor],
+    args: argparse.Namespace,
+    device: torch.device,
+    master: FP32MasterWeights,
+    proximal: ProximalPolicyEWMA | None,
+) -> dict[str, float]:
+    features = rollout["features"].flatten(0, 1).to(device)
+    masks = rollout["masks"].flatten(0, 1).to(device)
+    actions = rollout["actions"].flatten().to(device)
+    old_logprob = rollout["logprobs"].flatten().to(device)
+    advantages = rollout["advantages"].flatten().to(device)
+    returns = rollout["returns"].flatten().to(device)
+    advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
+    totals = {
+        key: 0.0
+        for key in (
+            "policy_loss",
+            "value_loss",
+            "entropy",
+            "clip_frac",
+            "total_loss",
+            "weighted_policy_loss",
+            "weighted_value_loss",
+            "entropy_loss",
+        )
+    }
+    grad_norm = 0.0
+    count = 0
+    for _ in range(args.epochs):
+        for indices in torch.randperm(features.shape[0], device=device).split(args.minibatch_size):
+            logits, values = model(features[indices])
+            dist = Categorical(logits=logits.float().masked_fill(~masks[indices], -1e9))
+            proximal_lp = None
+            if proximal is not None:
+                with torch.inference_mode():
+                    pl = proximal.model(features[indices])
+                    proximal_lp = Categorical(
+                        logits=pl.float().masked_fill(~masks[indices], -1e9)
+                    ).log_prob(actions[indices])
+            result = policy_surrogate(
+                new_logprob=dist.log_prob(actions[indices]),
+                behavior_logprob=old_logprob[indices],
+                advantages=advantages[indices],
+                clip=args.clip,
+                proximal_logprob=proximal_lp,
+                max_abs_log_ratio=20.0 if isinstance(optimizer, HybridModularOptimizer) else None,
+                target_kl=args.modula_target_kl
+                if isinstance(optimizer, HybridModularOptimizer)
+                else None,
+            )
+            if result.loss is None or result.stop_reason is not None:
+                continue
+            value_loss = 0.5 * (values.float() - returns[indices]).square().mean()
+            entropy = dist.entropy().mean()
+            loss = result.loss + args.value_coef * value_loss - args.entropy_coef * entropy
+            raw_model.zero_grad(set_to_none=True)
+            optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            master.copy_gradients_from_model()
+            if isinstance(optimizer, HybridModularOptimizer):
+                grad_norm = optimizer.validate_gradients()
+            else:
+                grad_norm = float(nn.utils.clip_grad_norm_(master.parameters, args.max_grad_norm))
+            optimizer.step()
+            master.copy_master_to_model()
+            if proximal is not None:
+                proximal.update(master.parameters)
+            totals["policy_loss"] += float(result.loss.item())
+            totals["value_loss"] += float(value_loss.item())
+            totals["entropy"] += float(entropy.item())
+            if result.clipping_ratio is not None:
+                totals["clip_frac"] += float(
+                    ((result.clipping_ratio - 1).abs() > args.clip).float().mean().item()
+                )
+            totals["total_loss"] += float(loss.item())
+            totals["weighted_policy_loss"] += float(result.loss.item())
+            totals["weighted_value_loss"] += float((args.value_coef * value_loss).item())
+            totals["entropy_loss"] += float((-args.entropy_coef * entropy).item())
+            count += 1
+    return (
+        {key: value / max(count, 1) for key, value in totals.items()}
+        | {"grad_norm": grad_norm}
+        | optimizer_metrics(optimizer)
+    )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--resume-dir", type=Path, default=argparse.SUPPRESS)
+    for key, default in DEFAULT_CONFIG.items():
+        if key in WANDB_KEYS:
+            continue
+        option = "--" + key.replace("_", "-")
+        if isinstance(default, bool):
+            parser.add_argument(option, dest=key, action="store_true", default=argparse.SUPPRESS)
+            parser.add_argument(
+                "--no-" + key.replace("_", "-"),
+                dest=key,
+                action="store_false",
+                default=argparse.SUPPRESS,
+            )
+        elif isinstance(default, Path):
+            parser.add_argument(option, dest=key, type=Path, default=argparse.SUPPRESS)
+        elif default is None:
+            parser.add_argument(option, dest=key, default=argparse.SUPPRESS)
+        else:
+            parser.add_argument(option, dest=key, type=type(default), default=argparse.SUPPRESS)
+    parser.add_argument(
+        "--wandb", dest="wandb_enabled", action="store_true", default=argparse.SUPPRESS
+    )
+    parser.add_argument(
+        "--no-wandb", dest="wandb_enabled", action="store_false", default=argparse.SUPPRESS
+    )
+    parser.add_argument("--wandb-project", default=argparse.SUPPRESS)
+    parser.add_argument("--wandb-entity", default=argparse.SUPPRESS)
+    parser.add_argument("--wandb-name", default=argparse.SUPPRESS)
+    parser.add_argument(
+        "--wandb-mode",
+        choices=("online", "offline", "disabled"),
+        default=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--wandb-tag", dest="wandb_tags", action="append", default=argparse.SUPPRESS
+    )
+    cli = vars(parser.parse_args(argv))
+    config_path = cli.pop("config", None)
+    resume_dir = cli.pop("resume_dir", None)
+    config = resolve_config(
+        DEFAULT_CONFIG,
+        cli_values=cli,
+        config_path=config_path,
+        resume_dir=resume_dir,
+        allowed_resume_override_keys={
+            "total_steps",
+            "lr",
+            "epochs",
+            "wandb_enabled",
+            "wandb_project",
+            "wandb_entity",
+            "wandb_name",
+            "wandb_mode",
+            "wandb_tags",
+        },
+        path_keys=("artifact_dir",),
+    )
+    config["resume_dir"] = resume_dir
+    if config["num_envs"] <= 0 or config["rollout_steps"] <= 0 or config["minibatch_size"] <= 0:
+        raise ValueError("num_envs, rollout_steps, and minibatch_size must be positive")
+    if config["checkpoint_interval_updates"] <= 0:
+        raise ValueError("checkpoint_interval_updates must be positive")
+    return argparse.Namespace(**config)
+
+
+def main() -> None:
+    args = parse_args()
+    args.run_dir = prepare_run_dir(artifact_dir=args.artifact_dir, resume_dir=args.resume_dir)
+    device = torch.device(args.device)
+    torch.manual_seed(args.seed_start)
+    np.random.seed(args.seed_start)
+    raw_model = create_model(args, device)
+    if args.optimizer == "modula":
+        print(f"modula input sensitivity: {validate_modula_graph(raw_model.modula_graph()):g}")
+    master = FP32MasterWeights(raw_model)
+    optimizer = build_optimizer(model=raw_model, master_weights=master, config=vars(args))
+    if (
+        isinstance(optimizer, HybridModularOptimizer)
+        and args.modula_initialize
+        and args.resume_dir is None
+    ):
+        optimizer.initialize_modular_parameters()
+        master.copy_master_to_model()
+    proximal = (
+        ProximalPolicyEWMA(cast(Any, raw_model), master.parameters, args.proximal_ewma_com)
+        if args.proximal_ewma
+        else None
+    )
+    scaler = RunningRewardScaler() if args.reward_scale else None
+    global_step = update = 0
+    if args.resume_dir is not None:
+        checkpoint = load_latest_training_checkpoint(
+            args.resume_dir, model=raw_model, optimizer=optimizer, device=device
+        )
+        global_step, update = checkpoint.progress.global_step, checkpoint.progress.update
+        master.load_state_dict(checkpoint.extras["master_weights"])
+        master.copy_master_to_model()
+        if proximal is not None and checkpoint.extras.get("proximal_policy_ewma") is not None:
+            proximal.load_state_dict(checkpoint.extras["proximal_policy_ewma"])
+        if scaler is not None and checkpoint.extras.get("reward_scaler") is not None:
+            scaler.load_state_dict(checkpoint.extras["reward_scaler"])
+    env = RustVecEnv(
+        cargo_server_command(RL_TOOLS_MANIFEST),
+        args.num_envs,
+        workers=args.env_workers,
+        seed_start=args.seed_start,
+        seed_stride=args.seed_stride,
+        cwd=ROOT,
+    )
+    model: nn.Module = cast(nn.Module, torch.compile(raw_model)) if args.compile else raw_model
+    buffer = _make_buffer(args)
+    saved_config = config_for_save(vars(args), runtime_keys=RUNTIME_KEYS)
+    wandb_run = None
+    started = time.time()
+    seed_cursor = args.seed_start
+    try:
+        wandb_run = init_wandb(
+            WandbConfig(
+                enabled=args.wandb_enabled,
+                project=args.wandb_project,
+                entity=args.wandb_entity,
+                name=args.wandb_name,
+                mode=args.wandb_mode,
+                tags=args.wandb_tags,
+            ),
+            resolved_config=saved_config,
+            run_id=get_wandb_run_id(args.run_dir),
+        )
+        write_config(args.run_dir, saved_config)
+        while global_step < args.total_steps:
+            rollout, seed_cursor = collect_rollout(
+                model, env, args, device, scaler, seed_cursor, buffer
+            )
+            stats = update_model(
+                model, raw_model, optimizer, rollout, args, device, master, proximal
+            )
+            global_step += args.num_envs * args.rollout_steps
+            update += 1
+            checkpoint_path = None
+            if update % args.checkpoint_interval_updates == 0 or global_step >= args.total_steps:
+                checkpoint_path = save_training_checkpoint(
+                    args.run_dir,
+                    model=raw_model,
+                    optimizer=optimizer,
+                    config=saved_config,
+                    progress=TrainingProgress(global_step=global_step, update=update),
+                    extras={
+                        "master_weights": master.state_dict(),
+                        "proximal_policy_ewma": None if proximal is None else proximal.state_dict(),
+                        "reward_scaler": None if scaler is None else scaler.state_dict(),
+                    },
+                )
+            metrics = build_standard_ppo_metrics(
+                update=update,
+                global_step=global_step,
+                elapsed=max(time.time() - started, 1e-6),
+                rollout=rollout,
+                update_stats=stats,
+            )
+            update_run_state(
+                args.run_dir,
+                global_step=global_step,
+                update=update,
+                wandb_run_id=None if wandb_run is None else wandb_run.id,
+            )
+            print(
+                f"update={update} step={global_step} "
+                f"fps={metrics['summary/fps']:.1f} entropy={stats['entropy']:.4f} "
+                f"checkpoint={checkpoint_path}",
+                flush=True,
+            )
+            if wandb_run is not None:
+                wandb_run.log(metrics, step=global_step)
+    finally:
+        env.close()
+        finish_wandb(wandb_run)
+
+
+if __name__ == "__main__":
+    main()

@@ -10,6 +10,16 @@
 - Pahcer設定: `eval/pahcer_config.toml`
 - PPO成果物: `artifacts/ppo/`（git管理外）
 
+## PPO 学習
+
+CPUで短い動作確認をする場合:
+
+```bash
+uv run python -m ahcrl.contests.ahc058.train_ppo --config contests/ahc-058/configs/ppo_smoke.toml
+```
+
+本学習は `ppo_train.toml` を指定する。PPO-EWMA と Modula optimizer が既定で有効で、W&B設定は `[wandb]` セクションで切り替える。チェックポイントは設定した artifact directory 配下に保存され、`--resume-dir` で再開できる。
+
 ## 最初にすること
 
 1. `problem_ja.md` と `problem_en.md` に問題文を保存する。

@@ -1,3 +1,9 @@
-"""コンテスト固有の観測エンコーダ。"""
+"""AHC058 の固定長 observation / action layout。"""
 
-# TODO: Rust・Python・提出用 C++ で共有する観測レイアウトを定義する。
+LEVELS = 4
+MACHINES = 10
+FEATURES_PER_MACHINE = 4
+GLOBAL_FEATURES = 4
+NUM_FEATURES = LEVELS * MACHINES * FEATURES_PER_MACHINE + GLOBAL_FEATURES
+ACTION_COUNT = LEVELS * MACHINES + 1
+NOOP_ACTION = ACTION_COUNT - 1

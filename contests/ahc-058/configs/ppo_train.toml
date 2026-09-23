@@ -2,7 +2,7 @@
 env_workers = 0
 num_envs = 256
 total_steps = 20000000
-rollout_steps = 128
+rollout_steps = 500
 seed_start = 0
 seed_stride = 1
 device = "cuda"
@@ -11,8 +11,15 @@ artifact_dir = "contests/ahc-058/artifacts/ppo"
 checkpoint_interval_updates = 40
 
 [ppo]
-lr = 0.0003
-gamma = 0.99
+lr = 0.3
+optimizer = "modula"
+weight_decay = 0.0
+modula_momentum = 0.95
+modula_nesterov = true
+modula_initialize = true
+modula_project = true
+modula_target_kl = 0.03
+gamma = 1.0
 gae_lambda = 0.95
 clip = 0.2
 epochs = 1
@@ -22,6 +29,7 @@ value_coef = 0.5
 max_grad_norm = 0.5
 proximal_ewma = true
 proximal_ewma_com = 256.0
+reward_scale = false
 
 [wandb]
 enabled = true
@@ -30,5 +38,5 @@ name = "ahc058-ppo-ewma-com256"
 tags = ["ahc058", "ppo-ewma", "ewma"]
 
 [model]
-channels = 128
-blocks = 4
+channels = 64
+blocks = 2
