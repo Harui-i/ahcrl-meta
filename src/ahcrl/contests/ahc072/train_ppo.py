@@ -302,21 +302,25 @@ OBSERVATION_KEYS = ("floor", "nests", "stacks", "action_mask")
 
 
 def _model_forward(
-    model: nn.Module, observations: tuple[torch.Tensor, ...]
+    model: nn.Module, observations: tuple[torch.Tensor, ...], source_ids: torch.Tensor
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
-    return model(*observations)  # type: ignore[call-arg]
+    return model(*observations, source_ids)  # type: ignore[call-arg]
+
+
+def _model_source_logits(model: nn.Module, observations: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    return model.source_logits(*observations)  # type: ignore[attr-defined, call-arg]
 
 
 def _model_policy_logits(
-    model: nn.Module, observations: tuple[torch.Tensor, ...]
+    model: nn.Module, observations: tuple[torch.Tensor, ...], source_ids: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return model.policy_logits(*observations)  # type: ignore[attr-defined, call-arg]
+    return model.policy_logits(*observations, source_ids)  # type: ignore[attr-defined, call-arg]
 
 
 def _proximal_policy_logits(
-    model: nn.Module, observations: tuple[torch.Tensor, ...]
+    model: nn.Module, observations: tuple[torch.Tensor, ...], source_ids: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return model(*observations)  # type: ignore[call-arg]
+    return model(*observations, source_ids)  # type: ignore[call-arg]
 
 
 def _model_value(model: nn.Module, observations: tuple[torch.Tensor, ...]) -> torch.Tensor:
@@ -334,13 +338,21 @@ def _first_nonfinite_model_output(
 
 
 def _policy_distributions(
-    logits: tuple[torch.Tensor, torch.Tensor], mask: torch.Tensor
+    logits: tuple[torch.Tensor, torch.Tensor], mask: torch.Tensor, source_ids: torch.Tensor
 ) -> tuple[Categorical, Categorical]:
     conditional_mask = mask.reshape(-1, MAX_BOARD_SIZE * MAX_BOARD_SIZE, ACTIONS_PER_SOURCE)
     source_mask = conditional_mask.any(dim=-1)
     source_dist = Categorical(logits=logits[0].float().masked_fill(~source_mask, -1e9))
-    conditional_dist = Categorical(logits=logits[1].float().masked_fill(~conditional_mask, -1e9))
+    selected_mask = conditional_mask.gather(
+        1, source_ids[:, None, None].expand(-1, 1, ACTIONS_PER_SOURCE)
+    ).squeeze(1)
+    conditional_dist = Categorical(logits=logits[1].float().masked_fill(~selected_mask, -1e9))
     return source_dist, conditional_dist
+
+
+def _source_distribution(logits: torch.Tensor, mask: torch.Tensor) -> Categorical:
+    source_mask = mask.reshape(-1, MAX_BOARD_SIZE * MAX_BOARD_SIZE, ACTIONS_PER_SOURCE).any(-1)
+    return Categorical(logits=logits.float().masked_fill(~source_mask, -1e9))
 
 
 def _action_logprob(
@@ -349,26 +361,34 @@ def _action_logprob(
     source = torch.div(actions, ACTIONS_PER_SOURCE, rounding_mode="floor")
     parameter = actions.remainder(ACTIONS_PER_SOURCE)
     source_dist, conditional_dist = distributions
-    conditional_logprob = (
-        conditional_dist.logits.gather(1, source[:, None, None].expand(-1, 1, ACTIONS_PER_SOURCE))
-        .squeeze(1)
-        .gather(1, parameter[:, None])
-        .squeeze(1)
-    )
-    return source_dist.log_prob(source) + conditional_logprob
+    return source_dist.log_prob(source) + conditional_dist.log_prob(parameter)
 
 
-def _policy_entropy(distributions: tuple[Categorical, Categorical]) -> torch.Tensor:
+def _policy_entropy(
+    distributions: tuple[Categorical, Categorical],
+    source_ids: torch.Tensor | None = None,
+    behavior_source_logprobs: torch.Tensor | None = None,
+) -> torch.Tensor:
     source_dist, conditional_dist = distributions
-    return source_dist.entropy() + (source_dist.probs * conditional_dist.entropy()).sum(dim=1)
+    conditional_entropy = conditional_dist.entropy()
+    if source_ids is not None and behavior_source_logprobs is not None:
+        # Importance sampling gives the exact policy entropy in expectation
+        # without evaluating conditional heads at every source.
+        weight = (source_dist.log_prob(source_ids) - behavior_source_logprobs).exp()
+        conditional_entropy = weight * conditional_entropy
+    return source_dist.entropy() + conditional_entropy
 
 
 def _policy_kl(
-    reference: tuple[Categorical, Categorical], current: tuple[Categorical, Categorical]
+    reference: tuple[Categorical, Categorical],
+    current: tuple[Categorical, Categorical],
+    source_ids: torch.Tensor,
+    behavior_source_logprobs: torch.Tensor,
 ) -> torch.Tensor:
-    return kl_divergence(reference[0], current[0]) + (
-        reference[0].probs * kl_divergence(reference[1], current[1])
-    ).sum(dim=1)
+    weight = (reference[0].log_prob(source_ids) - behavior_source_logprobs).exp()
+    return kl_divergence(reference[0], current[0]) + weight * kl_divergence(
+        reference[1], current[1]
+    )
 
 
 def _first_nonfinite_gradient(model: nn.Module) -> str | None:
@@ -450,24 +470,14 @@ def evaluate_policy(
         encoded = _observation_tensors(obs, device)
         mask = encoded[-1].bool()
         with torch.inference_mode():
-            logits = _model_policy_logits(model, encoded)
-            if not all(bool(torch.isfinite(part).all().item()) for part in logits):
-                raise FloatingPointError("non-finite policy logits during evaluation")
-            source_dist, conditional_dist = _policy_distributions(logits, mask)
+            source_logits = _model_source_logits(model, encoded)
+            if not bool(torch.isfinite(source_logits).all().item()):
+                raise FloatingPointError("non-finite source logits during evaluation")
+            source_dist = _source_distribution(source_logits, mask)
             if args.eval_temperature == 0.0:
                 source = source_dist.logits.argmax(dim=1)
-                parameter = conditional_dist.logits[
-                    torch.arange(len(seeds), device=device), source
-                ].argmax(dim=1)
-                actions = source * ACTIONS_PER_SOURCE + parameter
             else:
-                actions = torch.zeros(len(seeds), dtype=torch.long, device=device)
-                conditional_mask = mask.reshape(
-                    -1, MAX_BOARD_SIZE * MAX_BOARD_SIZE, ACTIONS_PER_SOURCE
-                )
-                source_mask = conditional_mask.any(dim=-1)
-                source_logits = logits[0].float().masked_fill(~source_mask, -1e9)
-                conditional_logits = logits[1].float().masked_fill(~conditional_mask, -1e9)
+                source = torch.zeros(len(seeds), dtype=torch.long, device=device)
                 for index in np.flatnonzero(active):
                     seed = int(seeds[index])
                     generator = generators.get(seed)
@@ -476,19 +486,28 @@ def evaluate_policy(
                             _evaluation_generator_seed(seed)
                         )
                         generators[seed] = generator
-                    source = torch.multinomial(
-                        torch.softmax(source_logits[index] / args.eval_temperature, dim=0),
+                    source[index] = torch.multinomial(
+                        torch.softmax(source_dist.logits[index] / args.eval_temperature, dim=0),
                         1,
                         generator=generator,
                     ).squeeze(0)
-                    parameter = torch.multinomial(
+            logits = _model_policy_logits(model, encoded, source)
+            if not all(bool(torch.isfinite(part).all().item()) for part in logits):
+                raise FloatingPointError("non-finite policy logits during evaluation")
+            conditional_dist = _policy_distributions(logits, mask, source)[1]
+            if args.eval_temperature == 0.0:
+                parameter = conditional_dist.logits.argmax(dim=1)
+            else:
+                parameter = torch.zeros(len(seeds), dtype=torch.long, device=device)
+                for index in np.flatnonzero(active):
+                    parameter[index] = torch.multinomial(
                         torch.softmax(
-                            conditional_logits[index, source] / args.eval_temperature, dim=0
+                            conditional_dist.logits[index] / args.eval_temperature, dim=0
                         ),
                         1,
-                        generator=generator,
+                        generator=generators[int(seeds[index])],
                     ).squeeze(0)
-                    actions[index] = source * ACTIONS_PER_SOURCE + parameter
+            actions = source * ACTIONS_PER_SOURCE + parameter
         return actions.cpu().numpy()
 
     was_training = model.training
@@ -537,6 +556,7 @@ def collect_rollout(
                 **{f"obs_{key}": spec for key, spec in observation_specs.items()},
                 "actions": RolloutFieldSpec((), torch.int64, torch.device("cpu")),
                 "logprobs": RolloutFieldSpec((), torch.float32, torch.device("cpu")),
+                "source_logprobs": RolloutFieldSpec((), torch.float32, torch.device("cpu")),
                 "rewards": RolloutFieldSpec((), torch.float32, torch.device("cpu")),
                 "dones": RolloutFieldSpec((), torch.float32, torch.device("cpu")),
                 "scores": RolloutFieldSpec((), torch.int64, torch.device("cpu")),
@@ -566,17 +586,18 @@ def collect_rollout(
         _synchronize_device(device)
         forward_started = time.perf_counter()
         with torch.inference_mode():
-            logits = _model_policy_logits(model, encoded)
+            source_logits = _model_source_logits(model, encoded)
+            if not bool(torch.isfinite(source_logits).all().item()):
+                raise FloatingPointError("non-finite source logits during rollout")
+            source_dist = _source_distribution(source_logits, mask)
+            source = source_dist.sample()
+            logits = _model_policy_logits(model, encoded, source)
             if not all(bool(torch.isfinite(part).all().item()) for part in logits):
                 raise FloatingPointError(
                     "non-finite actor output during rollout; the model weights became non-finite"
                 )
-            distributions = _policy_distributions(logits, mask)
-            source = distributions[0].sample()
-            conditional_logits = distributions[1].logits[
-                torch.arange(source.shape[0], device=device), source
-            ]
-            parameter = Categorical(logits=conditional_logits).sample()
+            distributions = _policy_distributions(logits, mask, source)
+            parameter = distributions[1].sample()
             action = source * ACTIONS_PER_SOURCE + parameter
             logprob = _action_logprob(distributions, action)
         _synchronize_device(device)
@@ -593,6 +614,7 @@ def collect_rollout(
             **stored_observations,
             actions=action.cpu(),
             logprobs=logprob.float().cpu(),
+            source_logprobs=source_dist.log_prob(source).float().cpu(),
             rewards=torch.from_numpy(result.reward.copy()),
             dones=torch.from_numpy(result.done.astype(np.float32)),
             scores=torch.from_numpy(result.score.copy()),
@@ -701,6 +723,7 @@ def update_model(
     observations = _flatten_observations(rollout, device=device, keys=OBSERVATION_KEYS[:-1])
     actions = rollout["actions"].flatten().to(device)
     old_logprobs = rollout["logprobs"].flatten().to(device)
+    behavior_source_logprobs = rollout["source_logprobs"].flatten().to(device)
     advantages = rollout["advantages"].flatten().to(device)
     returns = rollout["returns"].flatten().to(device)
     masks = rollout["masks"].flatten(0, 1).to(device)
@@ -758,7 +781,8 @@ def update_model(
             if profile_timing:
                 _synchronize_device(device)
             model_forward_started = time.perf_counter()
-            logits, value = _model_forward(model, observation_batch)
+            source_ids = torch.div(actions[index], ACTIONS_PER_SOURCE, rounding_mode="floor")
+            logits, value = _model_forward(model, observation_batch, source_ids)
             if profile_timing:
                 _synchronize_device(device)
             model_forward_elapsed = time.perf_counter() - model_forward_started
@@ -776,7 +800,7 @@ def update_model(
                     f"source=({tensor_range(logits[0])}) "
                     f"conditional=({tensor_range(logits[1])}) value=({tensor_range(value)})"
                 )
-            distributions = _policy_distributions(logits, masks[index])
+            distributions = _policy_distributions(logits, masks[index], source_ids)
             new_logprob = _action_logprob(distributions, actions[index])
             proximal_logprob = None
             proximal_distributions = None
@@ -784,10 +808,14 @@ def update_model(
                 _synchronize_device(device)
                 proximal_forward_started = time.perf_counter()
                 with torch.inference_mode():
-                    proximal_logits = _proximal_policy_logits(proximal_model, observation_batch)
+                    proximal_logits = _proximal_policy_logits(
+                        proximal_model, observation_batch, source_ids
+                    )
                     if not all(bool(torch.isfinite(part).all().item()) for part in proximal_logits):
                         raise FloatingPointError("non-finite proximal policy logits")
-                    proximal_distributions = _policy_distributions(proximal_logits, masks[index])
+                    proximal_distributions = _policy_distributions(
+                        proximal_logits, masks[index], source_ids
+                    )
                     proximal_logprob = _action_logprob(proximal_distributions, actions[index])
                 _synchronize_device(device)
                 proximal_forward_seconds += time.perf_counter() - proximal_forward_started
@@ -816,7 +844,9 @@ def update_model(
             assert policy.proximal_behavior_ratio is not None
             policy_loss = policy.loss
             value_loss = 0.5 * (value.float() - returns[index]).square().mean()
-            entropy = _policy_entropy(distributions).mean()
+            entropy = _policy_entropy(
+                distributions, source_ids, behavior_source_logprobs[index]
+            ).mean()
             weighted_policy_loss = policy_loss
             weighted_value_loss = args.value_coef * value_loss
             entropy_loss = -args.entropy_coef * entropy
@@ -926,7 +956,14 @@ def update_model(
                 )
                 with torch.no_grad():
                     proximal_current_kl_total += float(
-                        _policy_kl(proximal_distributions, distributions).mean().item()
+                        _policy_kl(
+                            proximal_distributions,
+                            distributions,
+                            source_ids,
+                            behavior_source_logprobs[index],
+                        )
+                        .mean()
+                        .item()
                     )
                 importance_weight = policy.proximal_behavior_ratio
                 proximal_behavior_ratio_sum += float(importance_weight.sum().item())
@@ -1098,6 +1135,7 @@ def main() -> None:
             },
             "actions": RolloutFieldSpec((), torch.int64, torch.device("cpu")),
             "logprobs": RolloutFieldSpec((), torch.float32, torch.device("cpu")),
+            "source_logprobs": RolloutFieldSpec((), torch.float32, torch.device("cpu")),
             "rewards": RolloutFieldSpec((), torch.float32, torch.device("cpu")),
             "dones": RolloutFieldSpec((), torch.float32, torch.device("cpu")),
             "scores": RolloutFieldSpec((), torch.int64, torch.device("cpu")),

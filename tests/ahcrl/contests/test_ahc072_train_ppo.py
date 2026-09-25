@@ -35,9 +35,10 @@ def test_model_creation_from_smoke_config() -> None:
         torch.zeros(1, 20, 20, dtype=torch.uint8),
         torch.zeros(1, 8, 20, 20, dtype=torch.uint8),
         torch.zeros(1, ACTION_COUNT, dtype=torch.uint8),
+        torch.zeros(1, dtype=torch.long),
     )
     assert source_logits.shape == (1, 400)
-    assert conditional_logits.shape == (1, 400, ACTION_COUNT // 400)
+    assert conditional_logits.shape == (1, ACTION_COUNT // 400)
 
 
 def test_ppo_modula_config_enables_wandb_and_modula() -> None:

@@ -201,6 +201,7 @@ class _ActionHead(nn.Module):
         heights: torch.Tensor,
         action_mask: torch.Tensor,
         floor: torch.Tensor,
+        source_ids: torch.Tensor,
     ) -> torch.Tensor:
         batch, channels, _, _ = spatial.shape
         cells = spatial.flatten(2).transpose(1, 2)
@@ -221,8 +222,8 @@ class _ActionHead(nn.Module):
         dr = torch.tensor(DIRECTION_DELTAS, device=spatial.device)[directions]
         delta_row = dr[:, 0] * lengths
         delta_col = dr[:, 1] * lengths
-        dest_row = source_rows[:, None] + delta_row[None, :]
-        dest_col = source_cols[:, None] + delta_col[None, :]
+        dest_row = source_rows[source_ids, None] + delta_row[None, :]
+        dest_col = source_cols[source_ids, None] + delta_col[None, :]
         in_bounds = (
             (dest_row >= 0)
             & (dest_row < MAX_BOARD_SIZE)
@@ -232,29 +233,26 @@ class _ActionHead(nn.Module):
         destination_ids = dest_row.clamp(0, MAX_BOARD_SIZE - 1) * MAX_BOARD_SIZE + dest_col.clamp(
             0, MAX_BOARD_SIZE - 1
         )
-        destination = cells.gather(
-            1,
-            destination_ids.reshape(1, -1, 1).expand(batch, -1, channels),
-        ).reshape(batch, BOARD_AREA, ACTIONS_PER_SOURCE, channels)
-        source = cells[:, :, None, :].expand(-1, -1, ACTIONS_PER_SOURCE, -1)
-        source_height = cell_heights[:, :, None].expand(-1, -1, ACTIONS_PER_SOURCE)
-        destination_height = cell_heights.gather(
-            1, destination_ids.reshape(1, -1).expand(batch, -1)
-        ).reshape(batch, BOARD_AREA, ACTIONS_PER_SOURCE)
-        keep = retained.view(1, 1, -1).expand(batch, BOARD_AREA, -1)
+        destination = cells.gather(1, destination_ids.unsqueeze(-1).expand(-1, -1, channels))
+        source = cells.gather(1, source_ids[:, None, None].expand(-1, 1, channels)).expand(
+            -1, ACTIONS_PER_SOURCE, -1
+        )
+        source_height = cell_heights.gather(1, source_ids[:, None]).expand(-1, ACTIONS_PER_SOURCE)
+        destination_height = cell_heights.gather(1, destination_ids)
+        keep = retained.view(1, -1).expand(batch, -1)
         moved = (source_height - keep).clamp(0, MAX_STACK_HEIGHT)
         parameter = torch.cat(
             (
                 self.retained_embedding(retained)
-                .view(1, 1, ACTIONS_PER_SOURCE, 8)
-                .expand(batch, BOARD_AREA, -1, -1),
+                .view(1, ACTIONS_PER_SOURCE, 8)
+                .expand(batch, -1, -1),
                 self.direction_embedding(directions)
-                .view(1, 1, ACTIONS_PER_SOURCE, 8)
-                .expand(batch, BOARD_AREA, -1, -1),
+                .view(1, ACTIONS_PER_SOURCE, 8)
+                .expand(batch, -1, -1),
                 self.length_embedding(lengths - 1)
-                .view(1, 1, ACTIONS_PER_SOURCE, 8)
-                .expand(batch, BOARD_AREA, -1, -1),
-                self.moved_embedding(moved).view(batch, BOARD_AREA, ACTIONS_PER_SOURCE, 8),
+                .view(1, ACTIONS_PER_SOURCE, 8)
+                .expand(batch, -1, -1),
+                self.moved_embedding(moved),
                 (
                     torch.stack(
                         (
@@ -262,24 +260,28 @@ class _ActionHead(nn.Module):
                             moved.to(spatial.dtype) / MAX_STACK_HEIGHT,
                             source_height.to(spatial.dtype) / MAX_STACK_HEIGHT,
                             destination_height.to(spatial.dtype) / MAX_STACK_HEIGHT,
-                            lengths.view(1, 1, -1).expand(batch, BOARD_AREA, -1).to(spatial.dtype)
+                            lengths.view(1, -1).expand(batch, -1).to(spatial.dtype)
                             / MAX_STACK_HEIGHT,
                         ),
                         dim=-1,
                     )
                 ),
-                action_mask.reshape(batch, BOARD_AREA, ACTIONS_PER_SOURCE, 1).to(spatial.dtype),
+                action_mask.reshape(batch, BOARD_AREA, ACTIONS_PER_SOURCE)
+                .gather(1, source_ids[:, None, None].expand(-1, 1, ACTIONS_PER_SOURCE))
+                .squeeze(1)
+                .unsqueeze(-1)
+                .to(spatial.dtype),
             ),
             dim=-1,
         )
-        pooled_features = self.pool_branch(pooled)[:, None, None, :]
+        pooled_features = self.pool_branch(pooled)[:, None, :]
         fused = (
             self.source_branch(source)
-            + self.destination_branch(destination * in_bounds[None, :, :, None])
+            + self.destination_branch(destination * in_bounds[:, :, None])
             + pooled_features
             + self.parameter_branch(parameter)
         ) / 4.0
-        return self.fusion(fused).squeeze(-1).reshape(batch, ACTION_COUNT)
+        return self.fusion(fused).squeeze(-1)
 
 
 class _Actor(nn.Module):
@@ -293,25 +295,37 @@ class _Actor(nn.Module):
         )
         self.head = _ActionHead(channels)
 
-    def forward(
+    def source_logits(
         self,
         floor: torch.Tensor,
         nests: torch.Tensor,
         stacks: torch.Tensor,
         action_mask: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        spatial, heights, valid = self.encoder(floor, nests, stacks, action_mask)
+    ) -> torch.Tensor:
+        spatial, _, valid = self.encoder(floor, nests, stacks, action_mask)
+        return self._source_logits(spatial, valid)
+
+    def _source_logits(self, spatial: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
         cells = spatial.flatten(2).transpose(1, 2)
         cell_valid = valid.flatten(1)
         mean = (cells * cell_valid.unsqueeze(-1)).sum(1) / cell_valid.sum(
             1, keepdim=True
         ).clamp_min(1)
         source_input = torch.cat((cells, mean[:, None, :].expand_as(cells)), dim=-1)
-        source_logits = self.source_head(source_input).squeeze(-1)
-        conditional_logits = self.head(spatial, heights, action_mask, floor).reshape(
-            -1, BOARD_AREA, ACTIONS_PER_SOURCE
+        return self.source_head(source_input).squeeze(-1)
+
+    def forward(
+        self,
+        floor: torch.Tensor,
+        nests: torch.Tensor,
+        stacks: torch.Tensor,
+        action_mask: torch.Tensor,
+        source_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        spatial, heights, valid = self.encoder(floor, nests, stacks, action_mask)
+        return self._source_logits(spatial, valid), self.head(
+            spatial, heights, action_mask, floor, source_ids
         )
-        return source_logits, conditional_logits
 
 
 class _Critic(nn.Module):
@@ -383,9 +397,19 @@ class PPOModel(nn.Module):
         nests: torch.Tensor,
         stacks: torch.Tensor,
         action_mask: torch.Tensor,
+        source_ids: torch.Tensor,
     ) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
         inputs = (floor, nests, stacks, action_mask)
-        return self.policy(*inputs), self.value(*inputs)
+        return self.policy(*inputs, source_ids), self.value(*inputs)
+
+    def source_logits(
+        self,
+        floor: torch.Tensor,
+        nests: torch.Tensor,
+        stacks: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.policy.source_logits(floor, nests, stacks, action_mask)
 
     def policy_logits(
         self,
@@ -393,8 +417,9 @@ class PPOModel(nn.Module):
         nests: torch.Tensor,
         stacks: torch.Tensor,
         action_mask: torch.Tensor,
+        source_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.policy(floor, nests, stacks, action_mask)
+        return self.policy(floor, nests, stacks, action_mask, source_ids)
 
     def value_predictions(
         self,

@@ -11,6 +11,7 @@ from ahcrl.contests.ahc072.train_ppo import (
     _action_logprob,
     _policy_distributions,
     _policy_entropy,
+    _source_distribution,
 )
 
 
@@ -25,10 +26,16 @@ def test_ahc072_model_outputs_policy_and_value() -> None:
     source = 5 * MAX_BOARD_SIZE + 5
     action_mask[0, source * ACTIONS_PER_SOURCE : source * ACTIONS_PER_SOURCE + 4] = 1
 
-    (source_logits, conditional_logits), values = model(floor, nests, stacks, action_mask)
+    source_ids = torch.tensor([source])
+    (source_logits, conditional_logits), values = model(
+        floor, nests, stacks, action_mask, source_ids
+    )
 
     assert source_logits.shape == (1, MAX_BOARD_SIZE * MAX_BOARD_SIZE)
-    assert conditional_logits.shape == (1, MAX_BOARD_SIZE * MAX_BOARD_SIZE, ACTIONS_PER_SOURCE)
+    assert conditional_logits.shape == (1, ACTIONS_PER_SOURCE)
+    torch.testing.assert_close(
+        model.source_logits(floor, nests, stacks, action_mask), source_logits
+    )
     assert values.shape == (1,)
     assert torch.isfinite(source_logits).all()
     assert torch.isfinite(conditional_logits).all()
@@ -37,16 +44,39 @@ def test_ahc072_model_outputs_policy_and_value() -> None:
 
 def test_autoregressive_policy_respects_source_and_conditional_masks() -> None:
     source_logits = torch.tensor([[0.0, 2.0] + [0.0] * 398])
-    conditional_logits = torch.zeros(1, 400, ACTIONS_PER_SOURCE)
-    conditional_logits[0, 1, 1] = 3.0
+    conditional_logits = torch.zeros(1, ACTIONS_PER_SOURCE)
+    conditional_logits[0, 1] = 3.0
     mask = torch.zeros(1, ACTION_COUNT, dtype=torch.bool)
     mask[0, 0] = True
     mask[0, ACTIONS_PER_SOURCE + 1] = True
-    distributions = _policy_distributions((source_logits, conditional_logits), mask)
+    distributions = _policy_distributions(
+        (source_logits, conditional_logits), mask, torch.tensor([1])
+    )
 
     assert distributions[0].probs[0, 2:].sum() == 0
-    assert distributions[1].probs[0, 1, 1] == 1
+    assert distributions[1].probs[0, 1] == 1
     actions = torch.tensor([ACTIONS_PER_SOURCE + 1])
     expected = distributions[0].log_prob(torch.tensor([1]))
     torch.testing.assert_close(_action_logprob(distributions, actions), expected)
     torch.testing.assert_close(_policy_entropy(distributions), distributions[0].entropy())
+
+
+def test_selected_source_policy_logprob_backpropagates() -> None:
+    model = PPOModel(channels=8, spatial_blocks=1)
+    floor = torch.ones(2, MAX_BOARD_SIZE, MAX_BOARD_SIZE, dtype=torch.uint8)
+    nests = torch.zeros_like(floor)
+    stacks = torch.zeros(2, MAX_STACK_HEIGHT, MAX_BOARD_SIZE, MAX_BOARD_SIZE, dtype=torch.uint8)
+    stacks[:, 0, 5, 5] = 1
+    mask = torch.zeros(2, ACTION_COUNT, dtype=torch.uint8)
+    sources = torch.tensor([5 * MAX_BOARD_SIZE + 5, 5 * MAX_BOARD_SIZE + 5])
+    mask[:, sources[0] * ACTIONS_PER_SOURCE : (sources[0] + 1) * ACTIONS_PER_SOURCE] = 1
+    source_logits = model.source_logits(floor, nests, stacks, mask)
+    sampled_sources = _source_distribution(source_logits, mask.bool()).sample()
+    assert torch.equal(sampled_sources, sources)
+    logits = model.policy_logits(floor, nests, stacks, mask, sampled_sources)
+    distributions = _policy_distributions(logits, mask.bool(), sampled_sources)
+    actions = sampled_sources * ACTIONS_PER_SOURCE + 1
+    loss = -_action_logprob(distributions, actions).mean()
+    loss.backward()
+    assert model.policy.source_head[0].weight.grad is not None
+    assert model.policy.head.parameter_branch.weight.grad is not None
