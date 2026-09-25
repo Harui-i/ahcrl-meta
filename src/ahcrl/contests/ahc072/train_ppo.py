@@ -99,7 +99,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "eval_fixed_rho": None,
     "eval_fixed_beta": None,
     "eval_max_operations": 100_000,
-    "model_architecture": "cell_stack_sequence_v3_autoregressive",
+    "model_architecture": "cell_stack_sequence_v4_source_conditioned",
     "model_channels": 64,
     "model_blocks": 4,
     "wandb_enabled": False,
@@ -1446,8 +1446,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     config["init_checkpoint"] = init_checkpoint
     if not isinstance(config["env_workers"], int) or config["env_workers"] < 0:
         raise ValueError("env_workers must be a non-negative integer")
-    if config["model_architecture"] != "cell_stack_sequence_v3_autoregressive":
-        raise ValueError("architecture must be cell_stack_sequence_v3_autoregressive")
+    if config["model_architecture"] != "cell_stack_sequence_v4_source_conditioned":
+        raise ValueError("architecture must be cell_stack_sequence_v4_source_conditioned")
     for key in ("model_channels", "model_blocks"):
         if config[key] <= 0:
             raise ValueError(f"{key} must be positive")

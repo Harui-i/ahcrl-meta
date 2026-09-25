@@ -170,118 +170,82 @@ class _BoardEncoder(nn.Module):
 
 
 class _ActionHead(nn.Module):
-    def __init__(self, channels: int) -> None:
+    """Score (destination cell, retained height) after conditioning on the source."""
+
+    def __init__(self, channels: int, spatial_blocks: int) -> None:
         super().__init__()
-        self.retained_embedding = ModularEmbedding(MAX_STACK_HEIGHT, 8)
-        self.direction_embedding = ModularEmbedding(4, 8)
-        self.length_embedding = ModularEmbedding(MAX_STACK_HEIGHT, 8)
-        self.moved_embedding = ModularEmbedding(MAX_STACK_HEIGHT + 1, 8)
-        self.source_branch = ModularLinear(channels, channels)
-        self.destination_branch = ModularLinear(channels, channels)
-        self.pool_branch = ModularLinear(channels * 2, channels)
-        self.parameter_branch = ModularLinear(32 + 5 + 1, channels)
-        self.fusion = ModularSequential(
+        self.condition_input = ModularSequential(
+            ModularLinear(channels * 2 + 3, channels),
             UnitGELU(),
-            ModularLinear(channels, channels),
+        )
+        self.condition_spatial = SpatialStack(channels, spatial_blocks)
+        self.readout = ModularSequential(
             UnitGELU(),
-            ModularReadoutLinear(channels, 1, bias=False),
+            ModularReadoutLinear(channels, MAX_STACK_HEIGHT, bias=False),
         )
         keep, direction, length = _action_parameter_layout()
         self.register_buffer("retained", keep)
-        self.register_buffer("direction", direction)
-        self.register_buffer("length", length)
         rows = torch.arange(MAX_BOARD_SIZE).repeat_interleave(MAX_BOARD_SIZE)
         cols = torch.arange(MAX_BOARD_SIZE).repeat(MAX_BOARD_SIZE)
         self.register_buffer("source_rows", rows)
         self.register_buffer("source_cols", cols)
+        dr = torch.tensor(DIRECTION_DELTAS, dtype=torch.long)[direction]
+        self.register_buffer("delta_row", dr[:, 0] * length)
+        self.register_buffer("delta_col", dr[:, 1] * length)
+
+    def _destination_ids(self, source_ids: torch.Tensor) -> torch.Tensor:
+        rows = cast(torch.Tensor, self.source_rows)[source_ids, None]
+        cols = cast(torch.Tensor, self.source_cols)[source_ids, None]
+        dest_row = rows + cast(torch.Tensor, self.delta_row)[None, :]
+        dest_col = cols + cast(torch.Tensor, self.delta_col)[None, :]
+        # Illegal out-of-board candidates are masked by the policy distribution.
+        return dest_row.clamp(0, MAX_BOARD_SIZE - 1) * MAX_BOARD_SIZE + dest_col.clamp(
+            0, MAX_BOARD_SIZE - 1
+        )
 
     def forward(
         self,
         spatial: torch.Tensor,
-        heights: torch.Tensor,
-        action_mask: torch.Tensor,
         floor: torch.Tensor,
         source_ids: torch.Tensor,
     ) -> torch.Tensor:
         batch, channels, _, _ = spatial.shape
         cells = spatial.flatten(2).transpose(1, 2)
-        cell_heights = heights.reshape(batch, BOARD_AREA)
-        valid = floor.reshape(batch, BOARD_AREA).to(spatial.dtype)
-        denom = valid.sum(dim=1, keepdim=True).clamp_min(1.0)
-        mean = (cells * valid.unsqueeze(-1)).sum(dim=1) / denom
-        maximum = cells.masked_fill(valid.unsqueeze(-1) <= 0, torch.finfo(spatial.dtype).min).amax(
-            dim=1
-        )
-        pooled = torch.cat((mean, maximum), dim=-1)
-
-        directions = cast(torch.Tensor, self.direction)
-        lengths = cast(torch.Tensor, self.length)
-        retained = cast(torch.Tensor, self.retained)
-        source_rows = cast(torch.Tensor, self.source_rows)
-        source_cols = cast(torch.Tensor, self.source_cols)
-        dr = torch.tensor(DIRECTION_DELTAS, device=spatial.device)[directions]
-        delta_row = dr[:, 0] * lengths
-        delta_col = dr[:, 1] * lengths
-        dest_row = source_rows[source_ids, None] + delta_row[None, :]
-        dest_col = source_cols[source_ids, None] + delta_col[None, :]
-        in_bounds = (
-            (dest_row >= 0)
-            & (dest_row < MAX_BOARD_SIZE)
-            & (dest_col >= 0)
-            & (dest_col < MAX_BOARD_SIZE)
-        )
-        destination_ids = dest_row.clamp(0, MAX_BOARD_SIZE - 1) * MAX_BOARD_SIZE + dest_col.clamp(
-            0, MAX_BOARD_SIZE - 1
-        )
-        destination = cells.gather(1, destination_ids.unsqueeze(-1).expand(-1, -1, channels))
-        source = cells.gather(1, source_ids[:, None, None].expand(-1, 1, channels)).expand(
-            -1, ACTIONS_PER_SOURCE, -1
-        )
-        source_height = cell_heights.gather(1, source_ids[:, None]).expand(-1, ACTIONS_PER_SOURCE)
-        destination_height = cell_heights.gather(1, destination_ids)
-        keep = retained.view(1, -1).expand(batch, -1)
-        moved = (source_height - keep).clamp(0, MAX_STACK_HEIGHT)
-        parameter = torch.cat(
+        source = cells.gather(1, source_ids[:, None, None].expand(-1, 1, channels))
+        source_row = cast(torch.Tensor, self.source_rows)[source_ids]
+        source_col = cast(torch.Tensor, self.source_cols)[source_ids]
+        row_delta = (cast(torch.Tensor, self.source_rows)[None, :] - source_row[:, None]).to(
+            spatial.dtype
+        ) / MAX_BOARD_SIZE
+        col_delta = (cast(torch.Tensor, self.source_cols)[None, :] - source_col[:, None]).to(
+            spatial.dtype
+        ) / MAX_BOARD_SIZE
+        marker = torch.nn.functional.one_hot(source_ids, BOARD_AREA).to(spatial.dtype)
+        condition = torch.cat(
             (
-                self.retained_embedding(retained)
-                .view(1, ACTIONS_PER_SOURCE, 8)
-                .expand(batch, -1, -1),
-                self.direction_embedding(directions)
-                .view(1, ACTIONS_PER_SOURCE, 8)
-                .expand(batch, -1, -1),
-                self.length_embedding(lengths - 1)
-                .view(1, ACTIONS_PER_SOURCE, 8)
-                .expand(batch, -1, -1),
-                self.moved_embedding(moved),
-                (
-                    torch.stack(
-                        (
-                            keep.to(spatial.dtype) / MAX_STACK_HEIGHT,
-                            moved.to(spatial.dtype) / MAX_STACK_HEIGHT,
-                            source_height.to(spatial.dtype) / MAX_STACK_HEIGHT,
-                            destination_height.to(spatial.dtype) / MAX_STACK_HEIGHT,
-                            lengths.view(1, -1).expand(batch, -1).to(spatial.dtype)
-                            / MAX_STACK_HEIGHT,
-                        ),
-                        dim=-1,
-                    )
-                ),
-                action_mask.reshape(batch, BOARD_AREA, ACTIONS_PER_SOURCE)
-                .gather(1, source_ids[:, None, None].expand(-1, 1, ACTIONS_PER_SOURCE))
-                .squeeze(1)
-                .unsqueeze(-1)
-                .to(spatial.dtype),
+                cells,
+                source.expand(-1, BOARD_AREA, -1),
+                marker.unsqueeze(-1),
+                row_delta.unsqueeze(-1),
+                col_delta.unsqueeze(-1),
             ),
             dim=-1,
         )
-        pooled_features = self.pool_branch(pooled)[:, None, :]
-        fused = (
-            self.source_branch(source)
-            + self.destination_branch(destination * in_bounds[:, :, None])
-            + pooled_features
-            + self.parameter_branch(parameter)
-        ) / 4.0
-        return self.fusion(fused).squeeze(-1)
+        conditioned = (
+            self.condition_input(condition)
+            .transpose(1, 2)
+            .reshape(batch, channels, MAX_BOARD_SIZE, MAX_BOARD_SIZE)
+        )
+        conditioned = self.condition_spatial(conditioned, floor)
+        cell_logits = self.readout(conditioned.flatten(2).transpose(1, 2))
+        destination_ids = self._destination_ids(source_ids)
+        destination_logits = cell_logits.gather(
+            1, destination_ids.unsqueeze(-1).expand(-1, -1, MAX_STACK_HEIGHT)
+        )
+        return destination_logits.gather(
+            2,
+            cast(torch.Tensor, self.retained).view(1, ACTIONS_PER_SOURCE, 1).expand(batch, -1, -1),
+        ).squeeze(-1)
 
 
 class _Actor(nn.Module):
@@ -293,7 +257,7 @@ class _Actor(nn.Module):
             UnitGELU(),
             ModularReadoutLinear(channels, 1, bias=False),
         )
-        self.head = _ActionHead(channels)
+        self.head = _ActionHead(channels, spatial_blocks)
 
     def source_logits(
         self,
@@ -322,10 +286,8 @@ class _Actor(nn.Module):
         action_mask: torch.Tensor,
         source_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        spatial, heights, valid = self.encoder(floor, nests, stacks, action_mask)
-        return self._source_logits(spatial, valid), self.head(
-            spatial, heights, action_mask, floor, source_ids
-        )
+        spatial, _, valid = self.encoder(floor, nests, stacks, action_mask)
+        return self._source_logits(spatial, valid), self.head(spatial, floor, source_ids)
 
 
 class _Critic(nn.Module):
@@ -367,13 +329,13 @@ class PPOModel(nn.Module):
     def __init__(
         self,
         *,
-        architecture: str = "cell_stack_sequence_v3_autoregressive",
+        architecture: str = "cell_stack_sequence_v4_source_conditioned",
         channels: int = 64,
         spatial_blocks: int = 4,
         blocks: int | None = None,
     ) -> None:
         super().__init__()
-        if architecture != "cell_stack_sequence_v3_autoregressive":
+        if architecture != "cell_stack_sequence_v4_source_conditioned":
             raise ValueError(f"unsupported AHC072 architecture: {architecture}")
         if blocks is not None:
             spatial_blocks = blocks

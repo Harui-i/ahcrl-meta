@@ -1,3 +1,5 @@
+from typing import cast
+
 import torch
 
 from ahcrl.contests.ahc072.encoder import (
@@ -79,4 +81,24 @@ def test_selected_source_policy_logprob_backpropagates() -> None:
     loss = -_action_logprob(distributions, actions).mean()
     loss.backward()
     assert model.policy.source_head[0].weight.grad is not None
-    assert model.policy.head.parameter_branch.weight.grad is not None
+    parameters = dict(model.policy.head.named_parameters())
+    assert parameters["condition_input.0.weight"].grad is not None
+    assert parameters["readout.1.weight"].grad is not None
+
+
+def test_action_head_maps_destination_and_retained_height_to_action_order() -> None:
+    model = PPOModel(channels=8, spatial_blocks=1)
+    source = torch.tensor([5 * MAX_BOARD_SIZE + 5])
+    destinations = model.policy.head._destination_ids(source)[0]
+    retained = cast(torch.Tensor, model.policy.head.retained)
+
+    # k=0 allows one step in each direction, followed by k=1 with lengths 1 and 2.
+    assert destinations[:4].tolist() == [
+        4 * MAX_BOARD_SIZE + 5,
+        6 * MAX_BOARD_SIZE + 5,
+        5 * MAX_BOARD_SIZE + 4,
+        5 * MAX_BOARD_SIZE + 6,
+    ]
+    assert retained[:4].tolist() == [0, 0, 0, 0]
+    assert destinations[4:6].tolist() == [4 * MAX_BOARD_SIZE + 5, 3 * MAX_BOARD_SIZE + 5]
+    assert retained[4:6].tolist() == [1, 1]

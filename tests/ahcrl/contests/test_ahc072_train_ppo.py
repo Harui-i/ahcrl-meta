@@ -16,7 +16,7 @@ def test_defaults_use_modula_and_proximal_ewma() -> None:
     assert args.proximal_ewma
     assert args.proximal_ewma_com == 256.0
     assert args.max_operations == 100_000
-    assert DEFAULT_CONFIG["model_architecture"] == "cell_stack_sequence_v3_autoregressive"
+    assert DEFAULT_CONFIG["model_architecture"] == "cell_stack_sequence_v4_source_conditioned"
 
 
 def test_configured_operation_limit_and_generator_options_parse() -> None:
@@ -29,7 +29,7 @@ def test_configured_operation_limit_and_generator_options_parse() -> None:
 def test_model_creation_from_smoke_config() -> None:
     args = parse_args(["--config", "contests/ahc-072/configs/ppo_smoke.toml"])
     model = create_model(args, torch.device("cpu"))
-    assert model.architecture == "cell_stack_sequence_v3_autoregressive"
+    assert model.architecture == "cell_stack_sequence_v4_source_conditioned"
     source_logits, conditional_logits = model.policy_logits(
         torch.zeros(1, 20, 20, dtype=torch.uint8),
         torch.zeros(1, 20, 20, dtype=torch.uint8),
