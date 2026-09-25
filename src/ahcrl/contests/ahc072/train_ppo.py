@@ -421,13 +421,12 @@ def _observation_tensors(
 def _flatten_observations(
     stored: dict[str, torch.Tensor],
     *,
-    device: torch.device,
     keys: tuple[str, ...] = OBSERVATION_KEYS,
 ) -> tuple[torch.Tensor, ...]:
     tensors = []
     for key in keys:
         value = stored[key] if key in stored else stored[f"obs_{key}"]
-        tensors.append(value.flatten(0, 1).to(device))
+        tensors.append(value.flatten(0, 1))
     return tuple(tensors)
 
 
@@ -642,8 +641,8 @@ def collect_rollout(
     critic_forward_seconds += critic_elapsed
     critic_next_forward_seconds += critic_elapsed
     stored = rollout_buffer.as_dict()
-    flat_observations = _flatten_observations(stored, device=device, keys=OBSERVATION_KEYS[:-1])
-    flat_masks = stored["masks"].flatten(0, 1).to(device=device, dtype=torch.uint8)
+    flat_observations = _flatten_observations(stored, keys=OBSERVATION_KEYS[:-1])
+    flat_masks = stored["masks"].flatten(0, 1)
     batch_size = min(max(int(args.minibatch_size), 1), flat_observations[0].shape[0])
     values: list[torch.Tensor] = []
     for start in range(0, flat_observations[0].shape[0], batch_size):
@@ -653,7 +652,8 @@ def collect_rollout(
         with torch.inference_mode():
             value = _model_value(
                 model,
-                tuple(item[index] for item in flat_observations) + (flat_masks[index],),
+                tuple(item[index].to(device) for item in flat_observations)
+                + (flat_masks[index].to(device=device, dtype=torch.uint8),),
             )
             if not bool(torch.isfinite(value).all().item()):
                 raise FloatingPointError("non-finite critic output after rollout")
@@ -720,13 +720,13 @@ def update_model(
     profile_timing = args.timing_log_interval > 0
     if (proximal_ewma is None) != (proximal_model is None):
         raise ValueError("proximal EWMA state and model must be provided together")
-    observations = _flatten_observations(rollout, device=device, keys=OBSERVATION_KEYS[:-1])
-    actions = rollout["actions"].flatten().to(device)
-    old_logprobs = rollout["logprobs"].flatten().to(device)
-    behavior_source_logprobs = rollout["source_logprobs"].flatten().to(device)
-    advantages = rollout["advantages"].flatten().to(device)
-    returns = rollout["returns"].flatten().to(device)
-    masks = rollout["masks"].flatten(0, 1).to(device)
+    observations = _flatten_observations(rollout, keys=OBSERVATION_KEYS[:-1])
+    actions = rollout["actions"].flatten()
+    old_logprobs = rollout["logprobs"].flatten()
+    behavior_source_logprobs = rollout["source_logprobs"].flatten()
+    advantages = rollout["advantages"].flatten()
+    returns = rollout["returns"].flatten()
+    masks = rollout["masks"].flatten(0, 1)
     advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
     batch_size = observations[0].shape[0]
     minibatch_size = min(args.minibatch_size, batch_size)
@@ -767,21 +767,27 @@ def update_model(
     trust_region_stopped = False
     modula_trust_region = isinstance(optimizer, HybridModularOptimizer)
     for _ in range(args.epochs):
-        permutation = torch.randperm(batch_size, device=device)
+        permutation = torch.randperm(batch_size)
         for start in range(0, batch_size, minibatch_size):
             index = permutation[start : start + minibatch_size]
             if profile_timing:
                 _synchronize_device(device)
             minibatch_prepare_started = time.perf_counter()
-            observation_batch = tuple(item[index] for item in observations) + (
-                masks[index].to(dtype=torch.uint8),
+            mask_batch = masks[index].to(device)
+            observation_batch = tuple(item[index].to(device) for item in observations) + (
+                mask_batch.to(dtype=torch.uint8),
             )
+            action_batch = actions[index].to(device)
+            old_logprob_batch = old_logprobs[index].to(device)
+            behavior_source_logprob_batch = behavior_source_logprobs[index].to(device)
+            advantage_batch = advantages[index].to(device)
+            return_batch = returns[index].to(device)
             minibatch_prepare_elapsed = time.perf_counter() - minibatch_prepare_started
             minibatch_prepare_seconds += minibatch_prepare_elapsed
             if profile_timing:
                 _synchronize_device(device)
             model_forward_started = time.perf_counter()
-            source_ids = torch.div(actions[index], ACTIONS_PER_SOURCE, rounding_mode="floor")
+            source_ids = torch.div(action_batch, ACTIONS_PER_SOURCE, rounding_mode="floor")
             logits, value = _model_forward(model, observation_batch, source_ids)
             if profile_timing:
                 _synchronize_device(device)
@@ -800,8 +806,8 @@ def update_model(
                     f"source=({tensor_range(logits[0])}) "
                     f"conditional=({tensor_range(logits[1])}) value=({tensor_range(value)})"
                 )
-            distributions = _policy_distributions(logits, masks[index], source_ids)
-            new_logprob = _action_logprob(distributions, actions[index])
+            distributions = _policy_distributions(logits, mask_batch, source_ids)
+            new_logprob = _action_logprob(distributions, action_batch)
             proximal_logprob = None
             proximal_distributions = None
             if proximal_model is not None:
@@ -814,15 +820,15 @@ def update_model(
                     if not all(bool(torch.isfinite(part).all().item()) for part in proximal_logits):
                         raise FloatingPointError("non-finite proximal policy logits")
                     proximal_distributions = _policy_distributions(
-                        proximal_logits, masks[index], source_ids
+                        proximal_logits, mask_batch, source_ids
                     )
-                    proximal_logprob = _action_logprob(proximal_distributions, actions[index])
+                    proximal_logprob = _action_logprob(proximal_distributions, action_batch)
                 _synchronize_device(device)
                 proximal_forward_seconds += time.perf_counter() - proximal_forward_started
             policy = policy_surrogate(
                 new_logprob=new_logprob,
-                behavior_logprob=old_logprobs[index],
-                advantages=advantages[index],
+                behavior_logprob=old_logprob_batch,
+                advantages=advantage_batch,
                 clip=args.clip,
                 proximal_logprob=proximal_logprob,
                 max_abs_log_ratio=20.0 if modula_trust_region else None,
@@ -843,9 +849,9 @@ def update_model(
             assert policy.current_behavior_ratio is not None
             assert policy.proximal_behavior_ratio is not None
             policy_loss = policy.loss
-            value_loss = 0.5 * (value.float() - returns[index]).square().mean()
+            value_loss = 0.5 * (value.float() - return_batch).square().mean()
             entropy = _policy_entropy(
-                distributions, source_ids, behavior_source_logprobs[index]
+                distributions, source_ids, behavior_source_logprob_batch
             ).mean()
             weighted_policy_loss = policy_loss
             weighted_value_loss = args.value_coef * value_loss
@@ -952,7 +958,7 @@ def update_model(
             current_behavior_approx_kl_count += 1
             if proximal_logprob is not None and proximal_distributions is not None:
                 behavior_proximal_approx_kl_total += float(
-                    (old_logprobs[index] - proximal_logprob).mean().item()
+                    (old_logprob_batch - proximal_logprob).mean().item()
                 )
                 with torch.no_grad():
                     proximal_current_kl_total += float(
@@ -960,7 +966,7 @@ def update_model(
                             proximal_distributions,
                             distributions,
                             source_ids,
-                            behavior_source_logprobs[index],
+                            behavior_source_logprob_batch,
                         )
                         .mean()
                         .item()

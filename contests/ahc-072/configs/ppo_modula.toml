@@ -1,6 +1,6 @@
 [training]
 env_workers = 0
-num_envs = 256
+num_envs = 1024
 total_steps = 20000000
 rollout_steps = 256
 seed_start = 0
