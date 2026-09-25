@@ -2,6 +2,11 @@
 
 問題文とコンテスト固有の制約を確認してから実装する。
 
+オレの意気込み: RLで勝つぞ。　実装のときは、後方互換性を意識する必要性は普段より低い。せいぜい1ヶ月メンテできればいいし、ユーザーは自分だけだから。
+むしろ、コードベースをきれいに保つほうがメリットが大きい. Suttonのbitter lesson食わせてやるぞ。　AHCRLは成功者がいる。諦めなければきっとうまく行くから。
+
+READMEは一応読んでね。
+
 ## AtCoder rule
 
 I am currently participating in an AtCoder Heuristic Contest, and I will use this generative AI to assist in developing my solution.
