@@ -39,8 +39,8 @@ name = "ahc072-ppo-ewma-com256"
 tags = ["ahc072", "ppo-ewma", "ewma"]
 
 [evaluation]
-enabled = false
-max_operations = 100000
+enabled = true
+max_operations = 512
 
 [model]
 channels = 64
