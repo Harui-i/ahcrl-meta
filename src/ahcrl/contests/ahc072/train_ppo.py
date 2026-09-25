@@ -1,3 +1,1375 @@
-"""コンテスト固有の PPO-EWMA エントリポイント。"""
+"""PPO-EWMA trainer for the AHC072 cell-wise actor-critic."""
 
-# TODO: Rust環境とモデルの完成後、コンテスト固有の PPO-EWMA loop を実装する。
+import argparse
+import copy
+import math
+import time
+from pathlib import Path
+from typing import Any, cast
+
+import numpy as np
+import torch
+from torch import nn
+from torch.distributions import Categorical, kl_divergence
+
+from ahcrl.envs import RustVecEnv, cargo_server_command
+from ahcrl.nn.modula import validate_modula_graph
+from ahcrl.training import (
+    FixedSeedEvaluation,
+    FP32MasterWeights,
+    HybridModularOptimizer,
+    OptimizerLike,
+    RolloutBuffer,
+    RolloutFieldSpec,
+    TrainingProgress,
+    WandbConfig,
+    append_evaluation_record,
+    build_evaluation_metrics,
+    build_optimizer,
+    build_standard_ppo_metrics,
+    config_for_save,
+    evaluate_fixed_seeds,
+    finish_wandb,
+    get_wandb_run_id,
+    init_wandb,
+    load_initial_model,
+    load_latest_training_checkpoint,
+    optimizer_metrics,
+    prepare_run_dir,
+    resolve_config,
+    save_training_checkpoint,
+    update_run_state,
+    write_config,
+)
+from ahcrl.training.ppo import policy_surrogate, tensor_range
+
+from .model import PPOModel
+
+ROOT = Path(__file__).resolve().parents[4]
+RL_TOOLS_MANIFEST = ROOT / "contests" / "ahc-072" / "rl-tools" / "Cargo.toml"
+MODEL_DTYPE = torch.bfloat16
+DEFAULT_CONFIG: dict[str, Any] = {
+    "num_envs": 64,
+    "env_workers": 0,
+    "total_steps": 2_000_000,
+    "rollout_steps": 128,
+    "seed_start": 0,
+    "seed_stride": 1,
+    "fixed_n": None,
+    "fixed_k": None,
+    "fixed_rho": None,
+    "fixed_beta": None,
+    "max_operations": 100_000,
+    "device": "auto",
+    "compile": True,
+    "lr": 3e-4,
+    "optimizer": "modula",
+    "weight_decay": 0.01,
+    "modula_momentum": 0.95,
+    "modula_nesterov": True,
+    "modula_diagnostics_interval": 100,
+    "modula_initialize": True,
+    "modula_project": True,
+    "modula_target_kl": 0.03,
+    "gamma": 0.995,
+    "gae_lambda": 0.95,
+    "clip": 0.2,
+    "epochs": 4,
+    "minibatch_size": 1024,
+    "entropy_coef": 0.01,
+    "value_coef": 0.5,
+    "max_grad_norm": 0.5,
+    "proximal_ewma": True,
+    "proximal_ewma_com": 256.0,
+    "reward_scale": True,
+    "artifact_dir": ROOT / "contests/ahc-072/artifacts/ppo",
+    "checkpoint_interval_updates": 20,
+    # Print a one-line timing breakdown every N updates.  A positive value
+    # also enables CUDA synchronization around the extra timing boundaries;
+    # keep it at 0 for normal training to avoid profiling overhead.
+    "timing_log_interval": 0,
+    "eval_enabled": False,
+    "eval_seed_start": 0,
+    "eval_seed_num": 100,
+    "eval_seed_stride": 1,
+    "eval_temperature": 0.0,
+    "eval_fixed_n": None,
+    "eval_fixed_k": None,
+    "eval_fixed_rho": None,
+    "eval_fixed_beta": None,
+    "eval_max_operations": 100_000,
+    "model_architecture": "cell_stack_sequence_v2",
+    "model_channels": 64,
+    "model_blocks": 4,
+    "wandb_enabled": False,
+    "wandb_project": "ahcrl-meta",
+    "wandb_entity": None,
+    "wandb_name": None,
+    "wandb_mode": "online",
+    "wandb_tags": [],
+}
+RUNTIME_KEYS = {"run_dir", "resume_dir", "init_checkpoint"}
+EVALUATION_CONFIG_KEYS = {
+    "eval_enabled",
+    "eval_seed_start",
+    "eval_seed_num",
+    "eval_seed_stride",
+    "eval_temperature",
+    "eval_fixed_n",
+    "eval_fixed_k",
+    "eval_fixed_rho",
+    "eval_fixed_beta",
+    "eval_max_operations",
+}
+RESUME_ALLOWED_OVERRIDE_KEYS = {
+    "total_steps",
+    "epochs",
+    "lr",
+    "num_envs",
+    "env_workers",
+    "wandb_name",
+    "timing_log_interval",
+} | EVALUATION_CONFIG_KEYS
+WANDB_CONFIG_KEYS = {
+    "wandb_enabled",
+    "wandb_project",
+    "wandb_entity",
+    "wandb_name",
+    "wandb_mode",
+    "wandb_tags",
+}
+OPTIONAL_INTEGER_CONFIG_KEYS = {"fixed_n", "fixed_k", "eval_fixed_n", "eval_fixed_k"}
+OPTIONAL_FLOAT_CONFIG_KEYS = {"fixed_rho", "fixed_beta", "eval_fixed_rho", "eval_fixed_beta"}
+
+
+class RunningRewardScaler:
+    def __init__(self, epsilon: float = 1e-8) -> None:
+        self.epsilon = epsilon
+        self.count = 0
+        self.mean = 0.0
+        self.m2 = 0.0
+
+    def scale(self, rewards: torch.Tensor) -> torch.Tensor:
+        values = rewards.detach().float().flatten()
+        if values.numel():
+            batch_count = int(values.numel())
+            batch_mean = float(values.mean())
+            batch_m2 = float((values - batch_mean).square().sum())
+            if self.count == 0:
+                self.count, self.mean, self.m2 = batch_count, batch_mean, batch_m2
+            else:
+                total = self.count + batch_count
+                delta = batch_mean - self.mean
+                self.mean += delta * batch_count / total
+                self.m2 += batch_m2 + delta * delta * self.count * batch_count / total
+                self.count = total
+        std = max((self.m2 / max(self.count, 1)) ** 0.5, self.epsilon)
+        return rewards / std
+
+    def state_dict(self) -> dict[str, float | int]:
+        return {"epsilon": self.epsilon, "count": self.count, "mean": self.mean, "m2": self.m2}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.epsilon = float(state["epsilon"])
+        self.count = int(state["count"])
+        self.mean = float(state["mean"])
+        self.m2 = float(state["m2"])
+
+
+class ProximalPolicyEWMA:
+    """FP32で平均を保持し、actor専用の推論用モデルへ同期するproximal policy。"""
+
+    def __init__(
+        self,
+        model: PPOModel,
+        source_parameters: list[nn.Parameter],
+        center_of_mass: float,
+    ) -> None:
+        if not math.isfinite(center_of_mass) or center_of_mass <= 0.0:
+            raise ValueError("proximal_ewma_com must be finite and positive")
+        self.center_of_mass = center_of_mass
+        self.decay = center_of_mass / (center_of_mass + 1.0)
+        self.model = copy.deepcopy(model.policy)
+        self.model.eval()
+        source_parameter_names = [
+            name for name, parameter in model.named_parameters() if parameter.requires_grad
+        ]
+        if len(source_parameter_names) != len(source_parameters):
+            raise ValueError("proximal model parameter count mismatch")
+        self.parameter_indices = [
+            index for index, name in enumerate(source_parameter_names) if name.startswith("policy.")
+        ]
+        proximal_parameters = dict(self.model.named_parameters())
+        self.model_parameters = [
+            proximal_parameters[source_parameter_names[index].removeprefix("policy.")]
+            for index in self.parameter_indices
+        ]
+        for parameter in self.model.parameters():
+            parameter.requires_grad_(False)
+        self.master_parameters = [
+            source_parameters[index].detach().float().clone() for index in self.parameter_indices
+        ]
+        self.total_weight = 1.0
+        self.weighted_age = 0.0
+        self._copy_master_to_model()
+
+    @torch.no_grad()
+    def _copy_master_to_model(self) -> None:
+        for model_parameter, master_parameter in zip(
+            self.model_parameters, self.master_parameters, strict=True
+        ):
+            model_parameter.copy_(master_parameter.to(dtype=model_parameter.dtype))
+
+    @torch.no_grad()
+    def update(self, source_parameters: list[nn.Parameter]) -> None:
+        if len(source_parameters) <= max(self.parameter_indices, default=-1):
+            raise ValueError("proximal source parameter count mismatch")
+        previous_weight = self.total_weight
+        new_weight = 1.0 + self.decay * previous_weight
+        previous_coefficient = self.decay * previous_weight / new_weight
+        current_coefficient = 1.0 / new_weight
+        for proximal, index in zip(self.master_parameters, self.parameter_indices, strict=True):
+            current = source_parameters[index]
+            proximal.mul_(previous_coefficient).add_(
+                current.detach().float(), alpha=current_coefficient
+            )
+        self.weighted_age = self.decay * (self.weighted_age + previous_weight)
+        self.total_weight = new_weight
+        self._copy_master_to_model()
+
+    @property
+    def effective_center_of_mass(self) -> float:
+        return self.weighted_age / self.total_weight
+
+    @torch.no_grad()
+    def parameter_rms(self, source_parameters: list[nn.Parameter]) -> float:
+        squared_sum = torch.zeros((), device=self.master_parameters[0].device)
+        count = 0
+        if len(source_parameters) <= max(self.parameter_indices, default=-1):
+            raise ValueError("proximal source parameter count mismatch")
+        for proximal, index in zip(self.master_parameters, self.parameter_indices, strict=True):
+            current = source_parameters[index]
+            difference = current.detach().float() - proximal
+            squared_sum.add_(difference.square().sum())
+            count += difference.numel()
+        return math.sqrt(float(squared_sum.item()) / max(count, 1))
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "center_of_mass": self.center_of_mass,
+            "total_weight": self.total_weight,
+            "weighted_age": self.weighted_age,
+            "master_parameters": [
+                parameter.detach().cpu().clone() for parameter in self.master_parameters
+            ],
+        }
+
+    @torch.no_grad()
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        saved_center_of_mass = float(state["center_of_mass"])
+        if not math.isclose(saved_center_of_mass, self.center_of_mass):
+            raise ValueError(
+                "proximal EWMA center of mass mismatch: "
+                f"checkpoint has {saved_center_of_mass}, configured {self.center_of_mass}"
+            )
+        saved_parameters = state["master_parameters"]
+        if not isinstance(saved_parameters, list) or len(saved_parameters) != len(
+            self.master_parameters
+        ):
+            raise ValueError("proximal EWMA parameter count mismatch")
+        self.total_weight = float(state["total_weight"])
+        self.weighted_age = float(state["weighted_age"])
+        for parameter, saved in zip(self.master_parameters, saved_parameters, strict=True):
+            if not isinstance(saved, torch.Tensor):
+                raise ValueError("proximal EWMA parameters must be tensors")
+            parameter.copy_(saved.to(device=parameter.device, dtype=torch.float32))
+        self._copy_master_to_model()
+
+
+def create_model(args: argparse.Namespace, device: torch.device) -> PPOModel:
+    model = PPOModel(
+        architecture=args.model_architecture,
+        channels=args.model_channels,
+        spatial_blocks=args.model_blocks,
+    ).to(device=device)
+    if device.type == "cuda":
+        model = model.to(dtype=MODEL_DTYPE)
+    return model
+
+
+OBSERVATION_KEYS = ("floor", "nests", "stacks", "action_mask")
+
+
+def _model_forward(
+    model: nn.Module, observations: tuple[torch.Tensor, ...]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return model(*observations)  # type: ignore[call-arg]
+
+
+def _model_policy_logits(model: nn.Module, observations: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    return model.policy_logits(*observations)  # type: ignore[attr-defined, call-arg]
+
+
+def _proximal_policy_logits(
+    model: nn.Module, observations: tuple[torch.Tensor, ...]
+) -> torch.Tensor:
+    return model(*observations)  # type: ignore[call-arg]
+
+
+def _model_value(model: nn.Module, observations: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    return model.value_predictions(*observations)  # type: ignore[attr-defined, call-arg]
+
+
+def _first_nonfinite_model_output(logits: torch.Tensor, value: torch.Tensor) -> str | None:
+    if not bool(torch.isfinite(logits).all().item()):
+        return "policy logits"
+    if not bool(torch.isfinite(value).all().item()):
+        return "value output"
+    return None
+
+
+def _first_nonfinite_gradient(model: nn.Module) -> str | None:
+    for name, parameter in model.named_parameters():
+        if parameter.grad is not None and not bool(torch.isfinite(parameter.grad).all().item()):
+            return name
+    return None
+
+
+def _synchronize_device(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+
+
+def _to_model_tensor(array: np.ndarray, device: torch.device) -> torch.Tensor:
+    tensor = torch.from_numpy(array).to(device=device)
+    if device.type == "cpu":
+        tensor = tensor.clone()
+    if array.dtype in (np.uint8, np.bool_):
+        return tensor.to(dtype=torch.uint8)
+    return tensor.to(dtype=MODEL_DTYPE if device.type == "cuda" else torch.float32)
+
+
+def _observation_tensors(
+    obs: dict[str, np.ndarray], device: torch.device
+) -> tuple[torch.Tensor, ...]:
+    return tuple(_to_model_tensor(obs[key], device) for key in OBSERVATION_KEYS)
+
+
+def _flatten_observations(
+    stored: dict[str, torch.Tensor],
+    *,
+    device: torch.device,
+    keys: tuple[str, ...] = OBSERVATION_KEYS,
+) -> tuple[torch.Tensor, ...]:
+    tensors = []
+    for key in keys:
+        value = stored[key] if key in stored else stored[f"obs_{key}"]
+        tensors.append(value.flatten(0, 1).to(device))
+    return tuple(tensors)
+
+
+def _evaluation_generator_seed(seed: int) -> int:
+    """環境 seed と独立した、再現可能な推論 RNG seed を返す。"""
+    value = (seed + 0x9E3779B97F4A7C15) & ((1 << 64) - 1)
+    value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & ((1 << 64) - 1)
+    value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & ((1 << 64) - 1)
+    return (value ^ (value >> 31)) & ((1 << 64) - 1)
+
+
+def evaluate_policy(
+    model: PPOModel,
+    args: argparse.Namespace,
+    device: torch.device,
+) -> tuple[dict[str, float | int], FixedSeedEvaluation]:
+    """現在の方策を固定 seed 集合で評価し、W&B メトリクスも返す。"""
+    generators: dict[int, torch.Generator] = {}
+
+    def make_env(num_envs: int, seed_start: int, seed_stride: int) -> RustVecEnv:
+        return RustVecEnv(
+            cargo_server_command(RL_TOOLS_MANIFEST),
+            num_envs,
+            config={
+                "fixed_n": args.eval_fixed_n,
+                "fixed_k": args.eval_fixed_k,
+                "fixed_rho": args.eval_fixed_rho,
+                "fixed_beta": args.eval_fixed_beta,
+                "max_operations": args.eval_max_operations,
+            },
+            workers=args.env_workers,
+            seed_start=seed_start,
+            seed_stride=seed_stride,
+            cwd=ROOT,
+        )
+
+    def select_actions(
+        obs: dict[str, np.ndarray], active: np.ndarray, seeds: np.ndarray
+    ) -> np.ndarray:
+        encoded = _observation_tensors(obs, device)
+        mask = encoded[-1].bool()
+        with torch.inference_mode():
+            logits = _model_policy_logits(model, encoded)
+            if not bool(torch.isfinite(logits).all().item()):
+                raise FloatingPointError("non-finite policy logits during evaluation")
+            masked_logits = logits.float().masked_fill(~mask, -1e9)
+            if args.eval_temperature == 0.0:
+                actions = masked_logits.argmax(dim=1)
+            else:
+                probabilities = torch.softmax(masked_logits / args.eval_temperature, dim=1)
+                actions = torch.zeros(len(seeds), dtype=torch.long, device=device)
+                for index in np.flatnonzero(active):
+                    seed = int(seeds[index])
+                    generator = generators.get(seed)
+                    if generator is None:
+                        generator = torch.Generator(device=device).manual_seed(
+                            _evaluation_generator_seed(seed)
+                        )
+                        generators[seed] = generator
+                    actions[index] = torch.multinomial(
+                        probabilities[index], 1, generator=generator
+                    ).squeeze(0)
+        return actions.cpu().numpy()
+
+    was_training = model.training
+    model.eval()
+    try:
+        result = evaluate_fixed_seeds(
+            make_env=make_env,
+            action_selector=select_actions,
+            seed_start=args.eval_seed_start,
+            seed_num=args.eval_seed_num,
+            seed_stride=args.eval_seed_stride,
+            num_envs=args.num_envs,
+            collect_visualizer_data=True,
+        )
+    finally:
+        model.train(was_training)
+    return build_evaluation_metrics(result, temperature=args.eval_temperature), result
+
+
+def collect_rollout(
+    model: nn.Module,
+    env: RustVecEnv,
+    obs: dict[str, np.ndarray],
+    args: argparse.Namespace,
+    device: torch.device,
+    reward_scaler: RunningRewardScaler | None,
+    *,
+    rollout_buffer: RolloutBuffer | None = None,
+) -> tuple[dict[str, torch.Tensor], dict[str, np.ndarray], dict[str, float]]:
+    if rollout_buffer is None:
+        model_device = device if device.type == "cuda" else torch.device("cpu")
+        model_dtype = MODEL_DTYPE if device.type == "cuda" else torch.float32
+        observation_specs = {
+            key: RolloutFieldSpec(
+                tuple(obs[key].shape[1:]),
+                torch.uint8 if obs[key].dtype == np.uint8 else model_dtype,
+                torch.device("cpu") if obs[key].dtype == np.uint8 else model_device,
+            )
+            for key in OBSERVATION_KEYS
+        }
+        observation_specs.pop("action_mask")
+        rollout_buffer = RolloutBuffer(
+            args.rollout_steps,
+            args.num_envs,
+            {
+                **{f"obs_{key}": spec for key, spec in observation_specs.items()},
+                "actions": RolloutFieldSpec((), torch.int64, torch.device("cpu")),
+                "logprobs": RolloutFieldSpec((), torch.float32, torch.device("cpu")),
+                "rewards": RolloutFieldSpec((), torch.float32, torch.device("cpu")),
+                "dones": RolloutFieldSpec((), torch.float32, torch.device("cpu")),
+                "scores": RolloutFieldSpec((), torch.int64, torch.device("cpu")),
+                "masks": RolloutFieldSpec(
+                    tuple(obs["action_mask"].shape[1:]), torch.bool, torch.device("cpu")
+                ),
+            },
+        )
+    rollout_buffer.reset()
+    profile_timing = args.timing_log_interval > 0
+    forward_seconds = 0.0
+    observation_seconds = 0.0
+    rollout_store_seconds = 0.0
+    critic_forward_seconds = 0.0
+    critic_next_forward_seconds = 0.0
+    critic_batch_forward_seconds = 0.0
+    env_step_seconds = 0.0
+    gae_seconds = 0.0
+    rollout_started = time.perf_counter()
+    for step in range(args.rollout_steps):
+        observation_started = time.perf_counter()
+        encoded = _observation_tensors(obs, device)
+        mask = encoded[-1].bool()
+        if profile_timing:
+            _synchronize_device(device)
+        observation_seconds += time.perf_counter() - observation_started
+        _synchronize_device(device)
+        forward_started = time.perf_counter()
+        with torch.inference_mode():
+            logits = _model_policy_logits(model, encoded)
+            if not bool(torch.isfinite(logits).all().item()):
+                raise FloatingPointError(
+                    "non-finite actor output during rollout; the model weights became non-finite"
+                )
+            dist = Categorical(logits=logits.float().masked_fill(~mask, -1e9))
+            action = dist.sample()
+            logprob = dist.log_prob(action)
+        _synchronize_device(device)
+        forward_seconds += time.perf_counter() - forward_started
+        env_step_started = time.perf_counter()
+        result = env.step(action.cpu().numpy())
+        env_step_seconds += time.perf_counter() - env_step_started
+        store_started = time.perf_counter()
+        stored_observations = {
+            f"obs_{key}": encoded[index] for index, key in enumerate(OBSERVATION_KEYS[:-1])
+        }
+        rollout_buffer.store(
+            step,
+            **stored_observations,
+            actions=action.cpu(),
+            logprobs=logprob.float().cpu(),
+            rewards=torch.from_numpy(result.reward.copy()),
+            dones=torch.from_numpy(result.done.astype(np.float32)),
+            scores=torch.from_numpy(result.score.copy()),
+            masks=mask.cpu(),
+        )
+        obs = result.obs
+        if result.done.any():
+            obs = env.reset_done(
+                result.done,
+                args.seed_start + step + 1,
+                args.seed_stride,
+            )
+        rollout_store_seconds += time.perf_counter() - store_started
+
+    observation_started = time.perf_counter()
+    next_encoded = _observation_tensors(obs, device)
+    if profile_timing:
+        _synchronize_device(device)
+    observation_seconds += time.perf_counter() - observation_started
+    critic_started = time.perf_counter()
+    with torch.inference_mode():
+        next_value = _model_value(model, next_encoded).float().cpu()
+    _synchronize_device(device)
+    critic_elapsed = time.perf_counter() - critic_started
+    critic_forward_seconds += critic_elapsed
+    critic_next_forward_seconds += critic_elapsed
+    stored = rollout_buffer.as_dict()
+    flat_observations = _flatten_observations(stored, device=device, keys=OBSERVATION_KEYS[:-1])
+    flat_masks = stored["masks"].flatten(0, 1).to(device=device, dtype=torch.uint8)
+    batch_size = min(max(int(args.minibatch_size), 1), flat_observations[0].shape[0])
+    values: list[torch.Tensor] = []
+    for start in range(0, flat_observations[0].shape[0], batch_size):
+        index = slice(start, start + batch_size)
+        _synchronize_device(device)
+        critic_started = time.perf_counter()
+        with torch.inference_mode():
+            value = _model_value(
+                model,
+                tuple(item[index] for item in flat_observations) + (flat_masks[index],),
+            )
+            if not bool(torch.isfinite(value).all().item()):
+                raise FloatingPointError("non-finite critic output after rollout")
+        _synchronize_device(device)
+        critic_elapsed = time.perf_counter() - critic_started
+        critic_forward_seconds += critic_elapsed
+        critic_batch_forward_seconds += critic_elapsed
+        values.append(value.float().cpu())
+    stored["values"] = torch.cat(values).reshape(args.rollout_steps, args.num_envs)
+    gae_started = time.perf_counter()
+    raw_rewards = stored["rewards"]
+    scaled_rewards = reward_scaler.scale(raw_rewards) if reward_scaler is not None else raw_rewards
+    stacked_dones = stored["dones"]
+    stacked_values = stored["values"]
+    advantages = torch.zeros_like(scaled_rewards)
+    last_gae = torch.zeros(args.num_envs)
+    for step in reversed(range(args.rollout_steps)):
+        next_value_step = next_value if step == args.rollout_steps - 1 else stacked_values[step + 1]
+        nonterminal = 1.0 - stacked_dones[step]
+        delta = (
+            scaled_rewards[step] + args.gamma * next_value_step * nonterminal - stacked_values[step]
+        )
+        last_gae = delta + args.gamma * args.gae_lambda * nonterminal * last_gae
+        advantages[step] = last_gae
+    gae_seconds += time.perf_counter() - gae_started
+    rollout_total_seconds = time.perf_counter() - rollout_started
+    return (
+        {
+            **stored,
+            "rewards": raw_rewards,
+            "scaled_rewards": scaled_rewards,
+            "dones": stacked_dones,
+            "values": stacked_values,
+            "advantages": advantages,
+            "returns": advantages + stacked_values,
+        },
+        obs,
+        {
+            "forward_seconds": forward_seconds,
+            "observation_seconds": observation_seconds,
+            "rollout_store_seconds": rollout_store_seconds,
+            "critic_forward_seconds": critic_forward_seconds,
+            "critic_next_forward_seconds": critic_next_forward_seconds,
+            "critic_batch_forward_seconds": critic_batch_forward_seconds,
+            "env_step_seconds": env_step_seconds,
+            "gae_seconds": gae_seconds,
+            "rollout_total_seconds": rollout_total_seconds,
+        },
+    )
+
+
+def update_model(
+    model: nn.Module,
+    raw_model: PPOModel,
+    optimizer: OptimizerLike,
+    rollout: dict[str, torch.Tensor],
+    args: argparse.Namespace,
+    device: torch.device,
+    master_weights: FP32MasterWeights | None = None,
+    proximal_ewma: ProximalPolicyEWMA | None = None,
+    proximal_model: nn.Module | None = None,
+) -> dict[str, float]:
+    update_started = time.perf_counter()
+    profile_timing = args.timing_log_interval > 0
+    if (proximal_ewma is None) != (proximal_model is None):
+        raise ValueError("proximal EWMA state and model must be provided together")
+    observations = _flatten_observations(rollout, device=device, keys=OBSERVATION_KEYS[:-1])
+    actions = rollout["actions"].flatten().to(device)
+    old_logprobs = rollout["logprobs"].flatten().to(device)
+    advantages = rollout["advantages"].flatten().to(device)
+    returns = rollout["returns"].flatten().to(device)
+    masks = rollout["masks"].flatten(0, 1).to(device)
+    advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
+    batch_size = observations[0].shape[0]
+    minibatch_size = min(args.minibatch_size, batch_size)
+    totals = {
+        "policy_loss": 0.0,
+        "value_loss": 0.0,
+        "entropy": 0.0,
+        "clip_frac": 0.0,
+        "weighted_policy_loss": 0.0,
+        "weighted_value_loss": 0.0,
+        "entropy_loss": 0.0,
+        "total_loss": 0.0,
+    }
+    count = 0
+    grad_norm = 0.0
+    forward_seconds = 0.0
+    model_forward_seconds = 0.0
+    loss_seconds = 0.0
+    minibatch_prepare_seconds = 0.0
+    backward_seconds = 0.0
+    grad_prepare_seconds = 0.0
+    optimizer_step_seconds = 0.0
+    parameter_sync_seconds = 0.0
+    proximal_forward_seconds = 0.0
+    current_behavior_approx_kl_total = 0.0
+    current_behavior_approx_kl_count = 0
+    behavior_proximal_approx_kl_total = 0.0
+    proximal_current_kl_total = 0.0
+    proximal_behavior_ratio_sum = 0.0
+    proximal_behavior_ratio_square_sum = 0.0
+    proximal_behavior_ratio_min = float("inf")
+    proximal_behavior_ratio_max = float("-inf")
+    proximal_behavior_ratio_count = 0
+    max_abs_log_ratio = 0.0
+    logits_max_abs = 0.0
+    value_max_abs = 0.0
+    trust_region_stop_count = 0
+    trust_region_stopped = False
+    modula_trust_region = isinstance(optimizer, HybridModularOptimizer)
+    for _ in range(args.epochs):
+        permutation = torch.randperm(batch_size, device=device)
+        for start in range(0, batch_size, minibatch_size):
+            index = permutation[start : start + minibatch_size]
+            if profile_timing:
+                _synchronize_device(device)
+            minibatch_prepare_started = time.perf_counter()
+            observation_batch = tuple(item[index] for item in observations) + (
+                masks[index].to(dtype=torch.uint8),
+            )
+            minibatch_prepare_elapsed = time.perf_counter() - minibatch_prepare_started
+            minibatch_prepare_seconds += minibatch_prepare_elapsed
+            if profile_timing:
+                _synchronize_device(device)
+            model_forward_started = time.perf_counter()
+            logits, value = _model_forward(model, observation_batch)
+            if profile_timing:
+                _synchronize_device(device)
+            model_forward_elapsed = time.perf_counter() - model_forward_started
+            model_forward_seconds += model_forward_elapsed
+            loss_started = time.perf_counter()
+            logits_max_abs = max(logits_max_abs, float(logits.float().abs().max().item()))
+            value_max_abs = max(value_max_abs, float(value.float().abs().max().item()))
+            if not bool(torch.isfinite(logits).all().item()) or not bool(
+                torch.isfinite(value).all().item()
+            ):
+                raise FloatingPointError(
+                    "non-finite PPO model output before distribution: "
+                    f"logits=({tensor_range(logits)}) value=({tensor_range(value)})"
+                )
+            dist = Categorical(logits=logits.float().masked_fill(~masks[index], -1e9))
+            new_logprob = dist.log_prob(actions[index])
+            proximal_logprob = None
+            proximal_dist = None
+            if proximal_model is not None:
+                _synchronize_device(device)
+                proximal_forward_started = time.perf_counter()
+                with torch.inference_mode():
+                    proximal_logits = _proximal_policy_logits(proximal_model, observation_batch)
+                    if not bool(torch.isfinite(proximal_logits).all().item()):
+                        raise FloatingPointError("non-finite proximal policy logits")
+                    proximal_dist = Categorical(
+                        logits=proximal_logits.float().masked_fill(~masks[index], -1e9)
+                    )
+                    proximal_logprob = proximal_dist.log_prob(actions[index])
+                _synchronize_device(device)
+                proximal_forward_seconds += time.perf_counter() - proximal_forward_started
+            policy = policy_surrogate(
+                new_logprob=new_logprob,
+                behavior_logprob=old_logprobs[index],
+                advantages=advantages[index],
+                clip=args.clip,
+                proximal_logprob=proximal_logprob,
+                max_abs_log_ratio=20.0 if modula_trust_region else None,
+                target_kl=args.modula_target_kl if modula_trust_region else None,
+            )
+            max_abs_log_ratio = max(max_abs_log_ratio, float(policy.max_abs_log_ratio.item()))
+            if policy.stop_reason is not None:
+                if policy.current_behavior_approx_kl is not None:
+                    current_behavior_approx_kl_total += float(
+                        policy.current_behavior_approx_kl.item()
+                    )
+                    current_behavior_approx_kl_count += 1
+                trust_region_stop_count += 1
+                trust_region_stopped = True
+                break
+            assert policy.loss is not None
+            assert policy.clipping_ratio is not None
+            assert policy.current_behavior_ratio is not None
+            assert policy.proximal_behavior_ratio is not None
+            policy_loss = policy.loss
+            value_loss = 0.5 * (value.float() - returns[index]).square().mean()
+            entropy = dist.entropy().mean()
+            weighted_policy_loss = policy_loss
+            weighted_value_loss = args.value_coef * value_loss
+            entropy_loss = -args.entropy_coef * entropy
+            loss = weighted_policy_loss + weighted_value_loss + entropy_loss
+            if profile_timing:
+                _synchronize_device(device)
+            loss_elapsed = time.perf_counter() - loss_started
+            loss_seconds += loss_elapsed
+            forward_seconds += minibatch_prepare_elapsed + model_forward_elapsed + loss_elapsed
+            if not bool(torch.isfinite(loss).item()):
+                raise FloatingPointError(
+                    "non-finite PPO loss before backward: "
+                    f"policy_loss={policy_loss.item()} value_loss={value_loss.item()} "
+                    f"entropy={entropy.item()} "
+                    f"log_ratio_min={policy.current_behavior_log_ratio.min().item()} "
+                    f"log_ratio_max={policy.current_behavior_log_ratio.max().item()} "
+                    f"logits=({tensor_range(logits)}) value=({tensor_range(value)})"
+                )
+            raw_model.zero_grad(set_to_none=True)
+            optimizer.zero_grad(set_to_none=True)
+            if profile_timing:
+                _synchronize_device(device)
+            backward_started = time.perf_counter()
+            loss.backward()
+            if profile_timing:
+                _synchronize_device(device)
+            backward_seconds += time.perf_counter() - backward_started
+            grad_prepare_started = time.perf_counter()
+            if isinstance(optimizer, HybridModularOptimizer):
+                if master_weights is None:
+                    raise ValueError("Modula optimizer requires fp32 master weights")
+                master_weights.copy_gradients_from_model()
+                grad_norm = optimizer.validate_gradients()
+            elif master_weights is None:
+                try:
+                    grad_norm = float(
+                        nn.utils.clip_grad_norm_(
+                            raw_model.parameters(),
+                            args.max_grad_norm,
+                            error_if_nonfinite=True,
+                        )
+                    )
+                except RuntimeError as error:
+                    bad_gradient = _first_nonfinite_gradient(raw_model) or "unknown"
+                    raise FloatingPointError(
+                        f"non-finite model gradient before optimizer.step: {bad_gradient}"
+                    ) from error
+            else:
+                master_weights.copy_gradients_from_model()
+                try:
+                    grad_norm = float(
+                        nn.utils.clip_grad_norm_(
+                            master_weights.parameters,
+                            args.max_grad_norm,
+                            error_if_nonfinite=True,
+                        )
+                    )
+                except RuntimeError as error:
+                    bad_gradient = master_weights.first_nonfinite_gradient()
+                    model_gradient = _first_nonfinite_gradient(raw_model)
+                    raise FloatingPointError(
+                        "non-finite gradient before optimizer.step: "
+                        f"master_parameter_index={bad_gradient} model_parameter={model_gradient}"
+                    ) from error
+            if profile_timing:
+                _synchronize_device(device)
+            grad_prepare_seconds += time.perf_counter() - grad_prepare_started
+            if profile_timing:
+                _synchronize_device(device)
+            optimizer_started = time.perf_counter()
+            optimizer.step()
+            if profile_timing:
+                _synchronize_device(device)
+            optimizer_step_seconds += time.perf_counter() - optimizer_started
+            if profile_timing:
+                _synchronize_device(device)
+            parameter_sync_started = time.perf_counter()
+            if master_weights is not None:
+                master_weights.copy_master_to_model()
+                if proximal_ewma is not None:
+                    proximal_ewma.update(master_weights.parameters)
+            elif proximal_ewma is not None:
+                proximal_ewma.update(
+                    [parameter for parameter in raw_model.parameters() if parameter.requires_grad]
+                )
+            if profile_timing:
+                _synchronize_device(device)
+            parameter_sync_seconds += time.perf_counter() - parameter_sync_started
+            clipping_ratio = policy.clipping_ratio
+            totals["policy_loss"] += float(policy_loss.item())
+            totals["value_loss"] += float(value_loss.item())
+            totals["entropy"] += float(entropy.item())
+            totals["clip_frac"] += float(
+                (clipping_ratio.sub(1.0).abs() > args.clip).float().mean().item()
+            )
+            totals["weighted_policy_loss"] += float(weighted_policy_loss.item())
+            totals["weighted_value_loss"] += float(weighted_value_loss.item())
+            totals["entropy_loss"] += float(entropy_loss.item())
+            totals["total_loss"] += float(loss.item())
+            assert policy.current_behavior_approx_kl is not None
+            current_behavior_approx_kl_total += float(policy.current_behavior_approx_kl.item())
+            current_behavior_approx_kl_count += 1
+            if proximal_logprob is not None and proximal_dist is not None:
+                behavior_proximal_approx_kl_total += float(
+                    (old_logprobs[index] - proximal_logprob).mean().item()
+                )
+                with torch.no_grad():
+                    proximal_current_kl_total += float(
+                        kl_divergence(proximal_dist, dist).mean().item()
+                    )
+                importance_weight = policy.proximal_behavior_ratio
+                proximal_behavior_ratio_sum += float(importance_weight.sum().item())
+                proximal_behavior_ratio_square_sum += float(importance_weight.square().sum().item())
+                proximal_behavior_ratio_min = min(
+                    proximal_behavior_ratio_min, float(importance_weight.min().item())
+                )
+                proximal_behavior_ratio_max = max(
+                    proximal_behavior_ratio_max, float(importance_weight.max().item())
+                )
+                proximal_behavior_ratio_count += importance_weight.numel()
+            count += 1
+        if trust_region_stopped:
+            break
+    result = (
+        {key: value / max(count, 1) for key, value in totals.items()}
+        | {
+            "grad_norm": grad_norm,
+            "forward_seconds": forward_seconds,
+            "model_forward_seconds": model_forward_seconds,
+            "loss_seconds": loss_seconds,
+            "minibatch_prepare_seconds": minibatch_prepare_seconds,
+            "backward_seconds": backward_seconds,
+            "grad_prepare_seconds": grad_prepare_seconds,
+            "optimizer_step_seconds": optimizer_step_seconds,
+            "parameter_sync_seconds": parameter_sync_seconds,
+            "proximal_forward_seconds": proximal_forward_seconds,
+            "update_total_seconds": time.perf_counter() - update_started,
+            "current_behavior_approx_kl": current_behavior_approx_kl_total
+            / max(current_behavior_approx_kl_count, 1),
+            "max_abs_log_ratio": max_abs_log_ratio,
+            "trust_region_stop_count": float(trust_region_stop_count),
+            "logits_max_abs": logits_max_abs,
+            "value_max_abs": value_max_abs,
+            "minibatch_count": float(count),
+            "training_epochs": float(args.epochs),
+        }
+        | optimizer_metrics(optimizer)
+    )
+    if proximal_ewma is not None:
+        ratio_count = max(proximal_behavior_ratio_count, 1)
+        ratio_mean = proximal_behavior_ratio_sum / ratio_count
+        ratio_variance = max(
+            proximal_behavior_ratio_square_sum / ratio_count - ratio_mean * ratio_mean,
+            0.0,
+        )
+        result |= {
+            "behavior_proximal_approx_kl": behavior_proximal_approx_kl_total / max(count, 1),
+            "proximal_current_kl": proximal_current_kl_total / max(count, 1),
+            "proximal_behavior_ratio_mean": ratio_mean,
+            "proximal_behavior_ratio_std": math.sqrt(ratio_variance),
+            "proximal_behavior_ratio_min": proximal_behavior_ratio_min,
+            "proximal_behavior_ratio_max": proximal_behavior_ratio_max,
+            "proximal_behavior_ratio_ess_fraction": proximal_behavior_ratio_sum**2
+            / max(
+                ratio_count * proximal_behavior_ratio_square_sum,
+                torch.finfo(torch.float64).tiny,
+            ),
+            "current_proximal_parameter_rms": proximal_ewma.parameter_rms(
+                master_weights.parameters
+                if master_weights is not None
+                else [parameter for parameter in raw_model.parameters() if parameter.requires_grad]
+            ),
+            "proximal_ewma_effective_com": proximal_ewma.effective_center_of_mass,
+        }
+    return result
+
+
+def main() -> None:
+    args = parse_args()
+    args.run_dir = prepare_run_dir(
+        artifact_dir=args.artifact_dir,
+        resume_dir=args.resume_dir,
+    )
+    saved_config = config_for_save(vars(args), runtime_keys=RUNTIME_KEYS)
+    torch.manual_seed(args.seed_start)
+    np.random.seed(args.seed_start)
+    device = torch.device(args.device)
+    raw_model = create_model(args, device)
+    print(f"model parameters: {sum(p.numel() for p in raw_model.parameters()):,}")
+    if args.optimizer == "modula":
+        print(f"modula input sensitivity: {validate_modula_graph(raw_model.modula_graph()):g}")
+    if args.init_checkpoint is not None:
+        load_initial_model(args.init_checkpoint, model=raw_model, device=device)
+    master_weights = FP32MasterWeights(raw_model)
+    optimizer = build_optimizer(model=raw_model, master_weights=master_weights, config=vars(args))
+    if (
+        isinstance(optimizer, HybridModularOptimizer)
+        and args.modula_initialize
+        and args.resume_dir is None
+        and args.init_checkpoint is None
+    ):
+        optimizer.initialize_modular_parameters()
+        master_weights.copy_master_to_model()
+    proximal_ewma = (
+        ProximalPolicyEWMA(raw_model, master_weights.parameters, args.proximal_ewma_com)
+        if args.proximal_ewma
+        else None
+    )
+    scaler = RunningRewardScaler() if args.reward_scale else None
+    global_step = update = 0
+    if args.resume_dir is not None:
+        checkpoint = load_latest_training_checkpoint(
+            args.resume_dir,
+            model=raw_model,
+            optimizer=optimizer,
+            device=device,
+        )
+        global_step = checkpoint.progress.global_step
+        update = checkpoint.progress.update
+        master_state = checkpoint.extras.get("master_weights")
+        if not isinstance(master_state, (dict, list)):
+            raise ValueError("checkpoint extras missing master_weights")
+        master_weights.load_state_dict(master_state)
+        if proximal_ewma is not None:
+            proximal_state = checkpoint.extras.get("proximal_policy_ewma")
+            if not isinstance(proximal_state, dict):
+                raise ValueError("checkpoint extras missing proximal_policy_ewma")
+            proximal_ewma.load_state_dict(proximal_state)
+        scaler_state = checkpoint.extras.get("reward_scaler")
+        if scaler is not None and scaler_state is not None:
+            if not isinstance(scaler_state, dict):
+                raise ValueError("checkpoint reward_scaler state must be an object")
+            scaler.load_state_dict(scaler_state)
+        master_weights.copy_master_to_model()
+        if args.total_steps <= global_step:
+            raise ValueError(
+                f"total_steps ({args.total_steps}) must be greater than resumed "
+                f"global_step ({global_step})"
+            )
+    env = RustVecEnv(
+        cargo_server_command(RL_TOOLS_MANIFEST),
+        args.num_envs,
+        config={
+            "fixed_n": args.fixed_n,
+            "fixed_k": args.fixed_k,
+            "fixed_rho": args.fixed_rho,
+            "fixed_beta": args.fixed_beta,
+            "max_operations": args.max_operations,
+        },
+        workers=args.env_workers,
+        seed_start=args.seed_start,
+        seed_stride=args.seed_stride,
+        cwd=ROOT,
+    )
+    model: nn.Module = cast(nn.Module, torch.compile(raw_model) if args.compile else raw_model)
+    proximal_model: nn.Module | None = None
+    if proximal_ewma is not None:
+        proximal_model = cast(
+            nn.Module,
+            torch.compile(proximal_ewma.model) if args.compile else proximal_ewma.model,
+        )
+    obs = env.obs
+    rollout_buffer = RolloutBuffer(
+        args.rollout_steps,
+        args.num_envs,
+        {
+            **{
+                f"obs_{key}": RolloutFieldSpec(
+                    tuple(obs[key].shape[1:]),
+                    torch.uint8
+                    if obs[key].dtype == np.uint8
+                    else (MODEL_DTYPE if device.type == "cuda" else torch.float32),
+                    torch.device("cpu")
+                    if obs[key].dtype == np.uint8
+                    else (device if device.type == "cuda" else torch.device("cpu")),
+                )
+                for key in OBSERVATION_KEYS[:-1]
+            },
+            "actions": RolloutFieldSpec((), torch.int64, torch.device("cpu")),
+            "logprobs": RolloutFieldSpec((), torch.float32, torch.device("cpu")),
+            "rewards": RolloutFieldSpec((), torch.float32, torch.device("cpu")),
+            "dones": RolloutFieldSpec((), torch.float32, torch.device("cpu")),
+            "scores": RolloutFieldSpec((), torch.int64, torch.device("cpu")),
+            "masks": RolloutFieldSpec(
+                tuple(obs["action_mask"].shape[1:]), torch.bool, torch.device("cpu")
+            ),
+        },
+    )
+    started = time.time()
+    timing_totals = {
+        "forward_seconds": 0.0,
+        "rollout_observation_seconds": 0.0,
+        "rollout_store_seconds": 0.0,
+        "rollout_gae_seconds": 0.0,
+        "rollout_total_seconds": 0.0,
+        "critic_forward_seconds": 0.0,
+        "critic_next_forward_seconds": 0.0,
+        "critic_batch_forward_seconds": 0.0,
+        "backward_seconds": 0.0,
+        "model_forward_seconds": 0.0,
+        "loss_seconds": 0.0,
+        "minibatch_prepare_seconds": 0.0,
+        "grad_prepare_seconds": 0.0,
+        "optimizer_step_seconds": 0.0,
+        "parameter_sync_seconds": 0.0,
+        "update_total_seconds": 0.0,
+        "proximal_forward_seconds": 0.0,
+        "env_step_seconds": 0.0,
+        "iteration_wall_seconds": 0.0,
+    }
+    wandb_run = None
+    try:
+        wandb_run = init_wandb(
+            WandbConfig(
+                enabled=args.wandb_enabled,
+                project=args.wandb_project,
+                entity=args.wandb_entity,
+                name=args.wandb_name,
+                mode=args.wandb_mode,
+                tags=args.wandb_tags,
+            ),
+            resolved_config=saved_config,
+            run_id=get_wandb_run_id(args.run_dir),
+        )
+        write_config(args.run_dir, saved_config)
+        update_run_state(
+            args.run_dir,
+            global_step=global_step,
+            update=update,
+            wandb_run_id=None if wandb_run is None else wandb_run.id,
+        )
+        while global_step < args.total_steps:
+            iteration_started = time.perf_counter()
+            rollout, obs, rollout_timing = collect_rollout(
+                model,
+                env,
+                obs,
+                args,
+                device,
+                scaler,
+                rollout_buffer=rollout_buffer,
+            )
+            stats = update_model(
+                model,
+                raw_model,
+                optimizer,
+                rollout,
+                args,
+                device,
+                master_weights,
+                proximal_ewma,
+                proximal_model,
+            )
+            timing_totals["forward_seconds"] += (
+                rollout_timing["forward_seconds"] + stats["forward_seconds"]
+            )
+            for source_key, total_key in {
+                "observation_seconds": "rollout_observation_seconds",
+                "rollout_store_seconds": "rollout_store_seconds",
+                "gae_seconds": "rollout_gae_seconds",
+                "rollout_total_seconds": "rollout_total_seconds",
+                "critic_forward_seconds": "critic_forward_seconds",
+                "critic_next_forward_seconds": "critic_next_forward_seconds",
+                "critic_batch_forward_seconds": "critic_batch_forward_seconds",
+                "env_step_seconds": "env_step_seconds",
+            }.items():
+                timing_totals[total_key] += rollout_timing[source_key]
+            for key in (
+                "backward_seconds",
+                "model_forward_seconds",
+                "loss_seconds",
+                "minibatch_prepare_seconds",
+                "grad_prepare_seconds",
+                "optimizer_step_seconds",
+                "parameter_sync_seconds",
+                "update_total_seconds",
+                "proximal_forward_seconds",
+            ):
+                timing_totals[key] += stats[key]
+            global_step += args.num_envs * args.rollout_steps
+            update += 1
+            checkpoint = None
+            evaluation_metrics: dict[str, float | int] = {}
+            if update % args.checkpoint_interval_updates == 0 or global_step >= args.total_steps:
+                checkpoint = save_training_checkpoint(
+                    args.run_dir,
+                    model=raw_model,
+                    optimizer=optimizer,
+                    config=saved_config,
+                    progress=TrainingProgress(global_step=global_step, update=update),
+                    extras={
+                        "reward_scaler": None if scaler is None else scaler.state_dict(),
+                        "master_weights": master_weights.state_dict(),
+                        "proximal_policy_ewma": (
+                            None if proximal_ewma is None else proximal_ewma.state_dict()
+                        ),
+                    },
+                )
+                if args.eval_enabled:
+                    evaluation_metrics, evaluation = evaluate_policy(raw_model, args, device)
+                    append_evaluation_record(
+                        args.run_dir,
+                        global_step=global_step,
+                        update=update,
+                        checkpoint_path=checkpoint,
+                        evaluation_config={
+                            key: getattr(args, key) for key in sorted(EVALUATION_CONFIG_KEYS)
+                        },
+                        result=evaluation,
+                    )
+            iteration_wall_seconds = time.perf_counter() - iteration_started
+            timing_totals["iteration_wall_seconds"] += iteration_wall_seconds
+            elapsed = max(time.time() - started, 1e-6)
+            metrics = build_standard_ppo_metrics(
+                update=update,
+                global_step=global_step,
+                elapsed=elapsed,
+                rollout=rollout,
+                update_stats=stats,
+            )
+            metrics |= {f"timing/{key}_total": value for key, value in timing_totals.items()}
+            metrics["timing/iteration_wall_seconds"] = iteration_wall_seconds
+            metrics["timing/iteration_fps"] = (
+                args.num_envs * args.rollout_steps / max(iteration_wall_seconds, 1e-6)
+            )
+            metrics |= {f"timing/rollout/{key}": value for key, value in rollout_timing.items()}
+            metrics |= {
+                f"timing/update/{key}": stats[key]
+                for key in (
+                    "forward_seconds",
+                    "model_forward_seconds",
+                    "loss_seconds",
+                    "minibatch_prepare_seconds",
+                    "backward_seconds",
+                    "grad_prepare_seconds",
+                    "optimizer_step_seconds",
+                    "parameter_sync_seconds",
+                    "proximal_forward_seconds",
+                    "update_total_seconds",
+                )
+            }
+            metrics |= {
+                "train/current_behavior_approx_kl": stats["current_behavior_approx_kl"],
+                "train/ppo_epochs": stats["training_epochs"],
+            }
+            ewma_metric_names = {
+                "behavior_proximal_approx_kl": "train/behavior_proximal_approx_kl",
+                "proximal_current_kl": "train/proximal_current_kl",
+                "proximal_behavior_ratio_mean": "train/proximal_behavior_ratio_mean",
+                "proximal_behavior_ratio_std": "train/proximal_behavior_ratio_std",
+                "proximal_behavior_ratio_min": "train/proximal_behavior_ratio_min",
+                "proximal_behavior_ratio_max": "train/proximal_behavior_ratio_max",
+                "proximal_behavior_ratio_ess_fraction": (
+                    "train/proximal_behavior_ratio_ess_fraction"
+                ),
+                "current_proximal_parameter_rms": "model/current_proximal_parameter_rms",
+                "proximal_ewma_effective_com": "model/proximal_ewma_effective_com",
+            }
+            metrics |= {
+                metric_name: stats[stat_name]
+                for stat_name, metric_name in ewma_metric_names.items()
+                if stat_name in stats
+            }
+            metrics |= evaluation_metrics
+            update_run_state(
+                args.run_dir,
+                global_step=global_step,
+                update=update,
+                wandb_run_id=None if wandb_run is None else wandb_run.id,
+            )
+            timing_suffix = ""
+            if args.timing_log_interval and update % args.timing_log_interval == 0:
+                timing_suffix = (
+                    " timing="
+                    f"rollout:{rollout_timing['rollout_total_seconds']:.3f}s"
+                    f"(obs {rollout_timing['observation_seconds']:.3f}"
+                    f"/actor {rollout_timing['forward_seconds']:.3f}"
+                    f"/critic {rollout_timing['critic_forward_seconds']:.3f}"
+                    f"/env {rollout_timing['env_step_seconds']:.3f}"
+                    f"/gae {rollout_timing['gae_seconds']:.3f})"
+                    f" update:{stats['update_total_seconds']:.3f}s"
+                    f"(fwd {stats['model_forward_seconds']:.3f}"
+                    f"/bwd {stats['backward_seconds']:.3f}"
+                    f"/grad {stats['grad_prepare_seconds']:.3f}"
+                    f"/opt {stats['optimizer_step_seconds']:.3f}"
+                    f"/proj {stats.get('timing/optimizer_project_seconds', 0.0):.3f}"
+                    f"/prox {stats['proximal_forward_seconds']:.3f}"
+                    f"/sync {stats['parameter_sync_seconds']:.3f})"
+                    f" mb={int(stats['minibatch_count'])}"
+                    f" trust_stop={int(stats['trust_region_stop_count'])}"
+                )
+            print(
+                f"update={update} step={global_step} fps={metrics['summary/fps']:.1f} "
+                f"iter_fps={metrics['timing/iteration_fps']:.1f} "
+                f"mean_reward={metrics['train/mean_reward']:.5f} "
+                f"explained_variance={metrics['train/explained_variance']:.5f} "
+                f"epochs={int(stats['training_epochs'])} "
+                f"policy_loss={stats['policy_loss']:.5f} value_loss={stats['value_loss']:.5f} "
+                f"entropy={stats['entropy']:.5f} "
+                f"critic_forward_total={timing_totals['critic_forward_seconds']:.3f} "
+                f"{timing_suffix} "
+                f"checkpoint={checkpoint}",
+                flush=True,
+            )
+            if wandb_run is not None:
+                wandb_run.log(metrics, step=global_step)
+    finally:
+        env.close()
+        finish_wandb(wandb_run)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=Path, default=None)
+    parser.add_argument("--resume-dir", type=Path, default=argparse.SUPPRESS)
+    parser.add_argument("--init-checkpoint", type=Path, default=argparse.SUPPRESS)
+    for key, default in DEFAULT_CONFIG.items():
+        if key in WANDB_CONFIG_KEYS:
+            continue
+        option = "--" + key.replace("_", "-")
+        if isinstance(default, bool):
+            parser.add_argument(option, dest=key, action="store_true", default=argparse.SUPPRESS)
+            parser.add_argument(
+                "--no-" + key.replace("_", "-"),
+                dest=key,
+                action="store_false",
+                default=argparse.SUPPRESS,
+            )
+        elif default is None:
+            if key in OPTIONAL_INTEGER_CONFIG_KEYS:
+                parser.add_argument(option, dest=key, type=int, default=argparse.SUPPRESS)
+            elif key in OPTIONAL_FLOAT_CONFIG_KEYS:
+                parser.add_argument(option, dest=key, type=float, default=argparse.SUPPRESS)
+            else:
+                parser.add_argument(option, dest=key, default=argparse.SUPPRESS)
+        elif isinstance(default, int):
+            parser.add_argument(option, dest=key, type=int, default=argparse.SUPPRESS)
+        elif isinstance(default, float):
+            parser.add_argument(option, dest=key, type=float, default=argparse.SUPPRESS)
+        elif isinstance(default, Path):
+            parser.add_argument(option, dest=key, type=Path, default=argparse.SUPPRESS)
+        else:
+            parser.add_argument(option, dest=key, default=argparse.SUPPRESS)
+    parser.add_argument(
+        "--wandb",
+        "--wandb-enabled",
+        dest="wandb_enabled",
+        action="store_true",
+        default=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--no-wandb",
+        "--no-wandb-enabled",
+        dest="wandb_enabled",
+        action="store_false",
+        default=argparse.SUPPRESS,
+    )
+    parser.add_argument("--wandb-project", default=argparse.SUPPRESS)
+    parser.add_argument("--wandb-entity", default=argparse.SUPPRESS)
+    parser.add_argument("--wandb-name", default=argparse.SUPPRESS)
+    parser.add_argument(
+        "--wandb-mode",
+        choices=("online", "offline", "disabled"),
+        default=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--wandb-tag",
+        dest="wandb_tags",
+        action="append",
+        default=argparse.SUPPRESS,
+    )
+
+    cli = vars(parser.parse_args(argv))
+    config_path = cli.pop("config", None)
+    resume_dir = cli.pop("resume_dir", None)
+    init_checkpoint = cli.pop("init_checkpoint", None)
+    if resume_dir is not None and init_checkpoint is not None:
+        raise ValueError("resume_dir and init_checkpoint are mutually exclusive")
+    config = resolve_config(
+        DEFAULT_CONFIG,
+        cli_values=cli,
+        config_path=config_path,
+        resume_dir=resume_dir,
+        allowed_resume_override_keys=RESUME_ALLOWED_OVERRIDE_KEYS,
+        path_keys=("artifact_dir",),
+    )
+    config["resume_dir"] = resume_dir
+    config["init_checkpoint"] = init_checkpoint
+    if not isinstance(config["env_workers"], int) or config["env_workers"] < 0:
+        raise ValueError("env_workers must be a non-negative integer")
+    if config["model_architecture"] != "cell_stack_sequence_v2":
+        raise ValueError("architecture must be cell_stack_sequence_v2")
+    for key in ("model_channels", "model_blocks"):
+        if config[key] <= 0:
+            raise ValueError(f"{key} must be positive")
+    if config["checkpoint_interval_updates"] <= 0:
+        raise ValueError("checkpoint_interval_updates must be positive")
+    if config["timing_log_interval"] < 0:
+        raise ValueError("timing_log_interval must be non-negative")
+    if not math.isfinite(config["proximal_ewma_com"]) or config["proximal_ewma_com"] <= 0.0:
+        raise ValueError("proximal_ewma_com must be finite and positive")
+    if config["eval_temperature"] < 0.0:
+        raise ValueError("eval_temperature must be non-negative")
+    if config["eval_seed_num"] <= 0:
+        raise ValueError("eval_seed_num must be positive")
+    if config["eval_seed_stride"] <= 0:
+        raise ValueError("eval_seed_stride must be positive")
+    if not 1 <= config["max_operations"] <= 100_000:
+        raise ValueError("max_operations must be in 1..=100000")
+    if not 1 <= config["eval_max_operations"] <= 100_000:
+        raise ValueError("eval_max_operations must be in 1..=100000")
+    uint64_max = np.iinfo(np.uint64).max
+    if not 0 <= config["eval_seed_start"] <= uint64_max:
+        raise ValueError("eval_seed_start must fit in uint64")
+    if (
+        config["eval_seed_start"] + (config["eval_seed_num"] - 1) * config["eval_seed_stride"]
+        > uint64_max
+    ):
+        raise ValueError("evaluation seed range must fit in uint64")
+    return argparse.Namespace(**config)
+
+
+if __name__ == "__main__":
+    main()

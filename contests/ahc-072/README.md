@@ -19,6 +19,14 @@
 5. Rust環境の実装後に `make contest-check CONTEST=ahc-072` を通す。
 6. `eval/main.cpp`を公式visで検証し、`make check`を通してからPPOを開始する。
 
+## PPO訓練
+
+`uv run python -m ahcrl.contests.ahc072.train_ppo --config contests/ahc-072/configs/ppo_train.toml`
+で学習する。既定 optimizer は Modula、PPO-EWMA は有効（center of mass 256）。
+標準設定は W&B に学習・評価スコア、損失、速度、タイミングを記録する。
+宙返りジャンプの上限は `[training] max_operations` で指定でき、既定値は
+問題文どおり 100000 回。検証時の上限は `[evaluation] max_operations` で指定できる。
+
 ## 公式toolsとの境界
 
 `tools/` は公式スナップショットであり、状態遷移・採点・入力生成の再実装先ではない。RL環境は `rl-tools/` に置く。

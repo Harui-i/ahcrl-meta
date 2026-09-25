@@ -33,10 +33,18 @@ pub struct Ahc072EnvConfig {
     pub fixed_k: Option<usize>,
     pub fixed_rho: Option<f64>,
     pub fixed_beta: Option<f64>,
+    pub max_operations: Option<usize>,
 }
 
 impl Ahc072EnvConfig {
     fn validate(&self) -> Result<(), String> {
+        if let Some(max_operations) = self.max_operations {
+            if !(1..=MAX_OFFICIAL_STEPS).contains(&max_operations) {
+                return Err(format!(
+                    "max_operations must be in 1..={MAX_OFFICIAL_STEPS}, got {max_operations}"
+                ));
+            }
+        }
         if let Some(n) = self.fixed_n {
             if !(12..=MAX_BOARD_SIZE).contains(&n) {
                 return Err(format!("fixed_n must be in 12..={MAX_BOARD_SIZE}, got {n}"));
@@ -114,7 +122,10 @@ impl EnvFactory for Ahc072Factory {
     }
 
     fn create(&self, seed: u64) -> Result<Self::Env, String> {
-        Ahc072Env::new(generate(seed, &self.config.generator_options()))
+        Ahc072Env::new(
+            generate(seed, &self.config.generator_options()),
+            self.config.max_operations.unwrap_or(MAX_OFFICIAL_STEPS),
+        )
     }
 }
 
@@ -131,16 +142,25 @@ pub struct Ahc072Env {
     input: Input,
     state: State,
     actions: Vec<Operation>,
+    max_operations: usize,
     done: bool,
 }
 
 impl Ahc072Env {
     pub fn from_seed(seed: u64, config: &Ahc072EnvConfig) -> Result<Self, String> {
         config.validate()?;
-        Self::new(generate(seed, &config.generator_options()))
+        Self::new(
+            generate(seed, &config.generator_options()),
+            config.max_operations.unwrap_or(MAX_OFFICIAL_STEPS),
+        )
     }
 
-    pub fn new(input: Input) -> Result<Self, String> {
+    pub fn new(input: Input, max_operations: usize) -> Result<Self, String> {
+        if !(1..=MAX_OFFICIAL_STEPS).contains(&max_operations) {
+            return Err(format!(
+                "max_operations must be in 1..={MAX_OFFICIAL_STEPS}, got {max_operations}"
+            ));
+        }
         if input.n > MAX_BOARD_SIZE {
             return Err(format!(
                 "board size {} exceeds supported maximum {MAX_BOARD_SIZE}",
@@ -152,6 +172,7 @@ impl Ahc072Env {
             input,
             state,
             actions: Vec::new(),
+            max_operations,
             done: false,
         };
         env.done = env.remaining_slimes() == 0 || !env.has_legal_action();
@@ -327,7 +348,7 @@ impl ContestEnv for Ahc072Env {
         self.actions.push(operation);
         let remaining = self.remaining_slimes();
         self.done =
-            remaining == 0 || self.state.t >= MAX_OFFICIAL_STEPS || !self.has_legal_action();
+            remaining == 0 || self.state.t >= self.max_operations || !self.has_legal_action();
         let score = self.state.score(&self.input);
         Ok(StepOutcome {
             reward: (previous_score - score) as f32 / 100_000.0,
@@ -466,8 +487,25 @@ mod tests {
     }
 
     #[test]
+    fn configured_operation_limit_ends_episode() {
+        let config = Ahc072EnvConfig {
+            max_operations: Some(1),
+            ..Ahc072EnvConfig::default()
+        };
+        let mut env = Ahc072Env::from_seed(1, &config).unwrap();
+        let action = env
+            .legal_action_mask()
+            .iter()
+            .position(|&is_legal| is_legal == 1)
+            .unwrap() as u32;
+        assert!(env.step(action).unwrap().done);
+    }
+
+    #[test]
     fn invalid_generator_configuration_is_rejected() {
         let config = serde_json::json!({"fixed_n": 11});
+        assert!(Ahc072Factory::from_config(config).is_err());
+        let config = serde_json::json!({"max_operations": 100_001});
         assert!(Ahc072Factory::from_config(config).is_err());
     }
 }
