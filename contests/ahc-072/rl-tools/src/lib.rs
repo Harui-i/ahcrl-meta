@@ -263,7 +263,7 @@ impl Ahc072Env {
                         let source = row * self.input.n + col;
                         for (level, &color) in self.state.stacks[source].iter().enumerate() {
                             destination[level * board_area + row * MAX_BOARD_SIZE + col] =
-                                color as u8;
+                                color as u8 + 1;
                         }
                     }
                 }
@@ -423,6 +423,31 @@ mod tests {
         env.write_observation(FLOOR_OBSERVATION, &mut floor)
             .unwrap();
         assert!(floor.contains(&1));
+    }
+
+    #[test]
+    fn stack_observation_reserves_zero_for_empty_slots() {
+        let env = Ahc072Env::from_seed(1, &Ahc072EnvConfig::default()).unwrap();
+        let board_area = MAX_BOARD_SIZE * MAX_BOARD_SIZE;
+        let mut stacks = vec![0; MAX_STACK_HEIGHT * board_area];
+        env.write_observation(STACKS_OBSERVATION, &mut stacks)
+            .unwrap();
+
+        for row in 0..env.input.n {
+            for col in 0..env.input.n {
+                let source = row * env.input.n + col;
+                let observation_cell = row * MAX_BOARD_SIZE + col;
+                for (level, &color) in env.state.stacks[source].iter().enumerate() {
+                    assert_eq!(
+                        stacks[level * board_area + observation_cell],
+                        color as u8 + 1
+                    );
+                }
+                for level in env.state.stacks[source].len()..MAX_STACK_HEIGHT {
+                    assert_eq!(stacks[level * board_area + observation_cell], 0);
+                }
+            }
+        }
     }
 
     #[test]
