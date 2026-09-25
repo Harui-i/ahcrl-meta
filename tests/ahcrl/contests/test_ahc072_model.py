@@ -7,6 +7,11 @@ from ahcrl.contests.ahc072.encoder import (
     MAX_STACK_HEIGHT,
 )
 from ahcrl.contests.ahc072.model import PPOModel
+from ahcrl.contests.ahc072.train_ppo import (
+    _action_logprob,
+    _policy_distributions,
+    _policy_entropy,
+)
 
 
 def test_ahc072_model_outputs_policy_and_value() -> None:
@@ -20,9 +25,28 @@ def test_ahc072_model_outputs_policy_and_value() -> None:
     source = 5 * MAX_BOARD_SIZE + 5
     action_mask[0, source * ACTIONS_PER_SOURCE : source * ACTIONS_PER_SOURCE + 4] = 1
 
-    logits, values = model(floor, nests, stacks, action_mask)
+    (source_logits, conditional_logits), values = model(floor, nests, stacks, action_mask)
 
-    assert logits.shape == (1, ACTION_COUNT)
+    assert source_logits.shape == (1, MAX_BOARD_SIZE * MAX_BOARD_SIZE)
+    assert conditional_logits.shape == (1, MAX_BOARD_SIZE * MAX_BOARD_SIZE, ACTIONS_PER_SOURCE)
     assert values.shape == (1,)
-    assert torch.isfinite(logits).all()
+    assert torch.isfinite(source_logits).all()
+    assert torch.isfinite(conditional_logits).all()
     assert torch.isfinite(values).all()
+
+
+def test_autoregressive_policy_respects_source_and_conditional_masks() -> None:
+    source_logits = torch.tensor([[0.0, 2.0] + [0.0] * 398])
+    conditional_logits = torch.zeros(1, 400, ACTIONS_PER_SOURCE)
+    conditional_logits[0, 1, 1] = 3.0
+    mask = torch.zeros(1, ACTION_COUNT, dtype=torch.bool)
+    mask[0, 0] = True
+    mask[0, ACTIONS_PER_SOURCE + 1] = True
+    distributions = _policy_distributions((source_logits, conditional_logits), mask)
+
+    assert distributions[0].probs[0, 2:].sum() == 0
+    assert distributions[1].probs[0, 1, 1] == 1
+    actions = torch.tensor([ACTIONS_PER_SOURCE + 1])
+    expected = distributions[0].log_prob(torch.tensor([1]))
+    torch.testing.assert_close(_action_logprob(distributions, actions), expected)
+    torch.testing.assert_close(_policy_entropy(distributions), distributions[0].entropy())

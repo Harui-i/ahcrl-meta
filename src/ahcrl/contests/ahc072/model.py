@@ -286,6 +286,11 @@ class _Actor(nn.Module):
     def __init__(self, channels: int, spatial_blocks: int) -> None:
         super().__init__()
         self.encoder = _BoardEncoder(channels, spatial_blocks)
+        self.source_head = ModularSequential(
+            ModularLinear(channels * 2, channels),
+            UnitGELU(),
+            ModularReadoutLinear(channels, 1, bias=False),
+        )
         self.head = _ActionHead(channels)
 
     def forward(
@@ -294,9 +299,19 @@ class _Actor(nn.Module):
         nests: torch.Tensor,
         stacks: torch.Tensor,
         action_mask: torch.Tensor,
-    ) -> torch.Tensor:
-        spatial, heights, _ = self.encoder(floor, nests, stacks, action_mask)
-        return self.head(spatial, heights, action_mask, floor)
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        spatial, heights, valid = self.encoder(floor, nests, stacks, action_mask)
+        cells = spatial.flatten(2).transpose(1, 2)
+        cell_valid = valid.flatten(1)
+        mean = (cells * cell_valid.unsqueeze(-1)).sum(1) / cell_valid.sum(
+            1, keepdim=True
+        ).clamp_min(1)
+        source_input = torch.cat((cells, mean[:, None, :].expand_as(cells)), dim=-1)
+        source_logits = self.source_head(source_input).squeeze(-1)
+        conditional_logits = self.head(spatial, heights, action_mask, floor).reshape(
+            -1, BOARD_AREA, ACTIONS_PER_SOURCE
+        )
+        return source_logits, conditional_logits
 
 
 class _Critic(nn.Module):
@@ -338,13 +353,13 @@ class PPOModel(nn.Module):
     def __init__(
         self,
         *,
-        architecture: str = "cell_stack_sequence_v2",
+        architecture: str = "cell_stack_sequence_v3_autoregressive",
         channels: int = 64,
         spatial_blocks: int = 4,
         blocks: int | None = None,
     ) -> None:
         super().__init__()
-        if architecture != "cell_stack_sequence_v2":
+        if architecture != "cell_stack_sequence_v3_autoregressive":
             raise ValueError(f"unsupported AHC072 architecture: {architecture}")
         if blocks is not None:
             spatial_blocks = blocks
@@ -368,7 +383,7 @@ class PPOModel(nn.Module):
         nests: torch.Tensor,
         stacks: torch.Tensor,
         action_mask: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
         inputs = (floor, nests, stacks, action_mask)
         return self.policy(*inputs), self.value(*inputs)
 
@@ -378,7 +393,7 @@ class PPOModel(nn.Module):
         nests: torch.Tensor,
         stacks: torch.Tensor,
         action_mask: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         return self.policy(floor, nests, stacks, action_mask)
 
     def value_predictions(

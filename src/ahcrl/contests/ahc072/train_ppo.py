@@ -43,6 +43,7 @@ from ahcrl.training import (
 )
 from ahcrl.training.ppo import policy_surrogate, tensor_range
 
+from .encoder import ACTIONS_PER_SOURCE, MAX_BOARD_SIZE
 from .model import PPOModel
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -98,7 +99,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "eval_fixed_rho": None,
     "eval_fixed_beta": None,
     "eval_max_operations": 100_000,
-    "model_architecture": "cell_stack_sequence_v2",
+    "model_architecture": "cell_stack_sequence_v3_autoregressive",
     "model_channels": 64,
     "model_blocks": 4,
     "wandb_enabled": False,
@@ -302,17 +303,19 @@ OBSERVATION_KEYS = ("floor", "nests", "stacks", "action_mask")
 
 def _model_forward(
     model: nn.Module, observations: tuple[torch.Tensor, ...]
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
     return model(*observations)  # type: ignore[call-arg]
 
 
-def _model_policy_logits(model: nn.Module, observations: tuple[torch.Tensor, ...]) -> torch.Tensor:
+def _model_policy_logits(
+    model: nn.Module, observations: tuple[torch.Tensor, ...]
+) -> tuple[torch.Tensor, torch.Tensor]:
     return model.policy_logits(*observations)  # type: ignore[attr-defined, call-arg]
 
 
 def _proximal_policy_logits(
     model: nn.Module, observations: tuple[torch.Tensor, ...]
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor]:
     return model(*observations)  # type: ignore[call-arg]
 
 
@@ -320,12 +323,52 @@ def _model_value(model: nn.Module, observations: tuple[torch.Tensor, ...]) -> to
     return model.value_predictions(*observations)  # type: ignore[attr-defined, call-arg]
 
 
-def _first_nonfinite_model_output(logits: torch.Tensor, value: torch.Tensor) -> str | None:
-    if not bool(torch.isfinite(logits).all().item()):
+def _first_nonfinite_model_output(
+    logits: tuple[torch.Tensor, torch.Tensor], value: torch.Tensor
+) -> str | None:
+    if not all(bool(torch.isfinite(part).all().item()) for part in logits):
         return "policy logits"
     if not bool(torch.isfinite(value).all().item()):
         return "value output"
     return None
+
+
+def _policy_distributions(
+    logits: tuple[torch.Tensor, torch.Tensor], mask: torch.Tensor
+) -> tuple[Categorical, Categorical]:
+    conditional_mask = mask.reshape(-1, MAX_BOARD_SIZE * MAX_BOARD_SIZE, ACTIONS_PER_SOURCE)
+    source_mask = conditional_mask.any(dim=-1)
+    source_dist = Categorical(logits=logits[0].float().masked_fill(~source_mask, -1e9))
+    conditional_dist = Categorical(logits=logits[1].float().masked_fill(~conditional_mask, -1e9))
+    return source_dist, conditional_dist
+
+
+def _action_logprob(
+    distributions: tuple[Categorical, Categorical], actions: torch.Tensor
+) -> torch.Tensor:
+    source = torch.div(actions, ACTIONS_PER_SOURCE, rounding_mode="floor")
+    parameter = actions.remainder(ACTIONS_PER_SOURCE)
+    source_dist, conditional_dist = distributions
+    conditional_logprob = (
+        conditional_dist.logits.gather(1, source[:, None, None].expand(-1, 1, ACTIONS_PER_SOURCE))
+        .squeeze(1)
+        .gather(1, parameter[:, None])
+        .squeeze(1)
+    )
+    return source_dist.log_prob(source) + conditional_logprob
+
+
+def _policy_entropy(distributions: tuple[Categorical, Categorical]) -> torch.Tensor:
+    source_dist, conditional_dist = distributions
+    return source_dist.entropy() + (source_dist.probs * conditional_dist.entropy()).sum(dim=1)
+
+
+def _policy_kl(
+    reference: tuple[Categorical, Categorical], current: tuple[Categorical, Categorical]
+) -> torch.Tensor:
+    return kl_divergence(reference[0], current[0]) + (
+        reference[0].probs * kl_divergence(reference[1], current[1])
+    ).sum(dim=1)
 
 
 def _first_nonfinite_gradient(model: nn.Module) -> str | None:
@@ -408,14 +451,23 @@ def evaluate_policy(
         mask = encoded[-1].bool()
         with torch.inference_mode():
             logits = _model_policy_logits(model, encoded)
-            if not bool(torch.isfinite(logits).all().item()):
+            if not all(bool(torch.isfinite(part).all().item()) for part in logits):
                 raise FloatingPointError("non-finite policy logits during evaluation")
-            masked_logits = logits.float().masked_fill(~mask, -1e9)
+            source_dist, conditional_dist = _policy_distributions(logits, mask)
             if args.eval_temperature == 0.0:
-                actions = masked_logits.argmax(dim=1)
+                source = source_dist.logits.argmax(dim=1)
+                parameter = conditional_dist.logits[
+                    torch.arange(len(seeds), device=device), source
+                ].argmax(dim=1)
+                actions = source * ACTIONS_PER_SOURCE + parameter
             else:
-                probabilities = torch.softmax(masked_logits / args.eval_temperature, dim=1)
                 actions = torch.zeros(len(seeds), dtype=torch.long, device=device)
+                conditional_mask = mask.reshape(
+                    -1, MAX_BOARD_SIZE * MAX_BOARD_SIZE, ACTIONS_PER_SOURCE
+                )
+                source_mask = conditional_mask.any(dim=-1)
+                source_logits = logits[0].float().masked_fill(~source_mask, -1e9)
+                conditional_logits = logits[1].float().masked_fill(~conditional_mask, -1e9)
                 for index in np.flatnonzero(active):
                     seed = int(seeds[index])
                     generator = generators.get(seed)
@@ -424,9 +476,19 @@ def evaluate_policy(
                             _evaluation_generator_seed(seed)
                         )
                         generators[seed] = generator
-                    actions[index] = torch.multinomial(
-                        probabilities[index], 1, generator=generator
+                    source = torch.multinomial(
+                        torch.softmax(source_logits[index] / args.eval_temperature, dim=0),
+                        1,
+                        generator=generator,
                     ).squeeze(0)
+                    parameter = torch.multinomial(
+                        torch.softmax(
+                            conditional_logits[index, source] / args.eval_temperature, dim=0
+                        ),
+                        1,
+                        generator=generator,
+                    ).squeeze(0)
+                    actions[index] = source * ACTIONS_PER_SOURCE + parameter
         return actions.cpu().numpy()
 
     was_training = model.training
@@ -505,13 +567,18 @@ def collect_rollout(
         forward_started = time.perf_counter()
         with torch.inference_mode():
             logits = _model_policy_logits(model, encoded)
-            if not bool(torch.isfinite(logits).all().item()):
+            if not all(bool(torch.isfinite(part).all().item()) for part in logits):
                 raise FloatingPointError(
                     "non-finite actor output during rollout; the model weights became non-finite"
                 )
-            dist = Categorical(logits=logits.float().masked_fill(~mask, -1e9))
-            action = dist.sample()
-            logprob = dist.log_prob(action)
+            distributions = _policy_distributions(logits, mask)
+            source = distributions[0].sample()
+            conditional_logits = distributions[1].logits[
+                torch.arange(source.shape[0], device=device), source
+            ]
+            parameter = Categorical(logits=conditional_logits).sample()
+            action = source * ACTIONS_PER_SOURCE + parameter
+            logprob = _action_logprob(distributions, action)
         _synchronize_device(device)
         forward_seconds += time.perf_counter() - forward_started
         env_step_started = time.perf_counter()
@@ -697,30 +764,31 @@ def update_model(
             model_forward_elapsed = time.perf_counter() - model_forward_started
             model_forward_seconds += model_forward_elapsed
             loss_started = time.perf_counter()
-            logits_max_abs = max(logits_max_abs, float(logits.float().abs().max().item()))
+            logits_max_abs = max(
+                logits_max_abs, *(float(part.float().abs().max().item()) for part in logits)
+            )
             value_max_abs = max(value_max_abs, float(value.float().abs().max().item()))
-            if not bool(torch.isfinite(logits).all().item()) or not bool(
+            if not all(bool(torch.isfinite(part).all().item()) for part in logits) or not bool(
                 torch.isfinite(value).all().item()
             ):
                 raise FloatingPointError(
                     "non-finite PPO model output before distribution: "
-                    f"logits=({tensor_range(logits)}) value=({tensor_range(value)})"
+                    f"source=({tensor_range(logits[0])}) "
+                    f"conditional=({tensor_range(logits[1])}) value=({tensor_range(value)})"
                 )
-            dist = Categorical(logits=logits.float().masked_fill(~masks[index], -1e9))
-            new_logprob = dist.log_prob(actions[index])
+            distributions = _policy_distributions(logits, masks[index])
+            new_logprob = _action_logprob(distributions, actions[index])
             proximal_logprob = None
-            proximal_dist = None
+            proximal_distributions = None
             if proximal_model is not None:
                 _synchronize_device(device)
                 proximal_forward_started = time.perf_counter()
                 with torch.inference_mode():
                     proximal_logits = _proximal_policy_logits(proximal_model, observation_batch)
-                    if not bool(torch.isfinite(proximal_logits).all().item()):
+                    if not all(bool(torch.isfinite(part).all().item()) for part in proximal_logits):
                         raise FloatingPointError("non-finite proximal policy logits")
-                    proximal_dist = Categorical(
-                        logits=proximal_logits.float().masked_fill(~masks[index], -1e9)
-                    )
-                    proximal_logprob = proximal_dist.log_prob(actions[index])
+                    proximal_distributions = _policy_distributions(proximal_logits, masks[index])
+                    proximal_logprob = _action_logprob(proximal_distributions, actions[index])
                 _synchronize_device(device)
                 proximal_forward_seconds += time.perf_counter() - proximal_forward_started
             policy = policy_surrogate(
@@ -748,7 +816,7 @@ def update_model(
             assert policy.proximal_behavior_ratio is not None
             policy_loss = policy.loss
             value_loss = 0.5 * (value.float() - returns[index]).square().mean()
-            entropy = dist.entropy().mean()
+            entropy = _policy_entropy(distributions).mean()
             weighted_policy_loss = policy_loss
             weighted_value_loss = args.value_coef * value_loss
             entropy_loss = -args.entropy_coef * entropy
@@ -765,7 +833,8 @@ def update_model(
                     f"entropy={entropy.item()} "
                     f"log_ratio_min={policy.current_behavior_log_ratio.min().item()} "
                     f"log_ratio_max={policy.current_behavior_log_ratio.max().item()} "
-                    f"logits=({tensor_range(logits)}) value=({tensor_range(value)})"
+                    f"source=({tensor_range(logits[0])}) "
+                    f"conditional=({tensor_range(logits[1])}) value=({tensor_range(value)})"
                 )
             raw_model.zero_grad(set_to_none=True)
             optimizer.zero_grad(set_to_none=True)
@@ -851,13 +920,13 @@ def update_model(
             assert policy.current_behavior_approx_kl is not None
             current_behavior_approx_kl_total += float(policy.current_behavior_approx_kl.item())
             current_behavior_approx_kl_count += 1
-            if proximal_logprob is not None and proximal_dist is not None:
+            if proximal_logprob is not None and proximal_distributions is not None:
                 behavior_proximal_approx_kl_total += float(
                     (old_logprobs[index] - proximal_logprob).mean().item()
                 )
                 with torch.no_grad():
                     proximal_current_kl_total += float(
-                        kl_divergence(proximal_dist, dist).mean().item()
+                        _policy_kl(proximal_distributions, distributions).mean().item()
                     )
                 importance_weight = policy.proximal_behavior_ratio
                 proximal_behavior_ratio_sum += float(importance_weight.sum().item())
@@ -1339,8 +1408,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     config["init_checkpoint"] = init_checkpoint
     if not isinstance(config["env_workers"], int) or config["env_workers"] < 0:
         raise ValueError("env_workers must be a non-negative integer")
-    if config["model_architecture"] != "cell_stack_sequence_v2":
-        raise ValueError("architecture must be cell_stack_sequence_v2")
+    if config["model_architecture"] != "cell_stack_sequence_v3_autoregressive":
+        raise ValueError("architecture must be cell_stack_sequence_v3_autoregressive")
     for key in ("model_channels", "model_blocks"):
         if config[key] <= 0:
             raise ValueError(f"{key} must be positive")

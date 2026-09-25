@@ -21,11 +21,12 @@
 
 ## PPO訓練
 
-`uv run python -m ahcrl.contests.ahc072.train_ppo --config contests/ahc-072/configs/ppo_train.toml`
+`uv run python -m ahcrl.contests.ahc072.train_ppo --config contests/ahc-072/configs/ppo_modula.toml`
 で学習する。既定 optimizer は Modula、PPO-EWMA は有効（center of mass 256）。
 標準設定は W&B に学習・評価スコア、損失、速度、タイミングを記録する。
 宙返りジャンプの上限は `[training] max_operations` で指定でき、既定値は
 問題文どおり 100000 回。検証時の上限は `[evaluation] max_operations` で指定できる。
+方策は合法な出発点を先に選び、その出発点に条件付けて残す匹数・方向・飛距離を選ぶ。
 
 ## 公式toolsとの境界
 
