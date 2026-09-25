@@ -12,6 +12,8 @@ checkpoint_interval_updates = 1
 
 [ppo]
 lr = 0.3
+lr_warmup = true
+lr_warmup_fraction = 0.1
 optimizer = "modula"
 weight_decay = 0.0
 modula_momentum = 0.95

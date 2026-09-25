@@ -1,7 +1,7 @@
 [training]
 env_workers = 0
-num_envs = 256
-total_steps = 20000000
+num_envs = 512
+total_steps = 200000000
 rollout_steps = 500
 seed_start = 0
 seed_stride = 1
@@ -11,7 +11,9 @@ artifact_dir = "contests/ahc-058/artifacts/ppo"
 checkpoint_interval_updates = 40
 
 [ppo]
-lr = 0.3
+lr = 0.1
+lr_warmup = true
+lr_warmup_fraction = 0.1
 optimizer = "modula"
 weight_decay = 0.0
 modula_momentum = 0.95
@@ -25,10 +27,10 @@ clip = 0.2
 epochs = 1
 minibatch_size = 1024
 entropy_coef = 0.001
-value_coef = 0.5
+value_coef = 5
 max_grad_norm = 0.5
 proximal_ewma = true
-proximal_ewma_com = 256.0
+proximal_ewma_com = 8192
 reward_scale = false
 
 [wandb]

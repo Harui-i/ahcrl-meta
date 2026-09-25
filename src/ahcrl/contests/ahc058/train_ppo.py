@@ -52,6 +52,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "device": "auto",
     "compile": True,
     "lr": 0.3,
+    "lr_warmup": True,
+    "lr_warmup_fraction": 0.1,
     "optimizer": "modula",
     "weight_decay": 0.0,
     "modula_target_kl": 0.03,
@@ -102,6 +104,23 @@ def create_model(args: argparse.Namespace, device: torch.device) -> PPOModel:
 
 def _tensor(array: np.ndarray, device: torch.device) -> torch.Tensor:
     return torch.from_numpy(array.copy()).to(device=device, dtype=torch.float32)
+
+
+def _learning_rate(args: argparse.Namespace, global_step: int) -> float:
+    """Return the linear warm-up learning rate at the current environment step."""
+    if not args.lr_warmup:
+        return args.lr
+    warmup_steps = args.total_steps * args.lr_warmup_fraction
+    return args.lr * min(max(global_step / warmup_steps, 0.0), 1.0)
+
+
+def _set_optimizer_lr(optimizer: Any, lr: float) -> None:
+    """Set LR for both shared AdamW and AHC058's Modula optimizer."""
+    if isinstance(optimizer, HybridModularOptimizer):
+        optimizer.lr = lr
+    else:
+        for param_group in optimizer.param_groups:
+            param_group["lr"] = lr
 
 
 def _make_buffer(args: argparse.Namespace) -> RolloutBuffer:
@@ -327,6 +346,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         allowed_resume_override_keys={
             "total_steps",
             "lr",
+            "lr_warmup",
+            "lr_warmup_fraction",
             "epochs",
             "wandb_enabled",
             "wandb_project",
@@ -342,6 +363,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError("num_envs, rollout_steps, and minibatch_size must be positive")
     if config["checkpoint_interval_updates"] <= 0:
         raise ValueError("checkpoint_interval_updates must be positive")
+    if not 0.0 < config["lr_warmup_fraction"] <= 1.0:
+        raise ValueError("lr_warmup_fraction must be in (0, 1]")
     return argparse.Namespace(**config)
 
 
@@ -410,6 +433,8 @@ def main() -> None:
         )
         write_config(args.run_dir, saved_config)
         while global_step < args.total_steps:
+            learning_rate = _learning_rate(args, global_step)
+            _set_optimizer_lr(optimizer, learning_rate)
             rollout, seed_cursor = collect_rollout(
                 model, env, args, device, scaler, seed_cursor, buffer
             )
@@ -437,7 +462,7 @@ def main() -> None:
                 global_step=global_step,
                 elapsed=max(time.time() - started, 1e-6),
                 rollout=rollout,
-                update_stats=stats,
+                update_stats=stats | {"learning_rate": learning_rate},
             )
             update_run_state(
                 args.run_dir,
