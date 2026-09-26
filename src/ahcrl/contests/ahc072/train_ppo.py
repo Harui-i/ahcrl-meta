@@ -45,6 +45,7 @@ from ahcrl.training.ppo import policy_surrogate, tensor_range
 
 from .encoder import ACTIONS_PER_SOURCE, MAX_BOARD_SIZE
 from .model import PPOModel
+from .train_supervised import load_policy_checkpoint
 
 ROOT = Path(__file__).resolve().parents[4]
 RL_TOOLS_MANIFEST = ROOT / "contests" / "ahc-072" / "rl-tools" / "Cargo.toml"
@@ -1053,7 +1054,16 @@ def main() -> None:
     if args.optimizer == "modula":
         print(f"modula input sensitivity: {validate_modula_graph(raw_model.modula_graph()):g}")
     if args.init_checkpoint is not None:
-        load_initial_model(args.init_checkpoint, model=raw_model, device=device)
+        if args.init_checkpoint.name == "policy_best.pt":
+            load_policy_checkpoint(
+                args.init_checkpoint,
+                model=raw_model,
+                device=device,
+                model_channels=args.model_channels,
+                model_blocks=args.model_blocks,
+            )
+        else:
+            load_initial_model(args.init_checkpoint, model=raw_model, device=device)
     master_weights = FP32MasterWeights(raw_model)
     optimizer = build_optimizer(model=raw_model, master_weights=master_weights, config=vars(args))
     if (

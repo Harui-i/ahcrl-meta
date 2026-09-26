@@ -1,0 +1,31 @@
+[training]
+dataset = "contests/ahc-072/artifacts/teacher/teacher_data.bin"
+artifact_dir = "contests/ahc-072/artifacts/supervised"
+epochs = 1
+batch_size = 1024
+log_interval_steps = 100
+validation_interval_steps = 1000
+validation_fraction = 0.1
+seed = 0
+device = "auto"
+num_workers = 0
+optimizer = "modula"
+lr = 0.3
+weight_decay = 0.0
+modula_momentum = 0.95
+modula_nesterov = true
+modula_diagnostics_interval = 10
+modula_initialize = true
+modula_project = true
+max_grad_norm = 0.5
+
+[model]
+channels = 64
+blocks = 2
+
+[wandb]
+enabled = true
+mode = "online"
+project = "ahcrl-meta-ahc072"
+name = "ahc072-supervised-teacher"
+tags = ["ahc072", "supervised", "imitation"]

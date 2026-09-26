@@ -29,6 +29,31 @@
 方策は合法な出発点を先に選ぶ。その位置と相対座標で条件付けたCNNから、
 移動先マスごとに残す匹数のスコアを出し、合法な組を選ぶ。
 
+## 貪欲教師と教師あり学習
+
+Rust教師は塔の一番上のスライムをランダムに選び、その1匹だけを合法ジャンプで
+巣へ運ぶ最短経路をBFSで探す。到達できない個体は飛ばし、操作直前の盤面と
+正解actionをエピソードごとに保存する。乱数は入力seedで固定される。
+
+```bash
+cargo run --release --manifest-path contests/ahc-072/rl-tools/Cargo.toml \
+  --bin generate_teacher_data -- \
+  --seed-start 1 --num-seeds 1000 \
+  --output contests/ahc-072/artifacts/teacher/teacher_data.bin
+
+uv run python3 -m ahcrl.contests.ahc072.train_supervised \
+  --config contests/ahc-072/configs/supervised_train.toml
+```
+
+検証損失が最小の方策は `artifacts/supervised/<run>/checkpoints/policy_best.pt` に保存される。
+既存PPOの初期方策に使う場合は、`model.channels` と `model.blocks` を揃えて実行する。
+
+```bash
+uv run python3 -m ahcrl.contests.ahc072.train_ppo \
+  --config contests/ahc-072/configs/ppo_modula.toml \
+  --init-checkpoint contests/ahc-072/artifacts/supervised/<run>/checkpoints/policy_best.pt
+```
+
 ## 公式toolsとの境界
 
 `tools/` は公式スナップショットであり、状態遷移・採点・入力生成の再実装先ではない。RL環境は `rl-tools/` に置く。
