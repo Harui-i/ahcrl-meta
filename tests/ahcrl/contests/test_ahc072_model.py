@@ -8,13 +8,14 @@ from ahcrl.contests.ahc072.encoder import (
     MAX_BOARD_SIZE,
     MAX_STACK_HEIGHT,
 )
-from ahcrl.contests.ahc072.model import PPOModel
+from ahcrl.contests.ahc072.model import TOWER_ATTENTION_ARCHITECTURE, PPOModel
 from ahcrl.contests.ahc072.train_ppo import (
     _action_logprob,
     _policy_distributions,
     _policy_entropy,
     _source_distribution,
 )
+from ahcrl.nn.modula import build_modula_parameter_specs, validate_modula_graph
 
 
 def test_ahc072_model_outputs_policy_and_value() -> None:
@@ -102,3 +103,65 @@ def test_action_head_maps_destination_and_retained_height_to_action_order() -> N
     assert retained[:4].tolist() == [0, 0, 0, 0]
     assert destinations[4:6].tolist() == [4 * MAX_BOARD_SIZE + 5, 3 * MAX_BOARD_SIZE + 5]
     assert retained[4:6].tolist() == [1, 1]
+
+
+def test_tower_attention_forward_backward_and_empty_board() -> None:
+    model = PPOModel(
+        architecture=TOWER_ATTENTION_ARCHITECTURE,
+        channels=8,
+        spatial_blocks=1,
+        attention_blocks=1,
+        attention_heads=2,
+    )
+    assert validate_modula_graph(model.modula_graph()) > 0
+    assert len(build_modula_parameter_specs(model)) == len(list(model.named_parameters()))
+
+    floor = torch.zeros(2, 20, 20, dtype=torch.uint8)
+    floor[:, :12, :12] = 1
+    nests = torch.zeros_like(floor)
+    nests[:, 0, 1] = 1
+    nests[:, 1, 0] = 2
+    nests[:, 1, 1] = 3
+    nests[:, 1, 2] = 4
+    stacks = torch.zeros(2, 8, 20, 20, dtype=torch.uint8)
+    stacks[0, 0, 5, 5] = 1
+    stacks[0, 0, 6, 6] = 2
+    mask = torch.zeros(2, ACTION_COUNT, dtype=torch.uint8)
+    source = torch.tensor([5 * 20 + 5, 0])
+    mask[0, source[0] * ACTIONS_PER_SOURCE + 1] = 1
+
+    (source_logits, action_logits), values = model(floor, nests, stacks, mask, source)
+    assert source_logits.shape == (2, 400)
+    assert action_logits.shape == (2, ACTIONS_PER_SOURCE)
+    assert values.shape == (2,)
+    assert torch.isfinite(source_logits).all()
+    assert torch.isfinite(action_logits).all()
+    assert torch.isfinite(values).all()
+    torch.testing.assert_close(model.source_logits(floor, nests, stacks, mask), source_logits)
+    (source_logits.sum() + action_logits.sum() + values.sum()).backward()
+    parameters = dict(model.named_parameters())
+    assert parameters["policy.attention.layers.0.attention.query.weight"].grad is not None
+    assert parameters["policy.head.readout.0.weight"].grad is not None
+    assert parameters["policy.source_head.0.weight"].grad is not None
+
+    empty_logits, empty_action = model.policy_logits(
+        floor[:1], nests[:1], torch.zeros_like(stacks[:1]), torch.zeros_like(mask[:1]), source[1:]
+    )
+    assert torch.isfinite(empty_logits).all()
+    assert torch.isfinite(empty_action).all()
+
+
+def test_tower_attention_action_order_matches_cnn() -> None:
+    cnn = PPOModel(channels=8, spatial_blocks=1)
+    tower = PPOModel(
+        architecture=TOWER_ATTENTION_ARCHITECTURE,
+        channels=8,
+        spatial_blocks=1,
+        attention_blocks=1,
+        attention_heads=2,
+    )
+    source = torch.tensor([5 * 20 + 5])
+    torch.testing.assert_close(
+        tower.policy.head._destination_ids(source), cnn.policy.head._destination_ids(source)
+    )
+    torch.testing.assert_close(tower.policy.head.retained, cnn.policy.head.retained)

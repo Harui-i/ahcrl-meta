@@ -1,0 +1,34 @@
+[training]
+dataset = "contests/ahc-072/artifacts/teacher/teacher_data.bin"
+artifact_dir = "contests/ahc-072/artifacts/supervised"
+epochs = 2
+batch_size = 512
+log_interval_steps = 100
+validation_interval_steps = 1000
+validation_fraction = 0.1
+seed = 0
+device = "auto"
+num_workers = 0
+optimizer = "modula"
+lr = 0.3
+weight_decay = 0.0
+modula_momentum = 0.95
+modula_nesterov = true
+modula_diagnostics_interval = 10
+modula_initialize = true
+modula_project = true
+max_grad_norm = 0.5
+
+[model]
+architecture = "cell_stack_sequence_v5_tower_attention"
+channels = 64
+blocks = 2
+attention_blocks = 2
+attention_heads = 4
+
+[wandb]
+enabled = true
+mode = "online"
+project = "ahcrl-meta-ahc072"
+name = "ahc072-supervised-tower-attention"
+tags = ["ahc072", "supervised", "tower-attention"]

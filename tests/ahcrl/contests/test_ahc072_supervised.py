@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from ahcrl.contests.ahc072.encoder import ACTION_COUNT, ACTIONS_PER_SOURCE
-from ahcrl.contests.ahc072.model import PPOModel
+from ahcrl.contests.ahc072.model import TOWER_ATTENTION_ARCHITECTURE, PPOModel
 from ahcrl.contests.ahc072.train_supervised import (
     MAGIC,
     PolicyNetwork,
@@ -124,6 +124,81 @@ def test_supervised_config() -> None:
     assert args.model_channels == 64
     assert args.model_blocks == 2
     assert args.optimizer == "modula"
+
+
+def test_tower_attention_supervised_config_and_checkpoint(tmp_path: Path) -> None:
+    args = parse_args(["--config", "contests/ahc-072/configs/supervised_transformer.toml"])
+    assert args.model_architecture == TOWER_ATTENTION_ARCHITECTURE
+    assert args.optimizer == "modula"
+    model = PolicyNetwork(
+        8,
+        1,
+        architecture=TOWER_ATTENTION_ARCHITECTURE,
+        attention_blocks=1,
+        attention_heads=2,
+    )
+    checkpoint = tmp_path / "policy_best.pt"
+    torch.save(
+        {
+            "format": "ahc072_supervised_policy_v2",
+            "model_architecture": TOWER_ATTENTION_ARCHITECTURE,
+            "model_channels": 8,
+            "model_blocks": 1,
+            "model_attention_blocks": 1,
+            "model_attention_heads": 2,
+            "policy": model.policy.state_dict(),
+        },
+        checkpoint,
+    )
+    ppo = PPOModel(
+        architecture=TOWER_ATTENTION_ARCHITECTURE,
+        channels=8,
+        spatial_blocks=1,
+        attention_blocks=1,
+        attention_heads=2,
+    )
+    load_policy_checkpoint(
+        checkpoint,
+        model=ppo,
+        device=torch.device("cpu"),
+        model_channels=8,
+        model_blocks=1,
+        model_architecture=TOWER_ATTENTION_ARCHITECTURE,
+        model_attention_blocks=1,
+        model_attention_heads=2,
+    )
+    for name, value in model.policy.state_dict().items():
+        assert torch.equal(ppo.policy.state_dict()[name], value)
+    with pytest.raises(ValueError, match="attention shape"):
+        load_policy_checkpoint(
+            checkpoint,
+            model=ppo,
+            device=torch.device("cpu"),
+            model_channels=8,
+            model_blocks=1,
+            model_architecture=TOWER_ATTENTION_ARCHITECTURE,
+            model_attention_blocks=2,
+            model_attention_heads=2,
+        )
+
+
+def test_short_tower_attention_supervised_training(tmp_path: Path, monkeypatch) -> None:
+    dataset_path = tmp_path / "teacher.bin"
+    _write_dataset(dataset_path)
+    config_path = tmp_path / "supervised_transformer.toml"
+    config_path.write_text(
+        "[training]\n"
+        f'dataset = "{dataset_path}"\n'
+        f'artifact_dir = "{tmp_path / "runs"}"\n'
+        'epochs = 1\nbatch_size = 1\noptimizer = "modula"\nlr = 0.1\n'
+        "[model]\n"
+        f'architecture = "{TOWER_ATTENTION_ARCHITECTURE}"\n'
+        "channels = 8\nblocks = 1\nattention_blocks = 1\nattention_heads = 2\n"
+        "[wandb]\nenabled = false\n"
+    )
+    monkeypatch.setattr(sys, "argv", ["train_supervised", "--config", str(config_path)])
+    supervised_main()
+    assert len(list((tmp_path / "runs").glob("*/checkpoints/policy_best.pt"))) == 1
 
 
 def test_short_supervised_training_saves_policy(tmp_path: Path, monkeypatch) -> None:

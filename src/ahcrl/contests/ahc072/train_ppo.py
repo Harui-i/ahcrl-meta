@@ -44,7 +44,7 @@ from ahcrl.training import (
 from ahcrl.training.ppo import policy_surrogate, tensor_range
 
 from .encoder import ACTIONS_PER_SOURCE, MAX_BOARD_SIZE
-from .model import PPOModel
+from .model import CNN_ARCHITECTURE, TOWER_ATTENTION_ARCHITECTURE, PPOModel
 from .train_supervised import load_policy_checkpoint
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -100,9 +100,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "eval_fixed_rho": None,
     "eval_fixed_beta": None,
     "eval_max_operations": 100_000,
-    "model_architecture": "cell_stack_sequence_v4_source_conditioned",
+    "model_architecture": CNN_ARCHITECTURE,
     "model_channels": 64,
     "model_blocks": 4,
+    "model_attention_blocks": 2,
+    "model_attention_heads": 4,
     "wandb_enabled": False,
     "wandb_project": "ahcrl-meta",
     "wandb_entity": None,
@@ -293,6 +295,8 @@ def create_model(args: argparse.Namespace, device: torch.device) -> PPOModel:
         architecture=args.model_architecture,
         channels=args.model_channels,
         spatial_blocks=args.model_blocks,
+        attention_blocks=args.model_attention_blocks,
+        attention_heads=args.model_attention_heads,
     ).to(device=device)
     if device.type == "cuda":
         model = model.to(dtype=MODEL_DTYPE)
@@ -1061,6 +1065,9 @@ def main() -> None:
                 device=device,
                 model_channels=args.model_channels,
                 model_blocks=args.model_blocks,
+                model_architecture=args.model_architecture,
+                model_attention_blocks=args.model_attention_blocks,
+                model_attention_heads=args.model_attention_heads,
             )
         else:
             load_initial_model(args.init_checkpoint, model=raw_model, device=device)
@@ -1462,11 +1469,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     config["init_checkpoint"] = init_checkpoint
     if not isinstance(config["env_workers"], int) or config["env_workers"] < 0:
         raise ValueError("env_workers must be a non-negative integer")
-    if config["model_architecture"] != "cell_stack_sequence_v4_source_conditioned":
-        raise ValueError("architecture must be cell_stack_sequence_v4_source_conditioned")
-    for key in ("model_channels", "model_blocks"):
+    if config["model_architecture"] not in {CNN_ARCHITECTURE, TOWER_ATTENTION_ARCHITECTURE}:
+        raise ValueError("unsupported AHC072 model architecture")
+    for key in (
+        "model_channels",
+        "model_blocks",
+        "model_attention_blocks",
+        "model_attention_heads",
+    ):
         if config[key] <= 0:
             raise ValueError(f"{key} must be positive")
+    if config["model_architecture"] == TOWER_ATTENTION_ARCHITECTURE:
+        if config["model_channels"] % config["model_attention_heads"]:
+            raise ValueError("attention heads must divide channels")
+        if config["compile"]:
+            raise ValueError("tower attention requires compile=false for variable-length tokens")
     if config["checkpoint_interval_updates"] <= 0:
         raise ValueError("checkpoint_interval_updates must be positive")
     if config["timing_log_interval"] < 0:

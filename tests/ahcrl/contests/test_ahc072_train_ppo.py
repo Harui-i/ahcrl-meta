@@ -4,7 +4,7 @@ import torch
 from torch import nn
 
 from ahcrl.contests.ahc072.encoder import ACTION_COUNT
-from ahcrl.contests.ahc072.model import PPOModel
+from ahcrl.contests.ahc072.model import TOWER_ATTENTION_ARCHITECTURE, PPOModel
 from ahcrl.contests.ahc072.train_ppo import (
     DEFAULT_CONFIG,
     create_model,
@@ -49,6 +49,21 @@ def test_ppo_modula_config_enables_wandb_and_modula() -> None:
     assert args.optimizer == "modula"
     assert args.wandb_enabled
     assert isinstance(args.artifact_dir, Path)
+
+
+def test_tower_attention_ppo_config_requires_eager_mode() -> None:
+    args = parse_args(["--config", "contests/ahc-072/configs/ppo_transformer.toml"])
+    assert args.model_architecture == TOWER_ATTENTION_ARCHITECTURE
+    assert args.optimizer == "modula"
+    assert not args.compile
+    model = create_model(args, torch.device("cpu"))
+    assert model.architecture == TOWER_ATTENTION_ARCHITECTURE
+    try:
+        parse_args(["--model-architecture", TOWER_ATTENTION_ARCHITECTURE])
+    except ValueError as error:
+        assert "compile=false" in str(error)
+    else:
+        raise AssertionError("compiled tower attention was accepted")
 
 
 def test_update_transfers_action_masks_by_minibatch(monkeypatch) -> None:

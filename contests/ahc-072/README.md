@@ -54,6 +54,21 @@ uv run python3 -m ahcrl.contests.ahc072.train_ppo \
   --init-checkpoint contests/ahc-072/artifacts/supervised/<run>/checkpoints/policy_best.pt
 ```
 
+塔と巣の token に非因果 attention をかける方策は、別設定で教師あり学習できる。
+教師データと `source → 条件付き行動` の損失は CNN と共通で、
+`architecture`・`channels`・`blocks`・`attention_blocks`・`attention_heads` を
+PPO 側と揃えてチェックポイントを読み込む。可変長 token を使うため PPO の
+`compile` は `false` にする。
+
+```bash
+uv run python3 -m ahcrl.contests.ahc072.train_supervised \
+  --config contests/ahc-072/configs/supervised_transformer.toml
+
+uv run python3 -m ahcrl.contests.ahc072.train_ppo \
+  --config contests/ahc-072/configs/ppo_transformer.toml \
+  --init-checkpoint contests/ahc-072/artifacts/supervised/<run>/checkpoints/policy_best.pt
+```
+
 ## 公式toolsとの境界
 
 `tools/` は公式スナップショットであり、状態遷移・採点・入力生成の再実装先ではない。RL環境は `rl-tools/` に置く。

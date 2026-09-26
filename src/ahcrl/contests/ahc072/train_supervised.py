@@ -33,7 +33,7 @@ from ahcrl.training import (
 )
 
 from .encoder import ACTION_COUNT, ACTIONS_PER_SOURCE, MAX_BOARD_SIZE, MAX_STACK_HEIGHT
-from .model import PPOModel
+from .model import CNN_ARCHITECTURE, TOWER_ATTENTION_ARCHITECTURE, PPOModel
 
 ROOT = Path(__file__).resolve().parents[4]
 MAGIC = b"A72TD001"
@@ -63,6 +63,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_grad_norm": 0.5,
     "model_channels": 64,
     "model_blocks": 2,
+    "model_architecture": CNN_ARCHITECTURE,
+    "model_attention_blocks": 2,
+    "model_attention_heads": 4,
     "wandb_enabled": False,
     "wandb_project": "ahcrl-meta-ahc072",
     "wandb_entity": None,
@@ -216,9 +219,23 @@ def _split_episodes(count: int, fraction: float, seed: int) -> tuple[list[int], 
 
 
 class PolicyNetwork(nn.Module):
-    def __init__(self, channels: int, blocks: int) -> None:
+    def __init__(
+        self,
+        channels: int,
+        blocks: int,
+        *,
+        architecture: str = CNN_ARCHITECTURE,
+        attention_blocks: int = 2,
+        attention_heads: int = 4,
+    ) -> None:
         super().__init__()
-        self.policy = PPOModel(channels=channels, spatial_blocks=blocks).policy
+        self.policy = PPOModel(
+            architecture=architecture,
+            channels=channels,
+            spatial_blocks=blocks,
+            attention_blocks=attention_blocks,
+            attention_heads=attention_heads,
+        ).policy
         validate_modula_graph(self.modula_graph())
 
     def modula_graph(self):
@@ -255,16 +272,37 @@ def _loss_and_accuracy(model: PolicyNetwork, batch, device: torch.device):
 
 
 def load_policy_checkpoint(
-    path: Path, *, model: PPOModel, device: torch.device, model_channels: int, model_blocks: int
+    path: Path,
+    *,
+    model: PPOModel,
+    device: torch.device,
+    model_channels: int,
+    model_blocks: int,
+    model_architecture: str = CNN_ARCHITECTURE,
+    model_attention_blocks: int = 2,
+    model_attention_heads: int = 4,
 ) -> None:
     payload = torch.load(path, map_location=device, weights_only=False)
-    if not isinstance(payload, dict) or payload.get("format") != "ahc072_supervised_policy_v1":
+    if not isinstance(payload, dict) or payload.get("format") not in {
+        "ahc072_supervised_policy_v1",
+        "ahc072_supervised_policy_v2",
+    }:
         raise ValueError(f"unsupported supervised policy checkpoint: {path}")
     if (
         payload.get("model_channels") != model_channels
         or payload.get("model_blocks") != model_blocks
     ):
         raise ValueError("supervised checkpoint model shape does not match PPO configuration")
+    saved_architecture = payload.get("model_architecture", CNN_ARCHITECTURE)
+    if saved_architecture != model_architecture or model.architecture != model_architecture:
+        raise ValueError(
+            "supervised checkpoint model architecture does not match PPO configuration"
+        )
+    if payload["format"] == "ahc072_supervised_policy_v2" and (
+        payload.get("model_attention_blocks") != model_attention_blocks
+        or payload.get("model_attention_heads") != model_attention_heads
+    ):
+        raise ValueError("supervised checkpoint attention shape does not match PPO configuration")
     if not isinstance(payload.get("policy"), dict):
         raise ValueError("supervised checkpoint is missing policy weights")
     model.policy.load_state_dict(payload["policy"], strict=True)
@@ -316,6 +354,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "validation_interval_steps",
         "model_channels",
         "model_blocks",
+        "model_attention_blocks",
+        "model_attention_heads",
     ):
         if not isinstance(config[key], int) or config[key] <= 0:
             raise ValueError(f"{key} must be positive")
@@ -325,6 +365,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError("num_workers must be nonnegative")
     if config["optimizer"] not in {"modula", "adamw"}:
         raise ValueError("optimizer must be modula or adamw")
+    if config["model_architecture"] not in {CNN_ARCHITECTURE, TOWER_ATTENTION_ARCHITECTURE}:
+        raise ValueError("unsupported AHC072 model architecture")
+    if config["model_architecture"] == TOWER_ATTENTION_ARCHITECTURE and (
+        config["model_channels"] % config["model_attention_heads"]
+    ):
+        raise ValueError("attention heads must divide channels")
     if not math.isfinite(config["lr"]) or config["lr"] <= 0:
         raise ValueError("lr must be positive and finite")
     return argparse.Namespace(**config)
@@ -358,7 +404,13 @@ def main() -> None:
                 else args.device
             )
             torch.manual_seed(args.seed)
-            model = PolicyNetwork(args.model_channels, args.model_blocks).to(device)
+            model = PolicyNetwork(
+                args.model_channels,
+                args.model_blocks,
+                architecture=args.model_architecture,
+                attention_blocks=args.model_attention_blocks,
+                attention_heads=args.model_attention_heads,
+            ).to(device)
             master = FP32MasterWeights(model)
             optimizer: OptimizerLike = build_optimizer(
                 model=model, master_weights=master, config=vars(args)
@@ -452,9 +504,12 @@ def main() -> None:
                                 best_loss = validation_loss
                                 torch.save(
                                     {
-                                        "format": "ahc072_supervised_policy_v1",
+                                        "format": "ahc072_supervised_policy_v2",
                                         "model_channels": args.model_channels,
                                         "model_blocks": args.model_blocks,
+                                        "model_architecture": args.model_architecture,
+                                        "model_attention_blocks": args.model_attention_blocks,
+                                        "model_attention_heads": args.model_attention_heads,
                                         "policy": model.policy.state_dict(),
                                         "best_validation_loss": best_loss,
                                         "epoch": epoch,

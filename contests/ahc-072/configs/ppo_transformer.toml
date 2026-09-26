@@ -1,0 +1,50 @@
+[training]
+env_workers = 0
+num_envs = 128
+total_steps = 2000000
+rollout_steps = 128
+seed_start = 0
+seed_stride = 1
+device = "cuda"
+compile = false
+artifact_dir = "contests/ahc-072/artifacts/ppo"
+checkpoint_interval_updates = 20
+max_operations = 256
+
+[ppo]
+lr = 0.1
+optimizer = "modula"
+weight_decay = 0.01
+modula_momentum = 0.95
+modula_nesterov = true
+modula_diagnostics_interval = 100
+modula_initialize = true
+modula_project = true
+modula_target_kl = 0.03
+gamma = 0.99
+gae_lambda = 0.95
+clip = 0.2
+epochs = 1
+minibatch_size = 128
+entropy_coef = 0.001
+value_coef = 0.5
+max_grad_norm = 0.5
+proximal_ewma = true
+proximal_ewma_com = 256.0
+
+[model]
+architecture = "cell_stack_sequence_v5_tower_attention"
+channels = 64
+blocks = 2
+attention_blocks = 2
+attention_heads = 4
+
+[wandb]
+enabled = true
+project = "ahcrl-meta-ahc072"
+name = "ahc072-ppo-tower-attention"
+tags = ["ahc072", "ppo", "tower-attention"]
+
+[evaluation]
+enabled = true
+max_operations = 512

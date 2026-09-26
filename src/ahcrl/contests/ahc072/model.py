@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import cast
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from ahcrl.nn.fusion_blocks import SequenceStack, SpatialStack, UnitGELU
@@ -28,6 +29,8 @@ from .encoder import (
 
 BOARD_AREA = MAX_BOARD_SIZE * MAX_BOARD_SIZE
 DIRECTION_DELTAS = ((-1, 0), (1, 0), (0, -1), (0, 1))
+CNN_ARCHITECTURE = "cell_stack_sequence_v4_source_conditioned"
+TOWER_ATTENTION_ARCHITECTURE = "cell_stack_sequence_v5_tower_attention"
 
 
 def _action_parameter_layout() -> tuple[torch.Tensor, ...]:
@@ -290,6 +293,347 @@ class _Actor(nn.Module):
         return self._source_logits(spatial, valid), self.head(spatial, floor, source_ids)
 
 
+class _TowerAttention(nn.Module):
+    """Modula-aware, noncausal attention over tower, nest, and global tokens."""
+
+    def __init__(self, channels: int, heads: int) -> None:
+        super().__init__()
+        if heads < 1 or channels % heads:
+            raise ValueError("attention heads must divide channels")
+        self.heads = heads
+        self.head_dim = channels // heads
+        self.query = ModularLinear(channels, channels, bias=False)
+        self.key = ModularLinear(channels, channels, bias=False)
+        self.value = ModularLinear(channels, channels, bias=False)
+        self.output = ModularLinear(channels, channels, bias=False)
+
+    def _split(self, tensor: torch.Tensor) -> torch.Tensor:
+        batch, tokens, _ = tensor.shape
+        return tensor.reshape(batch, tokens, self.heads, self.head_dim).transpose(1, 2)
+
+    def forward(self, tokens: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        query = self._split(self.query(tokens))
+        key = self._split(self.key(tokens))
+        value = self._split(self.value(tokens))
+        attended = F.scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            attn_mask=valid[:, None, None, :],
+            dropout_p=0.0,
+            is_causal=False,
+            scale=1.0 / self.head_dim,
+        )
+        merged = attended.transpose(1, 2).reshape_as(tokens)
+        return self.output(merged / 3.0) * valid.unsqueeze(-1)
+
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        branches = ModulaGraphNode(
+            "parallel",
+            tuple(
+                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
+                for name in ("query", "key", "value")
+            ),
+        )
+        output_name = f"{prefix}.output" if prefix else "output"
+        return ModulaGraphNode(
+            "sequence",
+            (
+                branches,
+                ModulaGraphNode("bond", own_sensitivity=1.0 / 3.0),
+                module_to_modula_graph(self.output, output_name),
+            ),
+        )
+
+
+class _TowerAttentionBlock(nn.Module):
+    def __init__(self, channels: int, heads: int, branch_scale: float) -> None:
+        super().__init__()
+        self.branch_scale = branch_scale
+        self.attention_norm = nn.LayerNorm(channels)
+        self.attention = _TowerAttention(channels, heads)
+        self.feedforward_norm = nn.LayerNorm(channels)
+        self.feedforward = ModularSequential(
+            ModularLinear(channels, channels * 4, bias=False),
+            UnitGELU(),
+            ModularLinear(channels * 4, channels, bias=False),
+        )
+
+    def forward(self, tokens: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        scale = self.branch_scale
+        tokens = (1.0 - scale) * tokens + scale * self.attention(self.attention_norm(tokens), valid)
+        tokens = tokens * valid.unsqueeze(-1)
+        tokens = (1.0 - scale) * tokens + scale * self.feedforward(self.feedforward_norm(tokens))
+        return tokens * valid.unsqueeze(-1)
+
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        def branch(norm_name: str, layer_name: str) -> ModulaGraphNode:
+            norm = module_to_modula_graph(
+                getattr(self, norm_name), f"{prefix}.{norm_name}" if prefix else norm_name
+            )
+            layer = module_to_modula_graph(
+                getattr(self, layer_name), f"{prefix}.{layer_name}" if prefix else layer_name
+            )
+            return ModulaGraphNode(
+                "residual",
+                (
+                    ModulaGraphNode("bond", own_sensitivity=1.0 - self.branch_scale),
+                    ModulaGraphNode(
+                        "sequence",
+                        (norm, layer, ModulaGraphNode("bond", own_sensitivity=self.branch_scale)),
+                    ),
+                ),
+            )
+
+        return ModulaGraphNode(
+            "sequence",
+            (branch("attention_norm", "attention"), branch("feedforward_norm", "feedforward")),
+        )
+
+
+class _TowerAttentionStack(nn.Module):
+    def __init__(self, channels: int, blocks: int, heads: int) -> None:
+        super().__init__()
+        if blocks < 1:
+            raise ValueError("attention blocks must be positive")
+        self.layers = nn.ModuleList(
+            _TowerAttentionBlock(channels, heads, 1.0 / (2 * blocks)) for _ in range(blocks)
+        )
+
+    def forward(self, tokens: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        for layer in self.layers:
+            tokens = layer(tokens, valid)
+        return tokens
+
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        children = tuple(
+            module_to_modula_graph(
+                layer, f"{prefix}.layers.{index}" if prefix else f"layers.{index}"
+            )
+            for index, layer in enumerate(self.layers)
+        )
+        return ModulaGraphNode("tare", (ModulaGraphNode("sequence", children),), own_mass=5.0)
+
+
+class _TowerActionHead(nn.Module):
+    """Score all local actions from source, landing, and matching-nest tokens."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.readout = ModularSequential(
+            ModularLinear(channels * 3 + 10, channels * 2),
+            UnitGELU(),
+            ModularLinear(channels * 2, channels),
+            UnitGELU(),
+            ModularReadoutLinear(channels, 1, bias=False),
+        )
+        retained, direction, length = _action_parameter_layout()
+        self.register_buffer("retained", retained)
+        self.register_buffer("direction", direction)
+        self.register_buffer("length", length)
+        rows = torch.arange(MAX_BOARD_SIZE).repeat_interleave(MAX_BOARD_SIZE)
+        cols = torch.arange(MAX_BOARD_SIZE).repeat(MAX_BOARD_SIZE)
+        self.register_buffer("rows", rows)
+        self.register_buffer("cols", cols)
+        deltas = torch.tensor(DIRECTION_DELTAS, dtype=torch.long)[direction] * length[:, None]
+        self.register_buffer("delta_rows", deltas[:, 0])
+        self.register_buffer("delta_cols", deltas[:, 1])
+
+    def _destination_ids(self, source_ids: torch.Tensor) -> torch.Tensor:
+        row = cast(torch.Tensor, self.rows)[source_ids, None]
+        col = cast(torch.Tensor, self.cols)[source_ids, None]
+        landing_row = (row + cast(torch.Tensor, self.delta_rows)[None, :]).clamp(
+            0, MAX_BOARD_SIZE - 1
+        )
+        landing_col = (col + cast(torch.Tensor, self.delta_cols)[None, :]).clamp(
+            0, MAX_BOARD_SIZE - 1
+        )
+        return landing_row * MAX_BOARD_SIZE + landing_col
+
+    def forward(
+        self,
+        cells: torch.Tensor,
+        nest_tokens: torch.Tensor,
+        nest_ids: torch.Tensor,
+        top_colors: torch.Tensor,
+        heights: torch.Tensor,
+        source_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        batch, _, channels = cells.shape
+        destinations = self._destination_ids(source_ids)
+        source = cells.gather(1, source_ids[:, None, None].expand(-1, 1, channels))
+        landing = cells.gather(1, destinations[:, :, None].expand(-1, -1, channels))
+        source_color = top_colors.gather(1, source_ids[:, None]).squeeze(1)
+        color_index = (source_color - 1).clamp(0, MAX_COLORS - 1)
+        goal = nest_tokens.gather(1, color_index[:, None, None].expand(-1, 1, channels))
+        goal_ids = nest_ids.gather(1, color_index[:, None]).squeeze(1)
+        source_height = heights.gather(1, source_ids[:, None]).to(cells.dtype)
+        landing_height = heights.gather(1, destinations).to(cells.dtype)
+        destination_rows = cast(torch.Tensor, self.rows)[destinations]
+        destination_cols = cast(torch.Tensor, self.cols)[destinations]
+        goal_rows = cast(torch.Tensor, self.rows)[goal_ids]
+        goal_cols = cast(torch.Tensor, self.cols)[goal_ids]
+        direction = F.one_hot(cast(torch.Tensor, self.direction), 4).to(cells.dtype)
+        numeric = torch.cat(
+            (
+                direction[None].expand(batch, -1, -1),
+                (cast(torch.Tensor, self.retained).to(cells.dtype) / MAX_STACK_HEIGHT)
+                .view(1, -1, 1)
+                .expand(batch, -1, -1),
+                (cast(torch.Tensor, self.length).to(cells.dtype) / MAX_STACK_HEIGHT)
+                .view(1, -1, 1)
+                .expand(batch, -1, -1),
+                (source_height / MAX_STACK_HEIGHT)[:, None].expand(-1, ACTIONS_PER_SOURCE, -1),
+                (landing_height / MAX_STACK_HEIGHT).unsqueeze(-1),
+                (
+                    (goal_rows[:, None] - destination_rows).to(cells.dtype) / MAX_BOARD_SIZE
+                ).unsqueeze(-1),
+                (
+                    (goal_cols[:, None] - destination_cols).to(cells.dtype) / MAX_BOARD_SIZE
+                ).unsqueeze(-1),
+            ),
+            dim=-1,
+        )
+        features = torch.cat(
+            (
+                source.expand(-1, ACTIONS_PER_SOURCE, -1),
+                landing,
+                goal.expand(-1, ACTIONS_PER_SOURCE, -1),
+                numeric,
+            ),
+            dim=-1,
+        )
+        return self.readout(features).squeeze(-1)
+
+
+class _TowerActor(nn.Module):
+    def __init__(
+        self, channels: int, spatial_blocks: int, attention_blocks: int, heads: int
+    ) -> None:
+        super().__init__()
+        self.encoder = _BoardEncoder(channels, spatial_blocks)
+        self.token_input = ModularSequential(ModularLinear(channels + 4, channels), UnitGELU())
+        self.attention = _TowerAttentionStack(channels, attention_blocks, heads)
+        self.source_head = ModularSequential(
+            ModularLinear(channels * 2, channels),
+            UnitGELU(),
+            ModularReadoutLinear(channels, 1, bias=False),
+        )
+        self.head = _TowerActionHead(channels)
+        coords = torch.stack(
+            torch.meshgrid(
+                torch.arange(MAX_BOARD_SIZE), torch.arange(MAX_BOARD_SIZE), indexing="ij"
+            ),
+            dim=-1,
+        ).reshape(BOARD_AREA, 2)
+        self.register_buffer("coords", coords)
+        self.register_buffer("color_ids", torch.arange(1, MAX_COLORS + 1))
+
+    def _context(
+        self,
+        floor: torch.Tensor,
+        nests: torch.Tensor,
+        stacks: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        spatial, heights_grid, valid_grid = self.encoder(floor, nests, stacks, action_mask)
+        batch, channels = spatial.shape[:2]
+        cells = spatial.flatten(2).transpose(1, 2)
+        heights = heights_grid.flatten(1)
+        tower_mask = heights.gt(0)
+        order = torch.argsort(tower_mask.to(torch.int8), dim=1, descending=True, stable=True)
+        tower_count = int(tower_mask.sum(dim=1).amax().item())
+        tower_ids = order[:, :tower_count]
+        tower_valid = tower_mask.gather(1, tower_ids)
+        tower_cells = cells.gather(1, tower_ids[:, :, None].expand(-1, -1, channels))
+        stack_flat = stacks.long().reshape(batch, MAX_STACK_HEIGHT, BOARD_AREA)
+        top_colors = stack_flat.gather(1, (heights - 1).clamp_min(0).unsqueeze(1)).squeeze(1)
+        tower_colors = top_colors.gather(1, tower_ids)
+
+        nests_flat = nests.reshape(batch, BOARD_AREA)
+        nest_matches = nests_flat[:, None, :].eq(cast(torch.Tensor, self.color_ids)[None, :, None])
+        nest_valid = nest_matches.any(dim=-1)
+        nest_ids = nest_matches.to(torch.int8).argmax(dim=-1)
+        nest_cells = cells.gather(1, nest_ids[:, :, None].expand(-1, -1, channels))
+        goal_ids = nest_ids.gather(1, (tower_colors - 1).clamp(0, MAX_COLORS - 1))
+        coords = cast(torch.Tensor, self.coords)
+        goal_delta = (coords[goal_ids] - coords[tower_ids]).to(cells.dtype) / MAX_BOARD_SIZE
+        tower_type = torch.cat(
+            (
+                goal_delta,
+                torch.ones(batch, tower_count, 1, dtype=cells.dtype, device=cells.device),
+                torch.zeros(batch, tower_count, 1, dtype=cells.dtype, device=cells.device),
+            ),
+            dim=-1,
+        )
+        nest_type = torch.zeros(batch, MAX_COLORS, 4, dtype=cells.dtype, device=cells.device)
+        nest_type[:, :, 3] = 1.0
+        valid = valid_grid.flatten(1)
+        global_cell = (cells * valid.unsqueeze(-1)).sum(dim=1, keepdim=True) / valid.sum(
+            dim=1, keepdim=True
+        ).clamp_min(1).unsqueeze(-1)
+        global_type = torch.zeros(batch, 1, 4, dtype=cells.dtype, device=cells.device)
+        tokens = self.token_input(
+            torch.cat(
+                (
+                    torch.cat((tower_cells, tower_type), dim=-1),
+                    torch.cat((nest_cells, nest_type), dim=-1),
+                    torch.cat((global_cell, global_type), dim=-1),
+                ),
+                dim=1,
+            )
+        )
+        token_valid = torch.cat(
+            (
+                tower_valid,
+                nest_valid,
+                torch.ones(batch, 1, dtype=torch.bool, device=cells.device),
+            ),
+            dim=1,
+        )
+        tokens = self.attention(tokens * token_valid.unsqueeze(-1), token_valid)
+        tower_delta = (tokens[:, :tower_count] - tower_cells) * tower_valid.unsqueeze(-1)
+        cells = cells.scatter_add(1, tower_ids[:, :, None].expand(-1, -1, channels), tower_delta)
+        return (
+            cells,
+            tokens[:, tower_count : tower_count + MAX_COLORS],
+            tokens[:, -1:],
+            nest_ids,
+            top_colors,
+        )
+
+    def _source_logits(self, cells: torch.Tensor, global_token: torch.Tensor) -> torch.Tensor:
+        return self.source_head(torch.cat((cells, global_token.expand_as(cells)), dim=-1)).squeeze(
+            -1
+        )
+
+    def source_logits(
+        self,
+        floor: torch.Tensor,
+        nests: torch.Tensor,
+        stacks: torch.Tensor,
+        action_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        cells, _, global_token, _, _ = self._context(floor, nests, stacks, action_mask)
+        return self._source_logits(cells, global_token)
+
+    def forward(
+        self,
+        floor: torch.Tensor,
+        nests: torch.Tensor,
+        stacks: torch.Tensor,
+        action_mask: torch.Tensor,
+        source_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        cells, nest_tokens, global_token, nest_ids, top_colors = self._context(
+            floor, nests, stacks, action_mask
+        )
+        heights = stacks.reshape(stacks.shape[0], MAX_STACK_HEIGHT, BOARD_AREA).ne(0).sum(1)
+        return self._source_logits(cells, global_token), self.head(
+            cells, nest_tokens, nest_ids, top_colors, heights, source_ids
+        )
+
+
 class _Critic(nn.Module):
     def __init__(self, channels: int, spatial_blocks: int) -> None:
         super().__init__()
@@ -329,18 +673,24 @@ class PPOModel(nn.Module):
     def __init__(
         self,
         *,
-        architecture: str = "cell_stack_sequence_v4_source_conditioned",
+        architecture: str = CNN_ARCHITECTURE,
         channels: int = 64,
         spatial_blocks: int = 4,
         blocks: int | None = None,
+        attention_blocks: int = 2,
+        attention_heads: int = 4,
     ) -> None:
         super().__init__()
-        if architecture != "cell_stack_sequence_v4_source_conditioned":
+        if architecture not in {CNN_ARCHITECTURE, TOWER_ATTENTION_ARCHITECTURE}:
             raise ValueError(f"unsupported AHC072 architecture: {architecture}")
         if blocks is not None:
             spatial_blocks = blocks
         self.architecture = architecture
-        self.policy = _Actor(channels, spatial_blocks)
+        self.policy = (
+            _Actor(channels, spatial_blocks)
+            if architecture == CNN_ARCHITECTURE
+            else _TowerActor(channels, spatial_blocks, attention_blocks, attention_heads)
+        )
         self.value = _Critic(channels, spatial_blocks)
         validate_modula_graph(self.modula_graph())
 
