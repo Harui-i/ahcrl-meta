@@ -40,6 +40,7 @@ tags = ["ahc072", "ppo"]
 
 [evaluation]
 enabled = true
+temperature = 0.0
 max_operations = 512
 
 [model]

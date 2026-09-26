@@ -47,4 +47,5 @@ tags = ["ahc072", "ppo", "tower-attention"]
 
 [evaluation]
 enabled = true
+temperature = 0.0
 max_operations = 512
