@@ -19,6 +19,16 @@ modula_initialize = true
 modula_project = true
 max_grad_norm = 0.5
 
+[evaluation]
+enabled = true
+seed_start = 0
+seed_num = 100
+seed_stride = 1
+temperature = 0.0
+max_operations = 512
+num_envs = 64
+env_workers = 0
+
 [model]
 channels = 64
 blocks = 2

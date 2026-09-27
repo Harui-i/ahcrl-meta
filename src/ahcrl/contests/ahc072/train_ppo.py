@@ -319,7 +319,10 @@ def _model_source_logits(model: nn.Module, observations: tuple[torch.Tensor, ...
 def _model_policy_logits(
     model: nn.Module, observations: tuple[torch.Tensor, ...], source_ids: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return model.policy_logits(*observations, source_ids)  # type: ignore[attr-defined, call-arg]
+    policy_logits = getattr(model, "policy_logits", None)
+    if policy_logits is not None:
+        return policy_logits(*observations, source_ids)
+    return model(*observations, source_ids)  # type: ignore[call-arg]
 
 
 def _proximal_policy_logits(
@@ -444,7 +447,7 @@ def _evaluation_generator_seed(seed: int) -> int:
 
 
 def evaluate_policy(
-    model: PPOModel,
+    model: nn.Module,
     args: argparse.Namespace,
     device: torch.device,
 ) -> tuple[dict[str, float | int], FixedSeedEvaluation]:

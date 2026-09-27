@@ -7,10 +7,32 @@ from ahcrl.contests.ahc072.encoder import ACTION_COUNT
 from ahcrl.contests.ahc072.model import TOWER_ATTENTION_ARCHITECTURE, PPOModel
 from ahcrl.contests.ahc072.train_ppo import (
     DEFAULT_CONFIG,
+    _model_policy_logits,
     create_model,
     parse_args,
     update_model,
 )
+
+
+def test_policy_logits_supports_actor_only_supervised_model() -> None:
+    model = PPOModel(
+        architecture=TOWER_ATTENTION_ARCHITECTURE,
+        channels=8,
+        spatial_blocks=1,
+        attention_blocks=1,
+        attention_heads=2,
+    ).policy
+    observations = (
+        torch.zeros(1, 20, 20, dtype=torch.uint8),
+        torch.zeros(1, 20, 20, dtype=torch.uint8),
+        torch.zeros(1, 8, 20, 20, dtype=torch.uint8),
+        torch.zeros(1, ACTION_COUNT, dtype=torch.uint8),
+    )
+    source_logits, conditional_logits = _model_policy_logits(
+        model, observations, torch.zeros(1, dtype=torch.long)
+    )
+    assert source_logits.shape == (1, 400)
+    assert conditional_logits.shape == (1, ACTION_COUNT // 400)
 
 
 def test_defaults_use_modula_and_proximal_ewma() -> None:

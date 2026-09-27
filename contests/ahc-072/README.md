@@ -46,6 +46,9 @@ uv run python3 -m ahcrl.contests.ahc072.train_supervised \
 ```
 
 検証損失が最小の方策は `artifacts/supervised/<run>/checkpoints/policy_best.pt` に保存される。
+validation と同じタイミングで PPO と同じ固定 seed の環境評価を行い、`eval/score_*` を
+W&B に記録する。評価結果と可視化用入出力は run の `evaluations.jsonl` と
+`evaluations/step_<step>/` に保存される。[evaluation] セクションで seed 数や操作上限を変更できる。
 既存PPOの初期方策に使う場合は、`model.channels` と `model.blocks` を揃えて実行する。
 
 ```bash

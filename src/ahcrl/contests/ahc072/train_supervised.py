@@ -49,6 +49,18 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "log_interval_steps": 100,
     "validation_interval_steps": 1000,
     "validation_fraction": 0.1,
+    "eval_enabled": True,
+    "eval_seed_start": 0,
+    "eval_seed_num": 100,
+    "eval_seed_stride": 1,
+    "eval_temperature": 0.0,
+    "eval_fixed_n": None,
+    "eval_fixed_k": None,
+    "eval_fixed_rho": None,
+    "eval_fixed_beta": None,
+    "eval_max_operations": 512,
+    "eval_num_envs": 64,
+    "eval_env_workers": 0,
     "seed": 0,
     "device": "auto",
     "num_workers": 0,
@@ -356,6 +368,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "model_blocks",
         "model_attention_blocks",
         "model_attention_heads",
+        "eval_seed_num",
+        "eval_seed_stride",
+        "eval_max_operations",
+        "eval_num_envs",
     ):
         if not isinstance(config[key], int) or config[key] <= 0:
             raise ValueError(f"{key} must be positive")
@@ -363,6 +379,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError("validation_fraction must be between 0 and 1")
     if config["num_workers"] < 0:
         raise ValueError("num_workers must be nonnegative")
+    if config["eval_env_workers"] < 0:
+        raise ValueError("eval_env_workers must be nonnegative")
+    if not 1 <= config["eval_max_operations"] <= 100_000:
+        raise ValueError("eval_max_operations must be in 1..=100000")
+    if config["eval_temperature"] < 0:
+        raise ValueError("eval_temperature must be nonnegative")
     if config["optimizer"] not in {"modula", "adamw"}:
         raise ValueError("optimizer must be modula or adamw")
     if config["model_architecture"] not in {CNN_ARCHITECTURE, TOWER_ATTENTION_ARCHITECTURE}:
@@ -517,6 +539,64 @@ def main() -> None:
                                     },
                                     run_dir / "checkpoints" / "policy_best.pt",
                                 )
+                            if args.eval_enabled:
+                                from ahcrl.training import append_evaluation_record
+
+                                from .train_ppo import evaluate_policy
+
+                                eval_args = argparse.Namespace(
+                                    env_workers=args.eval_env_workers,
+                                    num_envs=args.eval_num_envs,
+                                    eval_seed_start=args.eval_seed_start,
+                                    eval_seed_num=args.eval_seed_num,
+                                    eval_seed_stride=args.eval_seed_stride,
+                                    eval_temperature=args.eval_temperature,
+                                    eval_fixed_n=args.eval_fixed_n,
+                                    eval_fixed_k=args.eval_fixed_k,
+                                    eval_fixed_rho=args.eval_fixed_rho,
+                                    eval_fixed_beta=args.eval_fixed_beta,
+                                    eval_max_operations=args.eval_max_operations,
+                                )
+                                eval_metrics, eval_result = evaluate_policy(
+                                    model.policy, eval_args, device
+                                )
+                                metrics.update(eval_metrics)
+                                eval_checkpoint = run_dir / "checkpoints" / f"policy_step_{step}.pt"
+                                torch.save(
+                                    {
+                                        "format": "ahc072_supervised_policy_v2",
+                                        "model_channels": args.model_channels,
+                                        "model_blocks": args.model_blocks,
+                                        "model_architecture": args.model_architecture,
+                                        "model_attention_blocks": args.model_attention_blocks,
+                                        "model_attention_heads": args.model_attention_heads,
+                                        "policy": model.policy.state_dict(),
+                                        "epoch": epoch,
+                                        "optimizer_step": step,
+                                    },
+                                    eval_checkpoint,
+                                )
+                                append_evaluation_record(
+                                    run_dir,
+                                    global_step=step,
+                                    update=step,
+                                    checkpoint_path=eval_checkpoint,
+                                    evaluation_config={
+                                        key: getattr(eval_args, key)
+                                        for key in (
+                                            "eval_seed_start",
+                                            "eval_seed_num",
+                                            "eval_seed_stride",
+                                            "eval_temperature",
+                                            "eval_fixed_n",
+                                            "eval_fixed_k",
+                                            "eval_fixed_rho",
+                                            "eval_fixed_beta",
+                                            "eval_max_operations",
+                                        )
+                                    },
+                                    result=eval_result,
+                                )
                         metrics.update(optimizer_metrics(optimizer))
                         if step % args.log_interval_steps == 0 or validate:
                             print(
@@ -524,6 +604,11 @@ def main() -> None:
                                 + (
                                     f" validation_loss={metrics['validation/loss']:.5f}"
                                     if validate
+                                    else ""
+                                )
+                                + (
+                                    f" eval_score_mean={metrics['eval/score_mean']:.2f}"
+                                    if "eval/score_mean" in metrics
                                     else ""
                                 ),
                                 flush=True,
