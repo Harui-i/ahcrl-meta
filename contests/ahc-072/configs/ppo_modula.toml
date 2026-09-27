@@ -8,7 +8,7 @@ seed_stride = 1
 device = "cuda"
 compile = true
 artifact_dir = "contests/ahc-072/artifacts/ppo"
-checkpoint_interval_updates = 40
+checkpoint_interval_updates = 20
 max_operations = 256
 
 [ppo]
