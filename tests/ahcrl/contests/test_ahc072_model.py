@@ -90,7 +90,7 @@ def test_selected_source_policy_logprob_backpropagates() -> None:
 def test_action_head_maps_destination_and_retained_height_to_action_order() -> None:
     model = PPOModel(channels=8, spatial_blocks=1)
     source = torch.tensor([5 * MAX_BOARD_SIZE + 5])
-    destinations = model.policy.head._destination_ids(source)[0]
+    destinations = model.policy.head._destination_ids(source)[0][0]
     retained = cast(torch.Tensor, model.policy.head.retained)
 
     # k=0 allows one step in each direction, followed by k=1 with lengths 1 and 2.
@@ -161,7 +161,8 @@ def test_tower_attention_action_order_matches_cnn() -> None:
         attention_heads=2,
     )
     source = torch.tensor([5 * 20 + 5])
-    torch.testing.assert_close(
-        tower.policy.head._destination_ids(source), cnn.policy.head._destination_ids(source)
-    )
+    tower_destinations = tower.policy.head._destination_ids(source)
+    cnn_destinations, cnn_valid = cnn.policy.head._destination_ids(source)
+    torch.testing.assert_close(tower_destinations, cnn_destinations)
+    assert cnn_valid.all()
     torch.testing.assert_close(tower.policy.head.retained, cnn.policy.head.retained)

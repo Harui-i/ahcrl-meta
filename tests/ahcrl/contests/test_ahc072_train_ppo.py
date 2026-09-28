@@ -3,11 +3,13 @@ from pathlib import Path
 import torch
 from torch import nn
 
-from ahcrl.contests.ahc072.encoder import ACTION_COUNT
+from ahcrl.contests.ahc072.encoder import ACTION_COUNT, ACTIONS_PER_SOURCE, MAX_COLORS
 from ahcrl.contests.ahc072.model import TOWER_ATTENTION_ARCHITECTURE, PPOModel
 from ahcrl.contests.ahc072.train_ppo import (
     DEFAULT_CONFIG,
     _model_policy_logits,
+    _policy_distributions,
+    _PPOInferenceMethods,
     create_model,
     parse_args,
     update_model,
@@ -64,6 +66,80 @@ def test_model_creation_from_smoke_config() -> None:
     )
     assert source_logits.shape == (1, 400)
     assert conditional_logits.shape == (1, ACTION_COUNT // 400)
+
+
+def test_fixed_board_crop_matches_full_padded_model_outputs_and_gradients() -> None:
+    torch.manual_seed(1234)
+    full = PPOModel(channels=8, spatial_blocks=1)
+    cropped = PPOModel(channels=8, spatial_blocks=1, board_size=12)
+    cropped.load_state_dict(full.state_dict())
+    batch = 2
+    board_size = 12
+    floor = torch.zeros(batch, 20, 20, dtype=torch.uint8)
+    floor[:, :board_size, :board_size] = 1
+    nests = torch.zeros_like(floor)
+    nests[:, :board_size, :board_size] = torch.randint(
+        0, MAX_COLORS + 1, (batch, board_size, board_size), dtype=torch.uint8
+    )
+    stacks = torch.zeros(batch, 8, 20, 20, dtype=torch.uint8)
+    for level in range(3):
+        stacks[:, level, :board_size, :board_size] = torch.randint(
+            1, MAX_COLORS + 1, (batch, board_size, board_size), dtype=torch.uint8
+        )
+    action_mask = torch.zeros(batch, ACTION_COUNT, dtype=torch.uint8)
+    action_mask = action_mask.reshape(batch, 20, 20, ACTIONS_PER_SOURCE)
+    action_mask[:, :board_size, :board_size, :40] = 1
+    action_mask = action_mask.reshape(batch, ACTION_COUNT)
+    observations = (floor, nests, stacks, action_mask)
+    source_ids = torch.tensor([0, (board_size - 1) * 20 + board_size - 1])
+
+    full_logits, full_value = full(*observations, source_ids)
+    cropped_logits, cropped_value = cropped(*observations, source_ids)
+    for actual, expected in zip(cropped_logits, full_logits, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(cropped_value, full_value, rtol=1e-5, atol=1e-6)
+
+    cropped_distributions = _policy_distributions(cropped_logits, action_mask.bool(), source_ids)
+    full_distributions = _policy_distributions(full_logits, action_mask.bool(), source_ids)
+    cropped_loss = (
+        sum(distribution.entropy().mean() for distribution in cropped_distributions)
+        + cropped_value.square().mean()
+    )
+    full_loss = (
+        sum(distribution.entropy().mean() for distribution in full_distributions)
+        + full_value.square().mean()
+    )
+    cropped_loss.backward()
+    full_loss.backward()
+    parameters = zip(cropped.parameters(), full.parameters(), strict=True)
+    for cropped_parameter, full_parameter in parameters:
+        assert cropped_parameter.grad is not None
+        assert full_parameter.grad is not None
+        torch.testing.assert_close(
+            cropped_parameter.grad, full_parameter.grad, rtol=1e-3, atol=1e-4
+        )
+
+
+def test_inference_method_wrappers_match_model_methods() -> None:
+    model = PPOModel(channels=8, spatial_blocks=1)
+    inference = _PPOInferenceMethods(model, compile_model=False)
+    observations = (
+        torch.ones(2, 20, 20, dtype=torch.uint8),
+        torch.zeros(2, 20, 20, dtype=torch.uint8),
+        torch.zeros(2, 8, 20, 20, dtype=torch.uint8),
+        torch.zeros(2, ACTION_COUNT, dtype=torch.uint8),
+    )
+    sources = torch.tensor([0, 1])
+    with torch.inference_mode():
+        context = inference.actor_context(*observations)
+        assert torch.equal(context[0], model.source_logits(*observations))
+        wrapped_policy = inference.policy_logits_from_context(observations[0], sources, context)
+        original_policy = model.policy_logits(*observations, sources)
+        for wrapped, original in zip(wrapped_policy, original_policy, strict=True):
+            assert torch.equal(wrapped, original)
+        assert torch.equal(
+            inference.value_predictions(*observations), model.value_predictions(*observations)
+        )
 
 
 def test_ppo_modula_config_enables_wandb_and_modula() -> None:

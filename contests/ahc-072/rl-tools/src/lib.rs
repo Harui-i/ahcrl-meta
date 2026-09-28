@@ -213,23 +213,28 @@ impl Ahc072Env {
 
     pub fn legal_action_mask(&self) -> Vec<u8> {
         let mut mask = vec![0; ACTION_COUNT];
+        self.write_legal_action_mask(&mut mask);
+        mask
+    }
+
+    fn write_legal_action_mask(&self, mask: &mut [u8]) {
+        mask.fill(0);
         if self.done {
-            return mask;
+            return;
         }
         for source in 0..self.input.n * self.input.n {
             let height = self.state.stacks[source].len();
             for retained in 0..height {
                 for direction in 0..4 {
                     for length in 1..=retained + 1 {
-                        let action = Self::encode_action(source, retained, direction, length);
-                        if self.validate_action(action).is_ok() {
+                        if self.is_legal_operation(source, retained, direction, length) {
+                            let action = Self::encode_action(source, retained, direction, length);
                             mask[action as usize] = 1;
                         }
                     }
                 }
             }
         }
-        mask
     }
 
     fn remaining_slimes(&self) -> usize {
@@ -242,8 +247,7 @@ impl Ahc072Env {
             for retained in 0..height {
                 for direction in 0..4 {
                     for length in 1..=retained + 1 {
-                        let action = Self::encode_action(source, retained, direction, length);
-                        if self.validate_action(action).is_ok() {
+                        if self.is_legal_operation(source, retained, direction, length) {
                             return true;
                         }
                     }
@@ -251,6 +255,30 @@ impl Ahc072Env {
             }
         }
         false
+    }
+
+    fn is_legal_operation(
+        &self,
+        source: usize,
+        retained: usize,
+        direction: usize,
+        length: usize,
+    ) -> bool {
+        let source_height = self.state.stacks[source].len();
+        if retained >= source_height || length > retained + 1 {
+            return false;
+        }
+        let mut landing = source;
+        for distance in 1..=length {
+            let Some(next) = tools::neighbor(self.input.n, source, direction, distance) else {
+                return false;
+            };
+            if !self.input.floor[next] {
+                return false;
+            }
+            landing = next;
+        }
+        self.state.stacks[landing].len() + source_height - retained <= MAX_STACK_HEIGHT
     }
 
     fn write_board(&self, name: &str, destination: &mut [u8]) -> Result<(), String> {
@@ -296,7 +324,7 @@ impl Ahc072Env {
 
     fn write_action_mask(&self, destination: &mut [u8]) -> Result<(), String> {
         require_len(ACTION_MASK_OBSERVATION, destination, ACTION_COUNT)?;
-        destination.copy_from_slice(&self.legal_action_mask());
+        self.write_legal_action_mask(destination);
         Ok(())
     }
 }
@@ -438,6 +466,9 @@ mod tests {
         let env = factory.create(1).unwrap();
         let mask = env.legal_action_mask();
         assert_eq!(mask.len(), ACTION_COUNT);
+        for (action, &is_legal) in mask.iter().enumerate() {
+            assert_eq!(is_legal == 1, env.validate_action(action as u32).is_ok());
+        }
         assert!(mask.contains(&1));
         assert_eq!(env.state.score(&env.input), env.initial_outcome().score);
         let mut floor = vec![0; MAX_BOARD_SIZE * MAX_BOARD_SIZE];

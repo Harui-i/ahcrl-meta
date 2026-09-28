@@ -1,8 +1,8 @@
 [training]
 env_workers = 0
-num_envs = 1024
+num_envs = 512
 total_steps = 20000000
-rollout_steps = 256
+rollout_steps = 512
 seed_start = 0
 seed_stride = 1
 device = "cuda"
@@ -25,7 +25,7 @@ gamma = 0.99
 gae_lambda = 0.95
 clip = 0.2
 epochs = 1
-minibatch_size = 1024
+minibatch_size = 4096
 entropy_coef = 0.001
 value_coef = 0.5
 max_grad_norm = 0.5

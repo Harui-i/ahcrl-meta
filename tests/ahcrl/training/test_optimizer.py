@@ -66,6 +66,25 @@ def test_master_weights_retain_fp32_updates_after_model_sync() -> None:
     assert not torch.equal(master.parameters[0], model_weight.float())
 
 
+def test_master_gradient_copy_reuses_storage() -> None:
+    model = _model()
+    master = FP32MasterWeights(model)
+    for parameter in model.parameters():
+        parameter.grad = torch.ones_like(parameter)
+
+    master.copy_gradients_from_model()
+    gradient = master.parameters[0].grad
+    assert gradient is not None
+
+    for parameter in model.parameters():
+        assert parameter.grad is not None
+        parameter.grad.fill_(2.0)
+    master.copy_gradients_from_model()
+
+    assert master.parameters[0].grad is gradient
+    assert torch.equal(gradient, torch.full_like(gradient, 2.0))
+
+
 def test_hybrid_optimizer_updates_modular_and_bounded_parameters() -> None:
     model = _model()
     master = FP32MasterWeights(model)
@@ -235,3 +254,19 @@ def test_modular_optimizer_rejects_nonfinite_gradient() -> None:
 
     with pytest.raises(FloatingPointError, match="non-finite gradient"):
         optimizer.validate_gradients()
+
+
+def test_modular_optimizer_rejects_nonfinite_bounded_parameter() -> None:
+    model = _model()
+    master = FP32MasterWeights(model)
+    optimizer = build_optimizer(model=model, master_weights=master, config=_config())
+    assert isinstance(optimizer, HybridModularOptimizer)
+    bounded_spec = next(spec for spec in optimizer.specs if spec.role == "bounded")
+    parameter = dict(master.named_parameters())[bounded_spec.name]
+    with torch.no_grad():
+        parameter.fill_(float("inf"))
+    for item in master.parameters:
+        item.grad = torch.zeros_like(item)
+
+    with pytest.raises(FloatingPointError, match="non-finite parameter after bounded update"):
+        optimizer.step()
