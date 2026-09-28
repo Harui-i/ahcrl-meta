@@ -9,7 +9,8 @@ device = "cuda"
 compile = true
 artifact_dir = "contests/ahc-072/artifacts/ppo-ezcur"
 checkpoint_interval_updates = 20
-max_operations = 256
+# ここ512にしたほうがいいな…
+max_operations = 512
 
 [ppo]
 lr = 0.5
@@ -35,7 +36,7 @@ proximal_ewma_com = 256.0
 [wandb]
 enabled = true
 project = "ahcrl-meta-ahc072"
-name = "ahc072-ppo-noewma-ezcur-com256"
+name = "ahc072-ppo-noewma-ezcur-noewma"
 tags = ["ahc072", "ppo", "noewma", "ezcur"]
 
 [contest]
@@ -46,7 +47,7 @@ fixed_beta = 0.2
 
 [evaluation]
 enabled = true
-temperature = 0.0
+temperature = 1.0
 max_operations = 512
 
 [model]
