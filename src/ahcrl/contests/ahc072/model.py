@@ -501,12 +501,15 @@ class _Actor(nn.Module):
 class _TowerAttention(nn.Module):
     """Modula-aware, noncausal attention over tower, nest, and global tokens."""
 
-    def __init__(self, channels: int, heads: int) -> None:
+    def __init__(self, channels: int, heads: int, scaling: str = "inverse_dim") -> None:
         super().__init__()
+        if scaling not in {"inverse_dim", "inverse_sqrt_dim"}:
+            raise ValueError("unknown attention scaling")
         if heads < 1 or channels % heads:
             raise ValueError("attention heads must divide channels")
         self.heads = heads
         self.head_dim = channels // heads
+        self.logit_scale = self.head_dim ** (-0.5 if scaling == "inverse_sqrt_dim" else -1.0)
         self.query = ModularLinear(channels, channels, bias=False)
         self.key = ModularLinear(channels, channels, bias=False)
         self.value = ModularLinear(channels, channels, bias=False)
@@ -527,7 +530,7 @@ class _TowerAttention(nn.Module):
             attn_mask=valid[:, None, None, :],
             dropout_p=0.0,
             is_causal=False,
-            scale=1.0 / self.head_dim,
+            scale=self.logit_scale,
         )
         merged = attended.transpose(1, 2).reshape_as(tokens)
         return self.output(merged / 3.0) * valid.unsqueeze(-1)
@@ -552,11 +555,13 @@ class _TowerAttention(nn.Module):
 
 
 class _TowerAttentionBlock(nn.Module):
-    def __init__(self, channels: int, heads: int, branch_scale: float) -> None:
+    def __init__(
+        self, channels: int, heads: int, branch_scale: float, scaling: str = "inverse_dim"
+    ) -> None:
         super().__init__()
         self.branch_scale = branch_scale
         self.attention_norm = nn.LayerNorm(channels)
-        self.attention = _TowerAttention(channels, heads)
+        self.attention = _TowerAttention(channels, heads, scaling)
         self.feedforward_norm = nn.LayerNorm(channels)
         self.feedforward = ModularSequential(
             ModularLinear(channels, channels * 4, bias=False),
@@ -597,12 +602,15 @@ class _TowerAttentionBlock(nn.Module):
 
 
 class _TowerAttentionStack(nn.Module):
-    def __init__(self, channels: int, blocks: int, heads: int) -> None:
+    def __init__(
+        self, channels: int, blocks: int, heads: int, scaling: str = "inverse_dim"
+    ) -> None:
         super().__init__()
         if blocks < 1:
             raise ValueError("attention blocks must be positive")
         self.layers = nn.ModuleList(
-            _TowerAttentionBlock(channels, heads, 1.0 / (2 * blocks)) for _ in range(blocks)
+            _TowerAttentionBlock(channels, heads, 1.0 / (2 * blocks), scaling)
+            for _ in range(blocks)
         )
 
     def forward(self, tokens: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:

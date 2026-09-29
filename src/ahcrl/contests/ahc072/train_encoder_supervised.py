@@ -76,6 +76,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "benchmark_warmup": 10,
     "benchmark_iterations": 100,
     "optimizer": "modula",
+    "initialization": "optimizer",
     "lr": 0.3,
     "weight_decay": 0.0,
     "modula_momentum": 0.95,
@@ -87,6 +88,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "model_context": "none",
     "model_attention_blocks": 2,
     "model_attention_heads": 4,
+    "model_attention_scaling": "inverse_dim",
     "model_channels": 64,
     "model_blocks": 2,
     "model_sequence_blocks": 2,
@@ -146,6 +148,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "model_pooling": POOLING_MODES,
         "model_context": ("none", "attention"),
         "optimizer": ("modula", "adamw"),
+        "initialization": ("optimizer", "modula"),
+        "model_attention_scaling": ("inverse_dim", "inverse_sqrt_dim"),
     }
     for key, allowed in choices.items():
         if config[key] not in allowed:
@@ -203,6 +207,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ):
         raise ValueError("checkpoint and source split options are only supported in probe mode")
     return argparse.Namespace(**config)
+
+
+def initialize_model(model, master, optimizer, config):
+    """Allow paired optimizer experiments to share identical Modula initialization."""
+    initializer = optimizer
+    if config["initialization"] == "modula" and not isinstance(optimizer, HybridModularOptimizer):
+        initializer = build_optimizer(
+            model=model, master_weights=master, config=dict(config, optimizer="modula")
+        )
+    if isinstance(initializer, HybridModularOptimizer) and (
+        config["modula_initialize"] or config["initialization"] == "modula"
+    ):
+        initializer.initialize_modular_parameters()
+        master.copy_master_to_model()
 
 
 def _write_json(path: Path, payload: Any) -> None:
@@ -327,9 +345,7 @@ def run(config: dict[str, Any]) -> Path:
         model = EncoderNetwork(config).to(device)
         master = FP32MasterWeights(model)
         optimizer = build_optimizer(model=model, master_weights=master, config=config)
-        if isinstance(optimizer, HybridModularOptimizer) and config["modula_initialize"]:
-            optimizer.initialize_modular_parameters()
-            master.copy_master_to_model()
+        initialize_model(model, master, optimizer, config)
         run_dir = prepare_run_dir(artifact_dir=config["artifact_dir"], resume_dir=None)
         saved = config_for_save(config, runtime_keys=())
         write_config(run_dir, saved)
@@ -447,6 +463,19 @@ def run(config: dict[str, Any]) -> Path:
                     break
             if config["max_train_steps"] and step >= config["max_train_steps"]:
                 break
+        torch.save(
+            {
+                "format": ENCODER_FORMAT,
+                "model": model.state_dict(),
+                "encoder_config": {key: config[key] for key in ENCODER_KEYS},
+                "feature_stage": model.stage,
+                "tasks": model.tasks,
+                "config": saved,
+                "optimizer_step": step,
+                "epoch": epoch,
+            },
+            run_dir / "checkpoints/encoder_final.pt",
+        )
         best = torch.load(
             run_dir / "checkpoints/encoder_best.pt", map_location=device, weights_only=False
         )

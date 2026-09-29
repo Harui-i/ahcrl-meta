@@ -230,3 +230,25 @@ mmap可能なsidecarに保存する。既存タスクも同じ抽出盤面を使
 PPOのModula対応attentionブロックを再利用し、独立タスクheadは並列に質量分配する。
 CNNだけの構成に比べてパラメータ数と計算量が増えるため、精度だけでなく速度も比較する。
 これらはEncoderの直接教師あり学習であり、PPOの方策性能を検証する実験ではない。
+
+### Encoder attention の optimizer / スケーリング比較
+
+Encoder の `[model] attention_scaling` は `inverse_dim`（既定の `1/head_dim`）
+または `inverse_sqrt_dim`（`1/sqrt(head_dim)`）を指定できる。
+PPO の既定 attention は従来のまま。
+`[training] initialization = "modula"` を指定すると AdamW も Modula と同じ
+初期化を使える。既定の `"optimizer"` は optimizer ごとの従来の初期化。
+最良 validation の `encoder_best.pt` に加え、最終 step の `encoder_final.pt` も保存する。
+
+`artifacts/encoder_supervised/attention_entropy_*` の比較は、同じ seed・初期重み・
+データ・4,000 step で Modula (`lr=0.3`) / AdamW (`lr=0.003`) と上記2種の
+スケーリングを比較する。weight decay は両方0。スケーリングの効果を切り分けるため、
+出力の `/3`、residual の分岐係数、Modula の質量・感度宣言は固定する。
+この感度宣言の固定は実験上の選択で、変更した温度に対する理論的感度の検証ではない。
+AdamW は既存 trainer の gradient clipping を使い、Modula は既存の幾何・射影を使う。
+
+診断は同じ held-out 256盤面について、塔のあるマスを query とし、各層・各headの
+`H(attention)/log(床マス数)`、最大確率、対応する色の巣への確率と一様分布比、
+logit の標準偏差を測定する。一様分布なら正規化エントロピーと巣の一様分布比が1。
+学習前・最終 step の結果を `attention_diagnostics.json` と W&B に保存する。
+この比較の学習 seed は0のみで、optimizer ごとの LR 探索は行わない。

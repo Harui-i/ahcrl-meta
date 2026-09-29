@@ -44,6 +44,7 @@ ENCODER_KEYS = (
     "model_context",
     "model_attention_blocks",
     "model_attention_heads",
+    "model_attention_scaling",
 )
 
 
@@ -212,9 +213,13 @@ def check_probe_split(
 class _AttentionBoardEncoder(_BoardEncoder):
     """Global attention after CNN features; shares Modula-aware PPO attention blocks."""
 
-    def __init__(self, *args, attention_blocks: int, attention_heads: int, **kwargs) -> None:
+    def __init__(
+        self, *args, attention_blocks: int, attention_heads: int, attention_scaling: str, **kwargs
+    ) -> None:
         super().__init__(*args, **kwargs)
-        self.context = _TowerAttentionStack(args[0], attention_blocks, attention_heads)
+        self.context = _TowerAttentionStack(
+            args[0], attention_blocks, attention_heads, attention_scaling
+        )
 
     def forward_features(self, floor, nests, stacks, *, stage="spatial", action_mask=None):
         features, heights, valid = super().forward_features(
@@ -254,6 +259,7 @@ class EncoderNetwork(nn.Module):
             {
                 "attention_blocks": int(config["model_attention_blocks"]),
                 "attention_heads": int(config["model_attention_heads"]),
+                "attention_scaling": str(config.get("model_attention_scaling", "inverse_dim")),
             }
             if attention
             else {}
@@ -300,7 +306,9 @@ class EncoderNetwork(nn.Module):
         if payload.get("format") == ENCODER_FORMAT:
             if payload.get("feature_stage") != "spatial":
                 raise ValueError("source encoder checkpoint must contain the full spatial encoder")
-            if payload.get("encoder_config") != {key: config[key] for key in ENCODER_KEYS}:
+            stored_config = dict(payload.get("encoder_config", {}))
+            stored_config.setdefault("model_attention_scaling", "inverse_dim")
+            if stored_config != {key: config[key] for key in ENCODER_KEYS}:
                 raise ValueError("checkpoint encoder configuration mismatch")
             state = {
                 key.removeprefix("encoder."): value
@@ -323,6 +331,7 @@ class EncoderNetwork(nn.Module):
                 "model_context": "none",
                 "model_attention_blocks": 2,
                 "model_attention_heads": 4,
+                "model_attention_scaling": "inverse_dim",
             }
             if expected != {key: config[key] for key in ENCODER_KEYS}:
                 raise ValueError("checkpoint encoder configuration mismatch")

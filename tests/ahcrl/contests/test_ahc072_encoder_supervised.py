@@ -574,3 +574,38 @@ def test_attention_routing_training_roundtrip(tmp_path):
     assert summary["test"]["route_distance"]["count"] == len(summary["split"]["test"])
     assert summary["test"]["route_first"]["count"] == len(summary["split"]["test"])
     assert np.isfinite(summary["test"]["loss"])
+
+
+@pytest.mark.parametrize("scaling,expected", [("inverse_dim", 0.25), ("inverse_sqrt_dim", 0.5)])
+def test_attention_scaling_matches_explicit_softmax(scaling, expected):
+    from ahcrl.contests.ahc072.model import _TowerAttention
+
+    torch.manual_seed(12)
+    attention = _TowerAttention(8, 2, scaling)
+    tokens = torch.randn(2, 5, 8)
+    valid = torch.tensor([[True, True, False, True, True], [True] * 5])
+    query = attention._split(attention.query(tokens))
+    key = attention._split(attention.key(tokens))
+    value = attention._split(attention.value(tokens))
+    logits = (query @ key.transpose(-2, -1)) * expected
+    weights = logits.masked_fill(~valid[:, None, None, :], -torch.inf).softmax(-1)
+    merged = (weights @ value).transpose(1, 2).reshape_as(tokens)
+    output = attention.output(merged / 3.0) * valid.unsqueeze(-1)
+    torch.testing.assert_close(attention(tokens, valid), output)
+    assert attention.logit_scale == expected
+
+
+def test_shared_modula_initialization_matches_across_optimizers(tmp_path):
+    from ahcrl.contests.ahc072.train_encoder_supervised import initialize_model
+
+    states = []
+    for name in ["modula", "adamw"]:
+        torch.manual_seed(19)
+        cfg = config(tmp_path, optimizer=name, initialization="modula")
+        model = EncoderNetwork(cfg)
+        master = FP32MasterWeights(model)
+        optimizer = build_optimizer(model=model, master_weights=master, config=cfg)
+        initialize_model(model, master, optimizer, cfg)
+        states.append({key: value.clone() for key, value in model.state_dict().items()})
+    for key in states[0]:
+        torch.testing.assert_close(states[0][key], states[1][key], rtol=0, atol=0)
