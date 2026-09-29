@@ -45,21 +45,33 @@ PPOの既定optimizerは従来どおりAdamWです。AHC061/063で、モデル�
 optimizer = "modula"
 weight_decay = 0.01
 modula_momentum = 0.95
-modula_nesterov = true
+modula_nesterov = false
 modula_diagnostics_interval = 100
 modula_initialize = true
-modula_project = true
+modula_project = false
 ```
 
 `modula_initialize`と`modula_project`は独立に切り替えられます。Modula weightには
-Muon型のmomentumとJiachengの固定six-step Newton--Schulz dualizationを適用します。
+[Hello GPT](https://docs.modula.systems/examples/hello-gpt/) と同じEMA momentum
+`m = beta * m + (1 - beta) * gradient`を使い、`dualize(m)`を更新方向にします。
+既定ではNesterovと更新後の重み再投影を無効にし、
+`weight = (1 - lr * weight_decay) * weight - lr * dualize(m)`で更新します。
+weight decayは各設定の値を使います。初期化時の投影は引き続き有効です。
+`modula_nesterov = true`では`(1 - beta) * gradient + beta * m`をdualizeし、
+`modula_project = true`では更新後のModula weightを再投影できます。
+dualizationにはJiachengの固定six-step Newton--Schulzを適用します。
 反復回数は設定項目ではありません。bias、normalizationのaffine parameter、LayerScaleは
 Adamのmomentで方向を推定し、RMS自然ノルムへ正規化して同じglobal learning rateで
-更新します。通常Convはgroupごとにkernelを
+更新します。これらbounded parameterの範囲への投影は、`modula_project`によらず
+常に有効です。通常Convはgroupごとにkernelを
 行列化し、depthwise Convはchannelごとのfilterとして扱います。このConv幾何は空間を
 含む厳密な畳み込み作用素ノルムではなく、最適化実験用のkernel-matrix近似です。
 高コストな直交性・spectral norm診断は`modula_diagnostics_interval` optimizer stepごとに
 計算します。
+
+Modula optimizerの保存形式はv5です。EMAへの変更前のv4以前のoptimizer stateは
+resumeできません。旧チェックポイントはモデル重みのみ読み込んで、新しいoptimizerで
+学習を開始してください。
 
 新しいtrainable layerを追加する場合は`ModularLinear`などの意味付きModuleを使うか、
 AdamW対象として明示的に登録する必要があります。未分類のtrainable parameterがある

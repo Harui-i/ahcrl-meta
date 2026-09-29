@@ -12,7 +12,7 @@ from torch import nn
 
 from ahcrl.nn.modula import ModulaParameterSpec, build_modula_parameter_specs
 
-MODULA_OPTIMIZER_FORMAT_VERSION = 4
+MODULA_OPTIMIZER_FORMAT_VERSION = 5
 _BOUNDED_BETA1 = 0.9
 _BOUNDED_BETA2 = 0.999
 _BOUNDED_EPSILON = 1e-8
@@ -159,6 +159,13 @@ class HybridModularOptimizer:
             raise ValueError("CUDA graph updates require CUDA parameters")
         self._cuda_graph_enabled = True
 
+    def _modular_direction(self, gradient: torch.Tensor, buffer: torch.Tensor) -> torch.Tensor:
+        """Accumulate EMA momentum and optionally use its Nesterov lookahead."""
+        buffer.mul_(self.momentum).add_(gradient, alpha=1.0 - self.momentum)
+        if self.nesterov:
+            return gradient.mul(1.0 - self.momentum).add(buffer, alpha=self.momentum)
+        return buffer
+
     def _apply_modular_graph_updates(self) -> None:
         for spec in self.specs:
             if spec.role != "modular" or spec.geometry is None:
@@ -168,8 +175,7 @@ class HybridModularOptimizer:
             buffer = self.momentum_buffers.get(spec.name)
             if gradient is None or buffer is None:
                 continue
-            buffer.mul_(self.momentum).add_(gradient)
-            direction = gradient.add(buffer, alpha=self.momentum) if self.nesterov else buffer
+            direction = self._modular_direction(gradient, buffer)
             dualized = spec.geometry.dualize(direction, target_norm=spec.target_norm)
             parameter.mul_(1.0 - self.lr * self.weight_decay).add_(dualized, alpha=-self.lr)
             if self.project_enabled:
@@ -218,10 +224,20 @@ class HybridModularOptimizer:
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 self._apply_modular_graph_updates()
+            # Capture executes the update as well. Restore before replay so
+            # this optimizer step advances weights and momentum exactly once.
+            for destination, snapshot in snapshots:
+                destination.copy_(snapshot)
             self._modular_cuda_graph = graph
             graph.replay()
             return True
 
+        for spec in active_specs:
+            gradient = self.parameters_by_name[spec.name].grad
+            assert gradient is not None
+            captured_gradient = self._modular_graph_gradients[spec.name]
+            if gradient is not captured_gradient:
+                captured_gradient.copy_(gradient)
         self._modular_cuda_graph.replay()
         return True
 
@@ -291,8 +307,7 @@ class HybridModularOptimizer:
             if buffer is None:
                 buffer = torch.zeros_like(parameter)
                 self.momentum_buffers[spec.name] = buffer
-            buffer.mul_(self.momentum).add_(gradient)
-            direction = gradient.add(buffer, alpha=self.momentum) if self.nesterov else buffer
+            direction = self._modular_direction(gradient, buffer)
             dualize_started = time.perf_counter()
             dualized = spec.geometry.dualize(direction, target_norm=spec.target_norm)
             dualize_seconds += time.perf_counter() - dualize_started
