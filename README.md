@@ -43,7 +43,7 @@ PPOの既定optimizerは従来どおりAdamWです。AHC061/063で、モデル�
 
 ```toml
 optimizer = "modula"
-weight_decay = 0.01
+weight_decay = 0.000001
 modula_momentum = 0.95
 modula_nesterov = false
 modula_diagnostics_interval = 100
