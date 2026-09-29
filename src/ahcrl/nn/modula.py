@@ -697,6 +697,22 @@ def module_to_modula_graph(module: nn.Module, prefix: str = "") -> ModulaGraphNo
         if not isinstance(node, ModulaGraphNode):
             raise TypeError("modula_node() must return ModulaGraphNode")
         return node
+    if type(module) is not nn.Sequential:
+        unit_bonds = (
+            nn.Identity,
+            nn.ReLU,
+            nn.GELU,
+            nn.Flatten,
+            nn.AdaptiveAvgPool2d,
+            nn.AdaptiveMaxPool2d,
+        )
+        if type(module) in unit_bonds:
+            return ModulaGraphNode("bond", own_sensitivity=1.0)
+        raise ValueError(
+            f"Unknown Modula structure at {prefix or '<root>'}: {type(module).__name__}. "
+            "Declare modula_node(prefix) or use an explicit Modula graph; "
+            "ModuleDict/ModuleList and custom composites do not imply sequential execution."
+        )
     children = tuple(
         module_to_modula_graph(child, _join_name(prefix, name))
         for name, child in module.named_children()

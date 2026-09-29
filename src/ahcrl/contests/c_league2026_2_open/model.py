@@ -53,6 +53,16 @@ class _BoardEncoder(nn.Module):
         )
         return self.trunk(torch.cat((target_features, occupied_features, coordinates), dim=1))
 
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        """Declare the existing sequential allocation policy explicitly."""
+        return ModulaGraphNode(
+            "sequence",
+            tuple(
+                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
+                for name in ("target_embedding", "occupied_embedding", "trunk")
+            ),
+        )
+
 
 class PolicyNetwork(nn.Module):
     def __init__(self, channels: int, blocks: int) -> None:
@@ -129,6 +139,22 @@ class PolicyNetwork(nn.Module):
         )
         return self.head(inputs).squeeze(-1)
 
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        """Declare the existing sequential allocation policy explicitly."""
+        return ModulaGraphNode(
+            "sequence",
+            tuple(
+                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
+                for name in (
+                    "encoder",
+                    "line_position_embedding",
+                    "line_encoder",
+                    "action_type_embedding",
+                    "head",
+                )
+            ),
+        )
+
 
 class ValueNetwork(nn.Module):
     def __init__(self, channels: int, blocks: int) -> None:
@@ -145,6 +171,16 @@ class ValueNetwork(nn.Module):
     def forward(self, target: torch.Tensor, occupied: torch.Tensor) -> torch.Tensor:
         features = self.encoder(target, occupied).mean(dim=(-2, -1))
         return self.head(features).squeeze(-1)
+
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        """Declare the existing sequential allocation policy explicitly."""
+        return ModulaGraphNode(
+            "sequence",
+            tuple(
+                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
+                for name in ("encoder", "head")
+            ),
+        )
 
 
 class PPOModel(nn.Module):

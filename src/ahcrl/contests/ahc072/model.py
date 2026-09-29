@@ -263,6 +263,26 @@ class _BoardEncoder(nn.Module):
         for name in unused:
             delattr(self, name)
 
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        """Declare the existing sequential allocation policy explicitly."""
+        return ModulaGraphNode(
+            "sequence",
+            tuple(
+                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
+                for name in (
+                    "floor_embedding",
+                    "nest_embedding",
+                    "slime_embedding",
+                    "level_embedding",
+                    "stack_sequence",
+                    "cell_encoder",
+                    "global_encoder",
+                    "spatial",
+                )
+                if hasattr(self, name)  # Feature-stage experiments prune known modules.
+            ),
+        )
+
 
 class _ActionHead(nn.Module):
     """Score (destination cell, retained height) after conditioning on the source."""
@@ -361,6 +381,16 @@ class _ActionHead(nn.Module):
             cast(torch.Tensor, self.retained).view(1, ACTIONS_PER_SOURCE, 1).expand(batch, -1, -1),
         ).squeeze(-1)
 
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        """Declare the existing sequential allocation policy explicitly."""
+        return ModulaGraphNode(
+            "sequence",
+            tuple(
+                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
+                for name in ("condition_input", "condition_spatial", "readout")
+            ),
+        )
+
 
 class _Actor(nn.Module):
     def __init__(self, channels: int, spatial_blocks: int, board_size: int) -> None:
@@ -455,6 +485,16 @@ class _Actor(nn.Module):
         return (
             self._source_logits(spatial, valid),
             conditional_logits,
+        )
+
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        """Declare the existing sequential allocation policy explicitly."""
+        return ModulaGraphNode(
+            "sequence",
+            tuple(
+                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
+                for name in ("encoder", "source_head", "head")
+            ),
         )
 
 
@@ -670,6 +710,16 @@ class _TowerActionHead(nn.Module):
         )
         return self.readout(features).squeeze(-1)
 
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        """Declare the existing sequential allocation policy explicitly."""
+        return ModulaGraphNode(
+            "sequence",
+            tuple(
+                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
+                for name in ("readout",)
+            ),
+        )
+
 
 class _TowerActor(nn.Module):
     def __init__(
@@ -831,6 +881,16 @@ class _TowerActor(nn.Module):
             cells, nest_tokens, nest_ids, top_colors, heights, source_ids
         )
 
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        """Declare the existing sequential allocation policy explicitly."""
+        return ModulaGraphNode(
+            "sequence",
+            tuple(
+                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
+                for name in ("encoder", "token_input", "attention", "source_head", "head")
+            ),
+        )
+
 
 class _Critic(nn.Module):
     def __init__(self, channels: int, spatial_blocks: int, board_size: int) -> None:
@@ -861,6 +921,16 @@ class _Critic(nn.Module):
         global_counts = heights.sum(dim=(1, 2), keepdim=False).to(spatial.dtype).unsqueeze(-1)
         global_counts = global_counts / BOARD_AREA
         return self.head(torch.cat((average, maximum, global_counts), dim=-1)).squeeze(-1)
+
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        """Declare the existing sequential allocation policy explicitly."""
+        return ModulaGraphNode(
+            "sequence",
+            tuple(
+                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
+                for name in ("encoder", "head")
+            ),
+        )
 
 
 class PPOModel(nn.Module):

@@ -272,7 +272,12 @@ class EncoderNetwork(nn.Module):
         return self
 
     def modula_graph(self) -> ModulaGraphNode:
-        heads = module_to_modula_graph(self.heads, "heads")
+        heads = ModulaGraphNode(
+            "parallel",
+            tuple(
+                module_to_modula_graph(head, f"heads.{name}") for name, head in self.heads.items()
+            ),
+        )
         if self.frozen:
             return heads
         return ModulaGraphNode("sequence", (module_to_modula_graph(self.encoder, "encoder"), heads))

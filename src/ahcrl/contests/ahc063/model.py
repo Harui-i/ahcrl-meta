@@ -140,6 +140,16 @@ class _TokenEncoder(nn.Module):
         tokens = self.branches(torch.cat((embedded, numeric), dim=-1))
         return tokens * valid.unsqueeze(-1).to(dtype=tokens.dtype), occupied
 
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        """Declare the existing sequential allocation policy explicitly."""
+        return ModulaGraphNode(
+            "sequence",
+            tuple(
+                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
+                for name in ("target_embedding", "actual_embedding", "branches")
+            ),
+        )
+
 
 class _SpatialEncoder(nn.Module):
     def __init__(self, sequence_channels: int, spatial_channels: int, spatial_blocks: int) -> None:
@@ -205,6 +215,23 @@ class _SpatialEncoder(nn.Module):
         spatial = (food_map + sequence_map + global_map) / 3.0
         return self.stack(spatial, valid), valid
 
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        """Declare the existing sequential allocation policy explicitly."""
+        return ModulaGraphNode(
+            "sequence",
+            tuple(
+                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
+                for name in (
+                    "food_embedding",
+                    "food_branch",
+                    "sequence_projection",
+                    "global_embedding",
+                    "global_branch",
+                    "stack",
+                )
+            ),
+        )
+
 
 class _FusionEncoder(nn.Module):
     def __init__(
@@ -239,6 +266,16 @@ class _FusionEncoder(nn.Module):
             occupied,
             global_features,
             previous_action,
+        )
+
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        """Declare the existing sequential allocation policy explicitly."""
+        return ModulaGraphNode(
+            "sequence",
+            tuple(
+                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
+                for name in ("token_encoder", "sequence", "spatial")
+            ),
         )
 
 
@@ -312,6 +349,25 @@ class _ActionHead(nn.Module):
             batch, ACTION_COUNT
         )
 
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        """Declare the existing sequential allocation policy explicitly."""
+        return ModulaGraphNode(
+            "sequence",
+            tuple(
+                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
+                for name in (
+                    "direction_embedding",
+                    "color_embedding",
+                    "head_branch",
+                    "destination_branch",
+                    "pool_branch",
+                    "action_branch",
+                    "mlp",
+                    "readout",
+                )
+            ),
+        )
+
 
 class _Actor(nn.Module):
     def __init__(
@@ -332,6 +388,16 @@ class _Actor(nn.Module):
     def forward(self, *inputs: torch.Tensor) -> torch.Tensor:
         spatial, valid = self.encoder(*inputs[:6])
         return self.head(spatial, inputs[1], inputs[6], inputs[7], inputs[8])
+
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        """Declare the existing sequential allocation policy explicitly."""
+        return ModulaGraphNode(
+            "sequence",
+            tuple(
+                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
+                for name in ("encoder", "head")
+            ),
+        )
 
 
 class _Critic(nn.Module):
@@ -360,6 +426,16 @@ class _Critic(nn.Module):
         mean = (flat * valid[:, None]).sum(dim=-1) / denom
         maximum = flat.masked_fill(valid[:, None] <= 0, torch.finfo(spatial.dtype).min).amax(dim=-1)
         return self.readout(self.mlp(self.pool(torch.cat((mean, maximum), dim=-1)))).squeeze(-1)
+
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        """Declare the existing sequential allocation policy explicitly."""
+        return ModulaGraphNode(
+            "sequence",
+            tuple(
+                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
+                for name in ("encoder", "pool", "mlp", "readout")
+            ),
+        )
 
 
 class PPOModel(nn.Module):

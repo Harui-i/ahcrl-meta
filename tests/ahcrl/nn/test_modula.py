@@ -16,6 +16,7 @@ from ahcrl.nn.modula import (
     ModularLinear,
     ModularSequential,
     build_modula_parameter_specs,
+    module_to_modula_graph,
     validate_modula_graph,
 )
 
@@ -183,6 +184,51 @@ def test_duplicate_parameter_in_graph_is_rejected() -> None:
 
     with pytest.raises(ValueError, match="duplicate parameters"):
         ModulaGraphNode("parallel", (atom, atom)).allocate()
+
+
+@pytest.mark.parametrize("container", [nn.ModuleDict, nn.ModuleList])
+def test_containers_require_explicit_connection_graph(container) -> None:
+    children = [ModularLinear(3, 3), ModularLinear(3, 3)]
+    module = (
+        container(dict(zip(("first", "second"), children, strict=True)))
+        if container is nn.ModuleDict
+        else container(children)
+    )
+    with pytest.raises(ValueError, match="Unknown Modula structure at branches"):
+        module_to_modula_graph(module, "branches")
+
+
+def test_unknown_composite_requires_explicit_graph():
+    class Opaque(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.first = ModularLinear(3, 3)
+            self.second = ModularLinear(3, 3)
+
+    with pytest.raises(ValueError, match="Declare modula_node"):
+        build_modula_parameter_specs(Opaque())
+
+
+def test_unknown_parameter_free_operation_requires_explicit_graph():
+    with pytest.raises(ValueError, match="Unknown Modula structure"):
+        module_to_modula_graph(nn.Module())
+
+
+def test_standard_sequential_is_a_known_serial_structure():
+    model = nn.Sequential(ModularLinear(3, 3), nn.ReLU(), ModularLinear(3, 2))
+    graph = module_to_modula_graph(model)
+    assert graph.kind == "sequence"
+    assert {spec.name for spec in build_modula_parameter_specs(model)} == {
+        name for name, _ in model.named_parameters()
+    }
+
+
+def test_sequential_subclass_requires_its_own_declaration():
+    class OpaqueSequential(nn.Sequential):
+        pass
+
+    with pytest.raises(ValueError, match="Unknown Modula structure"):
+        module_to_modula_graph(OpaqueSequential(ModularLinear(3, 3)))
 
 
 @pytest.mark.parametrize("model_type", [AHC061PPOModel, AHC063PPOModel])

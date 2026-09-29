@@ -96,6 +96,16 @@ class _FeatureNetwork(nn.Module):
             "trunk_feature_norm_max": float(feature_norm.max().item()),
         }
 
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        """Declare the existing sequential allocation policy explicitly."""
+        return ModulaGraphNode(
+            "sequence",
+            tuple(
+                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
+                for name in ("input_adapter", "cell_encoder", "trunk")
+            ),
+        )
+
 
 class PolicyNetwork(_FeatureNetwork):
     def __init__(
@@ -115,6 +125,16 @@ class PolicyNetwork(_FeatureNetwork):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.policy(self._trunk_features(x))
+
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        """Declare the existing sequential allocation policy explicitly."""
+        return ModulaGraphNode(
+            "sequence",
+            tuple(
+                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
+                for name in ("input_adapter", "cell_encoder", "trunk", "policy")
+            ),
+        )
 
 
 class ValueNetwork(_FeatureNetwork):
@@ -168,6 +188,25 @@ class ValueNetwork(_FeatureNetwork):
         features.append(self.critic_encoder(critic_embedding))
         features = torch.cat(features, dim=1)
         return self.mlp(features)
+
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        """Declare the existing sequential allocation policy explicitly."""
+        return ModulaGraphNode(
+            "sequence",
+            tuple(
+                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
+                for name in (
+                    "input_adapter",
+                    "cell_encoder",
+                    "trunk",
+                    "avg_pool",
+                    "max_pool",
+                    "critic_player_encoder",
+                    "critic_encoder",
+                    "mlp",
+                )
+            ),
+        )
 
 
 class PPOModel(nn.Module):

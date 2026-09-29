@@ -100,6 +100,20 @@ def batch():
     }
 
 
+def test_head_allocations_are_parallel_and_independent_of_registration_order(tmp_path):
+    model = EncoderNetwork(config(tmp_path))
+    graph = model.modula_graph()
+    assert graph.children[-1].kind == "parallel"
+    assert graph.children[-1].sensitivity == pytest.approx(
+        sum(child.sensitivity for child in graph.children[-1].children)
+    )
+    before = {spec.name: spec.target_norm for spec in build_modula_parameter_specs(model)}
+    assert len({before[f"heads.{name}.weight"] for name in model.tasks}) == 1
+    model.heads = torch.nn.ModuleDict(dict(reversed(list(model.heads.items()))))
+    after = {spec.name: spec.target_norm for spec in build_modula_parameter_specs(model)}
+    assert after == pytest.approx(before)
+
+
 @pytest.mark.parametrize("optimizer", ("adamw", "modula"))
 def test_training_uses_only_current_batch_gradients(tmp_path, monkeypatch, optimizer):
     write_dataset(tmp_path / "data.bin")

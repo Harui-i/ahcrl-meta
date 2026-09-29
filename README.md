@@ -64,3 +64,14 @@ Adamのmomentで方向を推定し、RMS自然ノルムへ正規化して同じg
 新しいtrainable layerを追加する場合は`ModularLinear`などの意味付きModuleを使うか、
 AdamW対象として明示的に登録する必要があります。未分類のtrainable parameterがある
 モデルではModula optimizerの構築が失敗します。
+
+接続構造も明示します。`nn.Sequential`は直列として扱いますが、`ModuleDict`、
+`ModuleList`、独自の複合Moduleは、`modula_node(prefix)`で配分グラフを宣言しないと
+エラーになります。モデル全体には`modula_graph()`も使えます。未知の演算を
+パラメータなしのbondと推測することもありません。
+並列headは`ModulaGraphNode("parallel", ...)`で宣言し、登録順を入れ替えても
+名前ごとの`target_norm`が変わらないことをテストします。
+直列のsensitivityは積、並列は和になるため、並列headを直列として宣言すると
+Encoderと先頭headへの更新配分が極端に小さくなる場合があります。
+既存モデルの明示宣言は従来の配分順を維持しており、forwardの接続構造全体を
+自動推論・検証しているわけではありません。

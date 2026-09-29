@@ -127,6 +127,8 @@ sourceで条件付けるDecoderは含まない。
 既定は線形headで、`--head mlp --head-hidden 64`で1隠れ層MLPに変更できる。
 `--tasks height top bottom color_count`でタスクを選べる。
 各タスクの有効要素で平均した交差エントロピーを等重みで平均する。
+予測headはModulaグラフでも並列として宣言する。`ModuleDict`を直列と見なすと
+登録順によって更新配分が変わるため、head順を逆転しても配分が同じことをテストする。
 空の塔だけのbatchなど、そのタスクの有効要素がない場合はLossの平均から除外する。
 最良checkpointは全検証データのタスク別平均Lossを平均した値で選ぶ。
 

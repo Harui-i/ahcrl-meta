@@ -104,6 +104,9 @@ class SequenceResidue(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.layers(x)
 
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        return module_to_modula_graph(self.layers, f"{prefix}.layers" if prefix else "layers")
+
 
 class SequenceStack(nn.Module):
     def __init__(self, channels: int, blocks: int) -> None:
@@ -137,6 +140,15 @@ class SequenceStack(nn.Module):
 
 
 class SpatialConvNeXtResidue(nn.Module):
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        return ModulaGraphNode(
+            "sequence",
+            tuple(
+                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
+                for name in ("depthwise", "norm", "expand", "gelu", "project")
+            ),
+        )
+
     def __init__(self, channels: int, dilation: int) -> None:
         super().__init__()
         hidden = channels * 4
