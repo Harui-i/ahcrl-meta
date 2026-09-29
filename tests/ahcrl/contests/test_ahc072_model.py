@@ -1,5 +1,6 @@
 from typing import cast
 
+import pytest
 import torch
 
 from ahcrl.contests.ahc072.encoder import (
@@ -8,14 +9,90 @@ from ahcrl.contests.ahc072.encoder import (
     MAX_BOARD_SIZE,
     MAX_STACK_HEIGHT,
 )
-from ahcrl.contests.ahc072.model import TOWER_ATTENTION_ARCHITECTURE, PPOModel
+from ahcrl.contests.ahc072.model import (
+    CNN_ARCHITECTURE,
+    POOLING_MODES,
+    TOWER_ATTENTION_ARCHITECTURE,
+    PPOModel,
+    _BoardEncoder,
+)
 from ahcrl.contests.ahc072.train_ppo import (
     _action_logprob,
     _policy_distributions,
     _policy_entropy,
     _source_distribution,
 )
-from ahcrl.nn.modula import build_modula_parameter_specs, validate_modula_graph
+from ahcrl.nn.modula import (
+    ModularLinear,
+    ModularReadoutLinear,
+    build_modula_parameter_specs,
+    module_to_modula_graph,
+    validate_modula_graph,
+)
+
+
+@pytest.mark.parametrize("architecture", (CNN_ARCHITECTURE, TOWER_ATTENTION_ARCHITECTURE))
+def test_logit_heads_allocate_independently(architecture: str) -> None:
+    model = PPOModel(channels=8, blocks=1, attention_heads=2, architecture=architecture)
+    before = {spec.name: spec.target_norm for spec in build_modula_parameter_specs(model)}
+    # A more sensitive conditional head must not act as a downstream layer of
+    # the source head. Their shared features and the conditional head's own
+    # upstream layers need a smaller step.
+    cast(ModularReadoutLinear, model.policy.head.readout[-1]).sensitivity = 16.0
+    after = {spec.name: spec.target_norm for spec in build_modula_parameter_specs(model)}
+    for name in before:
+        if name.startswith(("policy.source_head.", "value.")):
+            assert after[name] == pytest.approx(before[name])
+        elif not name.startswith("policy.head."):
+            assert after[name] == pytest.approx(before[name] * 2.0 / 3.0)
+
+
+def test_encoder_global_branch_does_not_suppress_cell_branch_updates() -> None:
+    encoder = _BoardEncoder(channels=8, blocks=1)
+    before = module_to_modula_graph(encoder).allocate()
+    cast(ModularLinear, encoder.global_encoder[0]).sensitivity = 2.0
+    after = module_to_modula_graph(encoder).allocate()
+    for name in before:
+        if not name.startswith("global_encoder."):
+            assert after[name] == pytest.approx(before[name])
+
+
+@pytest.mark.parametrize("stage", ("tower", "cell", "spatial"))
+@pytest.mark.parametrize("pooling", POOLING_MODES)
+@pytest.mark.parametrize("direct", (False, True))
+def test_encoder_graph_covers_shared_parameters_once(
+    stage: str, pooling: str, direct: bool
+) -> None:
+    encoder = _BoardEncoder(
+        channels=8, blocks=1, pooling=pooling, top_passthrough=direct, bottom_passthrough=direct
+    )
+    encoder.retain_feature_stage(stage)
+    graph = module_to_modula_graph(encoder, "encoder")
+    # allocate() rejects duplicate atoms, including repeated color embeddings
+    # used for the sequence, top lookup, and bottom lookup.
+    allocations = graph.allocate()
+    expected = {f"encoder.{name}" for name, _ in encoder.named_parameters()}
+    assert set(allocations) == expected
+    assert all(value > 0 for value in allocations.values())
+    specs = build_modula_parameter_specs(encoder)
+    assert len(specs) == len(expected)
+    assert validate_modula_graph(graph) > 0
+
+
+def test_direct_color_lookups_share_embedding_mass_and_reduce_upstream_step() -> None:
+    encoder = _BoardEncoder(channels=8, blocks=1, top_passthrough=False)
+    encoder.retain_feature_stage("tower")
+    before = module_to_modula_graph(encoder)
+    encoder.top_passthrough = True
+    after = module_to_modula_graph(encoder)
+    assert after.mass == before.mass
+    before_allocations = before.allocate()
+    after_allocations = after.allocate()
+    for name in ("slime_embedding.weight", "level_embedding.weight"):
+        assert after_allocations[name] == pytest.approx(before_allocations[name] * 2.0 / 3.0)
+    for name in before_allocations:
+        if name.startswith("stack_sequence."):
+            assert after_allocations[name] == pytest.approx(before_allocations[name])
 
 
 def test_cell_attention_ppo_reuses_supervised_encoder_and_backpropagates() -> None:

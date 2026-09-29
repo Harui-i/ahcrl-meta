@@ -264,24 +264,52 @@ class _BoardEncoder(nn.Module):
             delattr(self, name)
 
     def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        """Declare the existing sequential allocation policy explicitly."""
-        return ModulaGraphNode(
+        """Allocate along feature branches, counting shared embeddings once.
+
+        Parallel nodes use additive sensitivities, conservatively covering both
+        sums and concatenations. The shared color/level input also covers direct
+        color lookups; the level contribution on that bypass is an overestimate.
+        These are structural allocation sensitivities, not Lipschitz certificates
+        for the pooling, normalization, or observation preprocessing.
+        """
+
+        def node(name: str) -> ModulaGraphNode:
+            return module_to_modula_graph(
+                getattr(self, name), f"{prefix}.{name}" if prefix else name
+            )
+
+        embeddings = ModulaGraphNode("parallel", (node("slime_embedding"), node("level_embedding")))
+        sequence_features = ModulaGraphNode(
             "sequence",
-            tuple(
-                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
-                for name in (
-                    "floor_embedding",
-                    "nest_embedding",
-                    "slime_embedding",
-                    "level_embedding",
-                    "stack_sequence",
-                    "cell_encoder",
-                    "global_encoder",
-                    "spatial",
-                )
-                if hasattr(self, name)  # Feature-stage experiments prune known modules.
+            (
+                node("stack_sequence"),
+                ModulaGraphNode("bond", own_sensitivity=float(len(self.pooling.split("+")))),
             ),
         )
+        tower_branches = [sequence_features]
+        direct_lookups = int(self.top_passthrough) + int(self.bottom_passthrough)
+        if direct_lookups:
+            tower_branches.append(ModulaGraphNode("bond", own_sensitivity=float(direct_lookups)))
+        tower = ModulaGraphNode(
+            "sequence", (embeddings, ModulaGraphNode("parallel", tuple(tower_branches)))
+        )
+        if not hasattr(self, "cell_encoder"):
+            return tower
+
+        cell_inputs = ModulaGraphNode(
+            "parallel",
+            (
+                node("floor_embedding"),
+                node("nest_embedding"),
+                tower,
+                ModulaGraphNode("bond"),  # Numeric fields and coordinates.
+            ),
+        )
+        cells = ModulaGraphNode("sequence", (cell_inputs, node("cell_encoder")))
+        fused = ModulaGraphNode("parallel", (cells, node("global_encoder")))
+        if not hasattr(self, "spatial"):
+            return fused
+        return ModulaGraphNode("sequence", (fused, node("spatial")))
 
 
 class _ActionHead(nn.Module):
@@ -508,12 +536,19 @@ class _Actor(nn.Module):
         )
 
     def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        """Declare the existing sequential allocation policy explicitly."""
-        return ModulaGraphNode(
-            "sequence",
+        """Both logit heads consume the shared encoder, with source IDs fixed."""
+        heads = ModulaGraphNode(
+            "parallel",
             tuple(
                 module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
-                for name in ("encoder", "source_head", "head")
+                for name in ("source_head", "head")
+            ),
+        )
+        return ModulaGraphNode(
+            "sequence",
+            (
+                module_to_modula_graph(self.encoder, f"{prefix}.encoder" if prefix else "encoder"),
+                heads,
             ),
         )
 
@@ -939,13 +974,23 @@ class _TowerActor(nn.Module):
         )
 
     def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        """Declare the existing sequential allocation policy explicitly."""
+        """Share encoder/context parameters before the two parallel logit heads."""
+
+        def node(name: str) -> ModulaGraphNode:
+            return module_to_modula_graph(
+                getattr(self, name), f"{prefix}.{name}" if prefix else name
+            )
+
+        token_path = ModulaGraphNode("sequence", (node("token_input"), node("attention")))
+        # Context retains cells outside the towers and replaces tower cells with
+        # attended tokens. A bypass plus token path conservatively covers both
+        # the retained cells and the nest/global tokens, without duplicating the
+        # shared encoder or token parameters.
+        context = ModulaGraphNode("parallel", (ModulaGraphNode("bond"), token_path))
+        heads = ModulaGraphNode("parallel", (node("source_head"), node("head")))
         return ModulaGraphNode(
             "sequence",
-            tuple(
-                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
-                for name in ("encoder", "token_input", "attention", "source_head", "head")
-            ),
+            (node("encoder"), context, heads),
         )
 
 
