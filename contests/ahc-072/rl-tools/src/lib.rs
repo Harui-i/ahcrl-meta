@@ -222,14 +222,19 @@ impl Ahc072Env {
         if self.done {
             return;
         }
-        for source in 0..self.input.n * self.input.n {
-            let height = self.state.stacks[source].len();
-            for retained in 0..height {
-                for direction in 0..4 {
-                    for length in 1..=retained + 1 {
-                        if self.is_legal_operation(source, retained, direction, length) {
-                            let action = Self::encode_action(source, retained, direction, length);
-                            mask[action as usize] = 1;
+        for row in 0..self.input.n {
+            for col in 0..self.input.n {
+                let source = row * self.input.n + col;
+                let padded_source = row * MAX_BOARD_SIZE + col;
+                let height = self.state.stacks[source].len();
+                for retained in 0..height {
+                    for direction in 0..4 {
+                        for length in 1..=retained + 1 {
+                            if self.is_legal_operation(source, retained, direction, length) {
+                                let action =
+                                    Self::encode_action(padded_source, retained, direction, length);
+                                mask[action as usize] = 1;
+                            }
                         }
                     }
                 }
@@ -334,10 +339,13 @@ impl ContestEnv for Ahc072Env {
         if self.done {
             return Err("episode is already done".to_owned());
         }
-        let operation = Self::decode_action(action)?;
-        if operation.p >= self.input.n * self.input.n {
+        let mut operation = Self::decode_action(action)?;
+        let row = operation.p / MAX_BOARD_SIZE;
+        let col = operation.p % MAX_BOARD_SIZE;
+        if row >= self.input.n || col >= self.input.n {
             return Err("source is outside the board".to_owned());
         }
+        operation.p = row * self.input.n + col;
         if operation.k >= self.state.stacks[operation.p].len() {
             return Err("source is empty or retained height is not below stack height".to_owned());
         }
@@ -371,7 +379,8 @@ impl ContestEnv for Ahc072Env {
     fn step(&mut self, action: u32) -> Result<StepOutcome, String> {
         self.validate_action(action)?;
         let previous_score = self.state.score(&self.input);
-        let operation = Self::decode_action(action)?;
+        let mut operation = Self::decode_action(action)?;
+        operation.p = (operation.p / MAX_BOARD_SIZE) * self.input.n + operation.p % MAX_BOARD_SIZE;
         self.state.apply(&self.input, &operation)?;
         self.actions.push(operation);
         let remaining = self.remaining_slimes();
