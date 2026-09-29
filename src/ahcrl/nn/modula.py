@@ -663,7 +663,7 @@ def module_to_modula_graph(module: nn.Module, prefix: str = "") -> ModulaGraphNo
             own_mass=module.mass,
             own_sensitivity=module.sensitivity,
         )
-        parameters: list[ModulaGraphNode] = [weight]
+        parameters: list[ModulaGraphNode] = [weight] if module.weight.requires_grad else []
         declarations = _bounded_parameter_declarations(module)
         for name, parameter in module.named_parameters(recurse=False):
             if name == "weight" or not parameter.requires_grad:
@@ -671,8 +671,10 @@ def module_to_modula_graph(module: nn.Module, prefix: str = "") -> ModulaGraphNo
             if name not in declarations:
                 raise ValueError(f"parameter {name} has no bounded Modula declaration")
             parameters.append(modula_parameter_node(module, name, prefix))
+        if not parameters:
+            return ModulaGraphNode("bond", own_sensitivity=module.sensitivity)
         if len(parameters) == 1:
-            return weight
+            return parameters[0]
         group_sensitivity = max(
             module.sensitivity,
             *(declarations[name].sensitivity for name in declarations if name != "weight"),
@@ -886,7 +888,8 @@ def build_modula_parameter_specs(
     for module_name, module in model.named_modules():
         direct = dict(module.named_parameters(recurse=False))
         if isinstance(module, _ModularAtom):
-            modular[_join_name(module_name, "weight")] = (module.weight, module.geometry)
+            if module.weight.requires_grad:
+                modular[_join_name(module_name, "weight")] = (module.weight, module.geometry)
             direct.pop("weight", None)
         declarations = _bounded_parameter_declarations(cast(nn.Module, module))
         for name, declaration in declarations.items():

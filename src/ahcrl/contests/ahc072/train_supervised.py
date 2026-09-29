@@ -3,18 +3,14 @@
 from __future__ import annotations
 
 import argparse
-import bisect
 import math
-import mmap
-import random
 import time
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import torch
 from torch import nn
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader
 
 from ahcrl.nn.modula import module_to_modula_graph, validate_modula_graph
 from ahcrl.training import (
@@ -32,15 +28,14 @@ from ahcrl.training import (
     write_config,
 )
 
-from .encoder import ACTION_COUNT, ACTIONS_PER_SOURCE, MAX_BOARD_SIZE, MAX_STACK_HEIGHT
+from .encoder import ACTIONS_PER_SOURCE, MAX_BOARD_SIZE, MAX_STACK_HEIGHT
 from .model import CNN_ARCHITECTURE, TOWER_ATTENTION_ARCHITECTURE, PPOModel
+from .teacher_data import MAGIC as MAGIC
+from .teacher_data import TeacherDataset as TeacherDataset
+from .teacher_data import _split_episodes as _split_episodes
 
 ROOT = Path(__file__).resolve().parents[4]
-MAGIC = b"A72TD001"
 BOARD_AREA = MAX_BOARD_SIZE * MAX_BOARD_SIZE
-STACK_BYTES = BOARD_AREA * MAX_STACK_HEIGHT
-EPISODE_HEADER_BYTES = 8 + 2 + 2 * BOARD_AREA + 4
-SAMPLE_BYTES = STACK_BYTES + 4
 DEFAULT_CONFIG: dict[str, Any] = {
     "dataset": ROOT / "contests/ahc-072/artifacts/teacher/teacher_data.bin",
     "artifact_dir": ROOT / "contests/ahc-072/artifacts/supervised",
@@ -96,83 +91,6 @@ WANDB_KEYS = {
 }
 
 
-class TeacherDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]):
-    """Memory mapped episodes with padded 20x20 observations."""
-
-    def __init__(self, path: Path, episode_indices: list[int] | None = None) -> None:
-        self._file = path.open("rb")
-        self._mapping = mmap.mmap(self._file.fileno(), 0, access=mmap.ACCESS_READ)
-        if len(self._mapping) < 16 or self._mapping[:8] != MAGIC:
-            raise ValueError(f"invalid teacher dataset header: {path}")
-        episode_count = int.from_bytes(self._mapping[8:16], "little")
-        self.episodes: list[tuple[int, int, int, int]] = []
-        offset = 16
-        for _ in range(episode_count):
-            if offset + EPISODE_HEADER_BYTES > len(self._mapping):
-                raise ValueError("truncated teacher episode header")
-            seed = int.from_bytes(self._mapping[offset : offset + 8], "little")
-            n, k = self._mapping[offset + 8 : offset + 10]
-            if not (12 <= n <= 20 and 4 <= k <= 12):
-                raise ValueError(f"invalid board dimensions for seed {seed}")
-            count = int.from_bytes(
-                self._mapping[offset + EPISODE_HEADER_BYTES - 4 : offset + EPISODE_HEADER_BYTES],
-                "little",
-            )
-            samples = offset + EPISODE_HEADER_BYTES
-            end = samples + count * SAMPLE_BYTES
-            if end > len(self._mapping):
-                raise ValueError(f"truncated teacher samples for seed {seed}")
-            self.episodes.append((seed, offset + 10, samples, count))
-            offset = end
-        if offset != len(self._mapping):
-            raise ValueError("unexpected trailing bytes in teacher dataset")
-        self.episode_indices = (
-            list(range(episode_count)) if episode_indices is None else episode_indices
-        )
-        self._starts: list[int] = []
-        total = 0
-        for index in self.episode_indices:
-            self._starts.append(total)
-            total += self.episodes[index][3]
-        self.example_count = total
-
-    def __len__(self) -> int:
-        return self.example_count
-
-    def __getitem__(
-        self, index: int
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        if index < 0:
-            index += self.example_count
-        if not 0 <= index < self.example_count:
-            raise IndexError(index)
-        episode_position = bisect.bisect_right(self._starts, index) - 1
-        episode_index = self.episode_indices[episode_position]
-        seed, board_offset, samples_offset, _ = self.episodes[episode_index]
-        sample_offset = samples_offset + (index - self._starts[episode_position]) * SAMPLE_BYTES
-        board = np.frombuffer(
-            self._mapping, dtype=np.uint8, count=2 * BOARD_AREA, offset=board_offset
-        ).copy()
-        stacks = np.frombuffer(
-            self._mapping, dtype=np.uint8, count=STACK_BYTES, offset=sample_offset
-        ).copy()
-        action = int.from_bytes(
-            self._mapping[sample_offset + STACK_BYTES : sample_offset + SAMPLE_BYTES], "little"
-        )
-        if action >= ACTION_COUNT:
-            raise ValueError(f"invalid teacher action {action} for seed {seed}")
-        return (
-            torch.from_numpy(board[:BOARD_AREA].reshape(MAX_BOARD_SIZE, MAX_BOARD_SIZE)),
-            torch.from_numpy(board[BOARD_AREA:].reshape(MAX_BOARD_SIZE, MAX_BOARD_SIZE)),
-            torch.from_numpy(stacks.reshape(MAX_STACK_HEIGHT, MAX_BOARD_SIZE, MAX_BOARD_SIZE)),
-            torch.tensor(action, dtype=torch.long),
-        )
-
-    def close(self) -> None:
-        self._mapping.close()
-        self._file.close()
-
-
 def _action_layout() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     source, retained, landing, path = [], [], [], []
     deltas = ((-1, 0), (1, 0), (0, -1), (0, 1))
@@ -219,15 +137,6 @@ def _action_mask(floor: torch.Tensor, stacks: torch.Tensor) -> torch.Tensor:
         crossed = path[:, distance]
         mask &= crossed.eq(-2) | (crossed.ge(0) & floor_flat[:, crossed.clamp_min(0)])
     return mask
-
-
-def _split_episodes(count: int, fraction: float, seed: int) -> tuple[list[int], list[int]]:
-    if count < 2:
-        raise ValueError("teacher dataset needs at least two episodes")
-    indices = list(range(count))
-    random.Random(seed).shuffle(indices)
-    validation_count = min(count - 1, max(1, round(count * fraction)))
-    return indices[validation_count:], indices[:validation_count]
 
 
 class PolicyNetwork(nn.Module):
@@ -464,6 +373,8 @@ def main() -> None:
                 for epoch in range(1, args.epochs + 1):
                     for batch_index, batch in enumerate(train_loader):
                         model.train()
+                        # The optimizer owns separate FP32 master weights.
+                        model.zero_grad(set_to_none=True)
                         loss, source_accuracy, local_accuracy, joint_accuracy = _loss_and_accuracy(
                             model, batch, device
                         )

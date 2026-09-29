@@ -31,6 +31,8 @@ BOARD_AREA = MAX_BOARD_SIZE * MAX_BOARD_SIZE
 DIRECTION_DELTAS = ((-1, 0), (1, 0), (0, -1), (0, 1))
 CNN_ARCHITECTURE = "cell_stack_sequence_v4_source_conditioned"
 TOWER_ATTENTION_ARCHITECTURE = "cell_stack_sequence_v5_tower_attention"
+POOLING_MODES = ("mean", "sum", "max", "mean+max", "sum+max")
+FEATURE_STAGES = ("tower", "cell", "spatial")
 
 
 def _action_parameter_layout() -> tuple[torch.Tensor, ...]:
@@ -51,16 +53,41 @@ def _action_parameter_layout() -> tuple[torch.Tensor, ...]:
 class _BoardEncoder(nn.Module):
     """Turn typed board fields into contextual per-cell features."""
 
-    def __init__(self, channels: int, blocks: int, board_size: int = MAX_BOARD_SIZE) -> None:
+    def __init__(
+        self,
+        channels: int,
+        blocks: int,
+        board_size: int = MAX_BOARD_SIZE,
+        *,
+        pooling: str = "mean+max",
+        top_passthrough: bool = True,
+        bottom_passthrough: bool = False,
+        height_input: bool = True,
+        occupied_input: bool = True,
+        sequence_blocks: int = 2,
+    ) -> None:
         super().__init__()
+        if pooling not in POOLING_MODES:
+            raise ValueError(f"unsupported pooling: {pooling}")
         self.board_size = board_size
+        self.pooling = pooling
+        self.top_passthrough = top_passthrough
+        self.bottom_passthrough = bottom_passthrough
+        self.height_input = height_input
+        self.occupied_input = occupied_input
+        self.tower_channels = 16 * (
+            len(pooling.split("+")) + int(top_passthrough) + int(bottom_passthrough)
+        )
         self.floor_embedding = ModularEmbedding(2, 8)
         self.nest_embedding = ModularEmbedding(MAX_COLORS + 1, 16)
         self.slime_embedding = ModularEmbedding(MAX_COLORS + 1, 16)
         self.level_embedding = ModularEmbedding(MAX_STACK_HEIGHT, 16)
-        self.stack_sequence = SequenceStack(16, blocks=2)
+        self.stack_sequence = SequenceStack(16, blocks=sequence_blocks)
         self.cell_encoder = ModularSequential(
-            ModularLinear(8 + 16 + 16 + 16 + 16 + 3 + 2, channels * 4),
+            ModularLinear(
+                8 + 16 + self.tower_channels + 3 + int(height_input) + int(occupied_input),
+                channels * 4,
+            ),
             UnitGELU(),
             ModularLinear(channels * 4, channels),
         )
@@ -99,6 +126,27 @@ class _BoardEncoder(nn.Module):
         stacks: torch.Tensor,
         action_mask: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        features, heights, valid = self.forward_features(
+            floor, nests, stacks, stage="spatial", action_mask=action_mask
+        )
+        return (
+            features.transpose(1, 2).reshape(floor.shape[0], -1, self.board_size, self.board_size),
+            heights,
+            valid,
+        )
+
+    def forward_features(
+        self,
+        floor: torch.Tensor,
+        nests: torch.Tensor,
+        stacks: torch.Tensor,
+        *,
+        stage: str = "spatial",
+        action_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Read one stage as (batch, cell, channel), without prediction shortcuts."""
+        if stage not in FEATURE_STAGES:
+            raise ValueError(f"unsupported feature stage: {stage}")
         batch = floor.shape[0]
         device = floor.device
         board_size = self.board_size
@@ -109,10 +157,13 @@ class _BoardEncoder(nn.Module):
         floor_flat = floor.long().reshape(batch, floor_area)
         nests_flat = nests.long().reshape(batch, floor_area)
         stacks_flat = stacks.long().reshape(batch, MAX_STACK_HEIGHT, floor_area)
-        action_mask = action_mask.reshape(
-            batch, MAX_BOARD_SIZE, MAX_BOARD_SIZE, ACTIONS_PER_SOURCE
-        )[:, :board_size, :board_size].reshape(batch, floor_area, ACTIONS_PER_SOURCE)
-        heights = self._infer_height(stacks, action_mask)
+        if action_mask is None:
+            heights = stacks_flat.ne(0).sum(dim=1)
+        else:
+            action_mask = action_mask.reshape(
+                batch, MAX_BOARD_SIZE, MAX_BOARD_SIZE, ACTIONS_PER_SOURCE
+            )[:, :board_size, :board_size].reshape(batch, floor_area, ACTIONS_PER_SOURCE)
+            heights = self._infer_height(stacks, action_mask)
         level_ids = cast(torch.Tensor, self.levels).view(1, MAX_STACK_HEIGHT, 1)
         occupied = level_ids < heights[:, None, :]
         colors = stacks_flat.clamp(0, MAX_COLORS)
@@ -133,12 +184,30 @@ class _BoardEncoder(nn.Module):
             ~sequence_mask.unsqueeze(-1), torch.finfo(sequence_features.dtype).min
         ).amax(dim=1)
         stack_max = torch.where(sequence_mask.any(dim=1, keepdim=True), stack_max, 0.0)
-        stack_features = torch.cat((stack_mean, stack_max), dim=-1).reshape(batch, floor_area, 32)
+        pooled = {
+            "mean": stack_mean,
+            "sum": sequence_masked.sum(dim=1) / MAX_STACK_HEIGHT,
+            "max": stack_max,
+        }
+        stack_features = torch.cat(
+            [pooled[name] for name in self.pooling.split("+")], dim=-1
+        ).reshape(batch, floor_area, -1)
 
         top_index = (heights - 1).clamp_min(0).unsqueeze(1)
         top_color = stacks_flat.gather(1, top_index).squeeze(1)
         top_embedding = self.slime_embedding(top_color.clamp(0, MAX_COLORS))
         top_embedding = top_embedding * heights.gt(0).unsqueeze(-1).to(top_embedding.dtype)
+        tower_parts = [stack_features]
+        if self.top_passthrough:
+            tower_parts.append(top_embedding)
+        if self.bottom_passthrough:
+            bottom = self.slime_embedding(stacks_flat[:, 0].clamp(0, MAX_COLORS))
+            tower_parts.append(bottom * heights.gt(0).unsqueeze(-1).to(bottom.dtype))
+        tower = torch.cat(tower_parts, dim=-1)
+        heights_grid = heights.reshape(batch, board_size, board_size)
+        valid = floor.reshape(batch, board_size, board_size).to(tower.dtype)
+        if stage == "tower":
+            return tower, heights_grid, valid
 
         coords = (
             cast(torch.Tensor, self.coordinates)
@@ -146,20 +215,17 @@ class _BoardEncoder(nn.Module):
             .reshape(1, floor_area, 2)
         )
         coords = coords.to(dtype=stack_mean.dtype).expand(batch, -1, -1)
-        cell_numeric = torch.stack(
-            (
-                floor_flat.to(stack_mean.dtype),
-                (heights.to(stack_mean.dtype) / MAX_STACK_HEIGHT),
-                heights.gt(0).to(stack_mean.dtype),
-            ),
-            dim=-1,
-        )
+        numeric = [floor_flat.to(stack_mean.dtype)]
+        if self.height_input:
+            numeric.append(heights.to(stack_mean.dtype) / MAX_STACK_HEIGHT)
+        if self.occupied_input:
+            numeric.append(heights.gt(0).to(stack_mean.dtype))
+        cell_numeric = torch.stack(numeric, dim=-1)
         cell_input = torch.cat(
             (
                 self.floor_embedding(floor_flat),
                 self.nest_embedding(nests_flat.clamp(0, MAX_COLORS)),
-                stack_features,
-                top_embedding,
+                tower,
                 cell_numeric,
                 coords,
             ),
@@ -176,13 +242,26 @@ class _BoardEncoder(nn.Module):
         remaining_count = heights.sum(dim=1, keepdim=True).to(cell_input.dtype) / BOARD_AREA
         global_features = self.global_encoder(torch.cat((remaining, remaining_count), dim=-1))
         cells = self.cell_encoder(cell_input) + global_features[:, None, :]
+        if stage == "cell":
+            return cells, heights_grid, valid
         spatial = cells.transpose(1, 2).reshape(batch, -1, board_size, board_size)
-        valid = floor.reshape(batch, board_size, board_size).to(spatial.dtype)
         return (
-            self.spatial(spatial, valid),
-            heights.reshape(batch, board_size, board_size),
+            self.spatial(spatial, valid).flatten(2).transpose(1, 2),
+            heights_grid,
             valid,
         )
+
+    def retain_feature_stage(self, stage: str) -> None:
+        """Remove downstream modules from an experiment encoder after checkpoint loading."""
+        if stage not in FEATURE_STAGES:
+            raise ValueError(f"unsupported feature stage: {stage}")
+        unused = []
+        if stage != "spatial":
+            unused.append("spatial")
+        if stage == "tower":
+            unused.extend(("floor_embedding", "nest_embedding", "cell_encoder", "global_encoder"))
+        for name in unused:
+            delattr(self, name)
 
 
 class _ActionHead(nn.Module):

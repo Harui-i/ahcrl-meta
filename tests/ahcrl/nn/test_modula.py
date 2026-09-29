@@ -228,3 +228,20 @@ def test_modular_sequential_keeps_standard_state_dict_names() -> None:
 
     x = torch.randn(5, 3)
     assert torch.equal(modular(x), standard(x))
+
+
+@pytest.mark.parametrize("freeze_bias", [False, True])
+def test_frozen_matrix_is_excluded_from_modula_specs(freeze_bias: bool) -> None:
+    frozen = ModularLinear(4, 4)
+    frozen.weight.requires_grad_(False)
+    if freeze_bias:
+        assert frozen.bias is not None
+        frozen.bias.requires_grad_(False)
+    model = ModularSequential(frozen, ModularLinear(4, 2))
+    specs = build_modula_parameter_specs(model)
+    names = {spec.name for spec in specs}
+    assert "0.weight" not in names
+    assert ("0.bias" in names) == (not freeze_bias)
+    assert names == {
+        name for name, parameter in model.named_parameters() if parameter.requires_grad
+    }

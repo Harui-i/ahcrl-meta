@@ -83,3 +83,110 @@ AHC063 の実例では、公式toolsからのソース差分はこの bridge と
 git diff --no-index contests/ahc-063/eval/ahc063/tools/src/lib.rs contests/ahc-063/tools/src/lib.rs
 git diff --no-index /dev/null contests/ahc-063/tools/src/rl_bridge.rs
 ```
+
+## Encoderの教師あり比較
+
+模倣学習とは別に、盤面Encoderが情報を保持できるかを調べる。教師のactionを
+予測する代わりに、保存済みの盤面から正解ラベルを生成する。ゲームスコアの評価は行わない。
+通常の貪欲データを既定とし、データの再生成は不要。
+
+```bash
+uv run python3 -m ahcrl.contests.ahc072.train_encoder_supervised \
+  --config contests/ahc-072/configs/encoder_supervised.toml
+```
+
+予測するのは次の5種類。地形はスライムの有無と独立で、スライムのいる巣なし床も
+「巣なし床」に含める。20×20へのpaddingは壁として評価せず、盤面サイズNで除外する。
+
+| task | 分類 | 有効なマス |
+|---|---|---|
+| `terrain` | 壁、巣なし床、色0〜11の巣 | 盤面内すべて |
+| `height` | 0〜8匹 | 床 |
+| `top` / `bottom` | 最上段／最下段の色0〜11 | 塔がある床 |
+| `color_count` | 色ごとの0〜8匹 | 床、盤面の色数Kまで |
+
+設定例は `encoder_supervised.toml`（現行基準）、`encoder_sum_max.toml`、
+`encoder_bottom.toml`（最下段を追加）、`encoder_no_direct.toml`（最上段・高さ・占有の
+直接入力を除去）、`encoder_probe.toml`（凍結probe）。一つずつ起動して比較する。
+
+`[model]`では `pooling = "mean" | "sum" | "max" | "mean+max" | "sum+max"`、
+`top_passthrough`、`bottom_passthrough`、`height_input`、`occupied_input`、
+`channels`、`blocks`（空間処理の深さ）、`sequence_blocks`（塔の系列処理の深さ）を指定する。
+sumは固定定数8で割るため、meanとは異なり匹数による違いを保持する。
+直接入力を除いた構成でも、系列の位置embeddingと盤面全体の色別匹数は使う。
+
+`[training] feature_stage`は、一つのrunで一つだけ選ぶ。
+
+- `tower`: 塔のpoolingと上下端の直接入力の直後。地形タスクは除外する。
+- `cell`: マス特徴と盤面全体の特徴を融合した後。高さ・占有の直接入力はここで加わる。
+- `spatial`: 空間処理後。既定値。壁の特徴は現行方策と同じくゼロになる。
+
+この対象はCNNと塔attention方策が共用する盤面Encoderであり、塔attention本体や
+sourceで条件付けるDecoderは含まない。
+
+既定は線形headで、`--head mlp --head-hidden 64`で1隠れ層MLPに変更できる。
+`--tasks height top bottom color_count`でタスクを選べる。
+各タスクの有効要素で平均した交差エントロピーを等重みで平均する。
+空の塔だけのbatchなど、そのタスクの有効要素がない場合はLossの平均から除外する。
+最良checkpointは全検証データのタスク別平均Lossを平均した値で選ぶ。
+
+### 凍結probe
+
+模倣学習済みEncoderを固定して、予測headだけ学習する。
+v1/v2のCNN・塔attention方策checkpointに対応し、Encoderの構成が一致しない場合はエラーにする。
+幅と空間処理の深さを元の学習と揃える。
+
+```bash
+uv run python3 -m ahcrl.contests.ahc072.train_encoder_supervised \
+  --config contests/ahc-072/configs/encoder_probe.toml \
+  --encoder-checkpoint contests/ahc-072/artifacts/supervised/<run>/checkpoints/policy_best.pt
+```
+
+元runの`config.json`と教師データから学習seedを復元し、probeの検証・テストseedとの
+重複を拒否する。元の模倣学習の`seed`が0以外なら`--split-seed`も揃える。
+元の`validation_fraction`と今回の`--holdout-fraction`も揃える。
+元設定の場所が異なる場合は`--source-config /path/to/config.json`を指定する。
+設定や元データがない場合は`--source-split /path/to/split.json`で、
+元Encoderが学習した全入力seedを`{"train": [1, 2, ...]}`として明示する。
+Encoderの直接学習runからも、`spatial`のcheckpointを使って凍結probeを起動できる。
+
+### 分割・記録・比較
+
+`split_seed`で入力seed単位に分割し、同じseedの全軌跡を同じ側に置く。
+既定は学習90%、検証5%、テスト5%。既存模倣学習の90%/10%分割を再利用し、
+残り10%を二分する。学習時の初期値・shuffle用の`seed`とは独立。
+小さなfixtureでは各側に最低1seedを確保する。
+テストは検証Lossで選んだcheckpointを最後に一度だけ評価する。
+
+runは `artifacts/encoder_supervised/<run>/` に保存される。
+
+- `config.json`、`dataset.json`、`split.json`: 設定、データ情報、各分割の入力seed。
+- `metrics.jsonl`: 学習・検証の指標。学習指標はログ対象stepのbatch、検証は全検証データ。
+- `validation_best.json`、`validation_latest.json`: クラス別件数、recall、混同行列を含む検証結果。
+- `checkpoints/encoder_best.pt`: 検証Loss最小のEncoderとhead。
+- `summary.json`: 最終テスト結果、パラメータ数、学習速度、推論速度、CUDAメモリ。
+- `probe_source.json`: 凍結probeで確認した元の学習seedと出所。
+
+accuracyだけでなく、出現クラスのmacro recall、高さ別成績、上下端色の高さ2以上での成績、
+色別匹数の正数部分と色ごとの成績を記録する。未出現クラスのrecallは`null`（未評価）。
+通常の貪欲軌跡では高い塔が少ないため、高さ0〜1での成績だけから高さ8の能力を判断しない。
+必要なら`--dataset contests/ahc-072/artifacts/teacher/teacher_data_perturb15.bin`に変更する。
+データfingerprintは全episodeのヘッダと最初・最後のsnapshotをhashしたもので、
+ファイル全体のchecksumではない。
+
+推論計測はdeviceに転送済みの固定batchで10回warmup後に100回実行する。
+Encoder単体とhead込みを分け、CUDAでは同期して時間を測る。
+学習samples/secはデータ読込・検証・ログ時間を除いた学習処理時間から計算する。
+`[wandb] enabled = true`または`--wandb-enabled`でscalar指標をW&Bにも記録できる。
+
+```bash
+uv run python3 -m ahcrl.contests.ahc072.compare_encoder_runs \
+  contests/ahc-072/artifacts/encoder_supervised/<run1> \
+  contests/ahc-072/artifacts/encoder_supervised/<run2> \
+  --output-dir contests/ahc-072/artifacts/encoder_comparison
+```
+
+`comparison.csv`と`comparison.md`を生成する。データ・分割・読み出し位置・head・学習条件・
+計測環境が共通のrunに同じcohortを割り当て、その中でEncoder構成を比較する。
+同じ構成を複数seedで学習した結果は平均・標本標準偏差・件数で集計する。
+比較の際は`split_seed`を固定し、`seed`だけ変える。
