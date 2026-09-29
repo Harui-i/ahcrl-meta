@@ -297,7 +297,7 @@ def create_model(args: argparse.Namespace, device: torch.device) -> PPOModel:
         spatial_blocks=args.model_blocks,
         attention_blocks=args.model_attention_blocks,
         attention_heads=args.model_attention_heads,
-        board_size=args.fixed_n if args.fixed_n is not None else MAX_BOARD_SIZE,
+        board_size=MAX_BOARD_SIZE,
     ).to(device=device)
     if device.type == "cuda":
         model = model.to(dtype=MODEL_DTYPE)

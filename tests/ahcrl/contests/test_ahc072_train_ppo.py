@@ -57,6 +57,8 @@ def test_model_creation_from_smoke_config() -> None:
     args = parse_args(["--config", "contests/ahc-072/configs/ppo_smoke.toml"])
     model = create_model(args, torch.device("cpu"))
     assert model.architecture == "cell_stack_sequence_v4_source_conditioned"
+    assert model.policy.encoder.board_size == 20
+    assert model.value.encoder.board_size == 20
     source_logits, conditional_logits = model.policy_logits(
         torch.zeros(1, 20, 20, dtype=torch.uint8),
         torch.zeros(1, 20, 20, dtype=torch.uint8),
@@ -66,6 +68,15 @@ def test_model_creation_from_smoke_config() -> None:
     )
     assert source_logits.shape == (1, 400)
     assert conditional_logits.shape == (1, ACTION_COUNT // 400)
+
+
+def test_model_creation_uses_maximum_board_size_when_training_on_fixed_board() -> None:
+    args = parse_args(["--fixed-n", "12"])
+    model = create_model(args, torch.device("cpu"))
+
+    assert args.fixed_n == 12
+    assert model.policy.encoder.board_size == 20
+    assert model.value.encoder.board_size == 20
 
 
 def test_fixed_board_crop_matches_full_padded_model_outputs_and_gradients() -> None:
