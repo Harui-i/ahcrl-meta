@@ -393,10 +393,30 @@ class _ActionHead(nn.Module):
 
 
 class _Actor(nn.Module):
-    def __init__(self, channels: int, spatial_blocks: int, board_size: int) -> None:
+    def __init__(
+        self,
+        channels: int,
+        spatial_blocks: int,
+        board_size: int,
+        *,
+        context: str = "none",
+        attention_blocks: int = 2,
+        attention_heads: int = 4,
+    ) -> None:
         super().__init__()
         self.board_size = board_size
-        self.encoder = _BoardEncoder(channels, spatial_blocks, board_size)
+        self.encoder = (
+            _AttentionBoardEncoder(
+                channels,
+                spatial_blocks,
+                board_size,
+                attention_blocks=attention_blocks,
+                attention_heads=attention_heads,
+                attention_scaling="inverse_dim",
+            )
+            if context == "attention"
+            else _BoardEncoder(channels, spatial_blocks, board_size)
+        )
         self.source_head = ModularSequential(
             ModularLinear(channels * 2, channels),
             UnitGELU(),
@@ -626,6 +646,35 @@ class _TowerAttentionStack(nn.Module):
             for index, layer in enumerate(self.layers)
         )
         return ModulaGraphNode("tare", (ModulaGraphNode("sequence", children),), own_mass=5.0)
+
+
+class _AttentionBoardEncoder(_BoardEncoder):
+    """Global attention after CNN features; shares Modula-aware PPO attention blocks."""
+
+    def __init__(
+        self, *args, attention_blocks: int, attention_heads: int, attention_scaling: str, **kwargs
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.context = _TowerAttentionStack(
+            args[0], attention_blocks, attention_heads, attention_scaling
+        )
+
+    def forward_features(self, floor, nests, stacks, *, stage="spatial", action_mask=None):
+        features, heights, valid = super().forward_features(
+            floor, nests, stacks, stage=stage, action_mask=action_mask
+        )
+        if stage == "spatial":
+            features = self.context(features, valid.flatten(1).bool())
+        return features, heights, valid
+
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        return ModulaGraphNode(
+            "sequence",
+            (
+                super().modula_node(prefix),
+                module_to_modula_graph(self.context, f"{prefix}.context" if prefix else "context"),
+            ),
+        )
 
 
 class _TowerActionHead(nn.Module):
@@ -901,9 +950,29 @@ class _TowerActor(nn.Module):
 
 
 class _Critic(nn.Module):
-    def __init__(self, channels: int, spatial_blocks: int, board_size: int) -> None:
+    def __init__(
+        self,
+        channels: int,
+        spatial_blocks: int,
+        board_size: int,
+        *,
+        context: str = "none",
+        attention_blocks: int = 2,
+        attention_heads: int = 4,
+    ) -> None:
         super().__init__()
-        self.encoder = _BoardEncoder(channels, spatial_blocks, board_size)
+        self.encoder = (
+            _AttentionBoardEncoder(
+                channels,
+                spatial_blocks,
+                board_size,
+                attention_blocks=attention_blocks,
+                attention_heads=attention_heads,
+                attention_scaling="inverse_dim",
+            )
+            if context == "attention"
+            else _BoardEncoder(channels, spatial_blocks, board_size)
+        )
         self.head = ModularSequential(
             ModularLinear(channels * 2 + 1, channels * 2),
             UnitGELU(),
@@ -956,22 +1025,42 @@ class PPOModel(nn.Module):
         attention_blocks: int = 2,
         attention_heads: int = 4,
         board_size: int = MAX_BOARD_SIZE,
+        context: str = "none",
     ) -> None:
         super().__init__()
         if architecture not in {CNN_ARCHITECTURE, TOWER_ATTENTION_ARCHITECTURE}:
             raise ValueError(f"unsupported AHC072 architecture: {architecture}")
+        if context not in {"none", "attention"}:
+            raise ValueError(f"unsupported encoder context: {context}")
+        if context == "attention" and architecture != CNN_ARCHITECTURE:
+            raise ValueError("cell attention context requires CNN architecture")
         if blocks is not None:
             spatial_blocks = blocks
         if not 1 <= board_size <= MAX_BOARD_SIZE:
             raise ValueError(f"board_size must be in 1..={MAX_BOARD_SIZE}, got {board_size}")
         self.architecture = architecture
+        self.context = context
         cnn_board_size = board_size if architecture == CNN_ARCHITECTURE else MAX_BOARD_SIZE
         self.policy = (
-            _Actor(channels, spatial_blocks, cnn_board_size)
+            _Actor(
+                channels,
+                spatial_blocks,
+                cnn_board_size,
+                context=context,
+                attention_blocks=attention_blocks,
+                attention_heads=attention_heads,
+            )
             if architecture == CNN_ARCHITECTURE
             else _TowerActor(channels, spatial_blocks, attention_blocks, attention_heads)
         )
-        self.value = _Critic(channels, spatial_blocks, cnn_board_size)
+        self.value = _Critic(
+            channels,
+            spatial_blocks,
+            cnn_board_size,
+            context=context,
+            attention_blocks=attention_blocks,
+            attention_heads=attention_heads,
+        )
         validate_modula_graph(self.modula_graph())
 
     def modula_graph(self) -> ModulaGraphNode:

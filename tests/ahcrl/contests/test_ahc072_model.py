@@ -18,6 +18,55 @@ from ahcrl.contests.ahc072.train_ppo import (
 from ahcrl.nn.modula import build_modula_parameter_specs, validate_modula_graph
 
 
+def test_cell_attention_ppo_reuses_supervised_encoder_and_backpropagates() -> None:
+    from ahcrl.contests.ahc072.encoder_supervised import EncoderNetwork
+    from ahcrl.contests.ahc072.train_encoder_supervised import DEFAULT_CONFIG
+
+    config = dict(
+        DEFAULT_CONFIG,
+        model_channels=8,
+        model_blocks=1,
+        model_context="attention",
+        model_attention_blocks=1,
+        model_attention_heads=2,
+    )
+    supervised = EncoderNetwork(config)
+    model = PPOModel(
+        channels=8, spatial_blocks=1, context="attention", attention_blocks=1, attention_heads=2
+    )
+    model.policy.encoder.load_state_dict(supervised.encoder.state_dict(), strict=True)
+    model.value.encoder.load_state_dict(supervised.encoder.state_dict(), strict=True)
+    floor = torch.zeros(2, 20, 20, dtype=torch.uint8)
+    floor[:, :12, :12] = 1
+    nests = torch.zeros_like(floor)
+    nests[:, 0, 1] = 1
+    stacks = torch.zeros(2, 8, 20, 20, dtype=torch.uint8)
+    stacks[:, 0, 5, 5] = 1
+    mask = torch.zeros(2, ACTION_COUNT, dtype=torch.uint8)
+    source = 5 * 20 + 5
+    mask[:, source * ACTIONS_PER_SOURCE : source * ACTIONS_PER_SOURCE + 4] = 1
+    expected = supervised.encoder.forward_features(floor, nests, stacks)[0]
+    actual = model.policy.encoder.forward_features(floor, nests, stacks, action_mask=mask)[0]
+    torch.testing.assert_close(actual, expected)
+    source_logits, conditional_logits = model.policy_logits(
+        floor, nests, stacks, mask, torch.full((2,), source)
+    )
+    values = model.value_predictions(floor, nests, stacks, mask)
+    assert source_logits.shape == (2, 400)
+    assert conditional_logits.shape == (2, ACTIONS_PER_SOURCE)
+    assert values.shape == (2,)
+    (
+        source_logits.square().mean() + conditional_logits.square().mean() + values.square().mean()
+    ).backward()
+    for encoder in (model.policy.encoder, model.value.encoder):
+        gradient = dict(encoder.named_parameters())["context.layers.0.attention.query.weight"].grad
+        assert gradient is not None and torch.isfinite(gradient).all() and gradient.norm() > 0
+    specs = build_modula_parameter_specs(model)
+    assert {spec.name for spec in specs} == {
+        name for name, p in model.named_parameters() if p.requires_grad
+    }
+
+
 def test_ahc072_model_outputs_policy_and_value() -> None:
     model = PPOModel(channels=8, spatial_blocks=1)
     floor = torch.zeros(1, MAX_BOARD_SIZE, MAX_BOARD_SIZE, dtype=torch.uint8)

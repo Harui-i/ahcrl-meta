@@ -101,6 +101,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "eval_fixed_beta": None,
     "eval_max_operations": 100_000,
     "model_architecture": CNN_ARCHITECTURE,
+    "model_context": "none",
     "model_channels": 64,
     "model_blocks": 4,
     "model_attention_blocks": 2,
@@ -297,6 +298,7 @@ def create_model(args: argparse.Namespace, device: torch.device) -> PPOModel:
         spatial_blocks=args.model_blocks,
         attention_blocks=args.model_attention_blocks,
         attention_heads=args.model_attention_heads,
+        context=args.model_context,
         board_size=MAX_BOARD_SIZE,
     ).to(device=device)
     if device.type == "cuda":
@@ -1588,6 +1590,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError("env_workers must be a non-negative integer")
     if config["model_architecture"] not in {CNN_ARCHITECTURE, TOWER_ATTENTION_ARCHITECTURE}:
         raise ValueError("unsupported AHC072 model architecture")
+    if config["model_context"] not in {"none", "attention"}:
+        raise ValueError("unsupported encoder context")
+    if config["model_context"] == "attention" and config["model_architecture"] != CNN_ARCHITECTURE:
+        raise ValueError("cell attention context requires CNN architecture")
     for key in (
         "model_channels",
         "model_blocks",
@@ -1596,10 +1602,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ):
         if config[key] <= 0:
             raise ValueError(f"{key} must be positive")
-    if config["model_architecture"] == TOWER_ATTENTION_ARCHITECTURE:
+    if (
+        config["model_architecture"] == TOWER_ATTENTION_ARCHITECTURE
+        or config["model_context"] == "attention"
+    ):
         if config["model_channels"] % config["model_attention_heads"]:
             raise ValueError("attention heads must divide channels")
-        if config["compile"]:
+        if config["compile"] and config["model_architecture"] == TOWER_ATTENTION_ARCHITECTURE:
             raise ValueError("tower attention requires compile=false for variable-length tokens")
     if config["checkpoint_interval_updates"] <= 0:
         raise ValueError("checkpoint_interval_updates must be positive")

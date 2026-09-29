@@ -23,7 +23,7 @@ from ahcrl.nn.modula import (
 )
 
 from .encoder import MAX_BOARD_SIZE, MAX_COLORS
-from .model import _BoardEncoder, _TowerAttentionStack
+from .model import _AttentionBoardEncoder, _BoardEncoder
 from .route_labels import ROUTE_CLASSES, RouteLabels
 from .teacher_data import EPISODE_HEADER_BYTES, SAMPLE_BYTES, TeacherDataset, _split_episodes
 
@@ -208,35 +208,6 @@ def check_probe_split(
         "source_training_seeds": sorted(training),
         "dataset": str(dataset.resolve()),
     }
-
-
-class _AttentionBoardEncoder(_BoardEncoder):
-    """Global attention after CNN features; shares Modula-aware PPO attention blocks."""
-
-    def __init__(
-        self, *args, attention_blocks: int, attention_heads: int, attention_scaling: str, **kwargs
-    ) -> None:
-        super().__init__(*args, **kwargs)
-        self.context = _TowerAttentionStack(
-            args[0], attention_blocks, attention_heads, attention_scaling
-        )
-
-    def forward_features(self, floor, nests, stacks, *, stage="spatial", action_mask=None):
-        features, heights, valid = super().forward_features(
-            floor, nests, stacks, stage=stage, action_mask=action_mask
-        )
-        if stage == "spatial":
-            features = self.context(features, valid.flatten(1).bool())
-        return features, heights, valid
-
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        return ModulaGraphNode(
-            "sequence",
-            (
-                super().modula_node(prefix),
-                module_to_modula_graph(self.context, f"{prefix}.context" if prefix else "context"),
-            ),
-        )
 
 
 class EncoderNetwork(nn.Module):

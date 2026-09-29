@@ -4,7 +4,11 @@ import torch
 from torch import nn
 
 from ahcrl.contests.ahc072.encoder import ACTION_COUNT, ACTIONS_PER_SOURCE, MAX_COLORS
-from ahcrl.contests.ahc072.model import TOWER_ATTENTION_ARCHITECTURE, PPOModel
+from ahcrl.contests.ahc072.model import (
+    TOWER_ATTENTION_ARCHITECTURE,
+    PPOModel,
+    _AttentionBoardEncoder,
+)
 from ahcrl.contests.ahc072.train_ppo import (
     DEFAULT_CONFIG,
     _model_policy_logits,
@@ -44,6 +48,26 @@ def test_defaults_use_modula_and_proximal_ewma() -> None:
     assert args.proximal_ewma_com == 256.0
     assert args.max_operations == 100_000
     assert DEFAULT_CONFIG["model_architecture"] == "cell_stack_sequence_v4_source_conditioned"
+
+
+def test_cell_attention_ppo_config_keeps_compile_enabled() -> None:
+    args = parse_args(
+        [
+            "--config",
+            "contests/ahc-072/configs/ppo_modula_noewma_ezcur.toml",
+            "--model-context",
+            "attention",
+            "--model-blocks",
+            "2",
+        ]
+    )
+    assert args.compile and args.total_steps == 20_000_000 and not args.proximal_ewma
+    model = create_model(args, torch.device("cpu"))
+    assert model.context == "attention"
+    assert isinstance(model.policy.encoder, _AttentionBoardEncoder)
+    assert isinstance(model.value.encoder, _AttentionBoardEncoder)
+    assert len(model.policy.encoder.context.layers) == 2
+    assert len(model.value.encoder.context.layers) == 2
 
 
 def test_configured_operation_limit_and_generator_options_parse() -> None:

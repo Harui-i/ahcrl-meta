@@ -195,6 +195,12 @@ uv run python3 -m ahcrl.contests.ahc072.compare_encoder_runs \
 
 ### 最短帰巣ルートのEncoder診断
 
+PPOでも `[model] context = "attention"` を指定すると、教師ありEncoderと同じ
+CNN後の全床マスattentionをactor・criticそれぞれに追加できる。
+`blocks = 2`、`attention_blocks = 2`、`attention_heads = 4`でCNN 2段＋attention 2段、
+`context = "none"`、`blocks = 4`でCNN 4段になる。
+このattentionは固定長のマス列を使うため `compile = true` に対応する。
+
 既存5分類に `route_distance` と `route_first` を追加できる。
 「現在の最上スライム1匹だけを動かし、他のスライムは動かさない」条件で、
 帰巣までの最小操作数をRustのBFSで計算する。壁、踏み台、初手の塔の高さ、
