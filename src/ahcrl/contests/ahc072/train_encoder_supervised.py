@@ -31,6 +31,7 @@ from ahcrl.training import (
 )
 
 from .encoder_supervised import (
+    CLASSIFICATION_TASKS,
     ENCODER_FORMAT,
     ENCODER_KEYS,
     TASK_CLASSES,
@@ -46,6 +47,7 @@ from .encoder_supervised import (
     task_losses,
 )
 from .model import FEATURE_STAGES, POOLING_MODES
+from .route_labels import RouteLabels
 from .teacher_data import TeacherDataset
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -59,7 +61,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "feature_stage": "spatial",
     "head": "linear",
     "head_hidden": 64,
-    "tasks": list(TASK_CLASSES),
+    "tasks": list(CLASSIFICATION_TASKS),
+    "route_labels": None,
     "epochs": 1,
     "batch_size": 256,
     "num_workers": 0,
@@ -81,6 +84,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "modula_initialize": True,
     "modula_project": True,
     "max_grad_norm": 0.5,
+    "model_context": "none",
+    "model_attention_blocks": 2,
+    "model_attention_heads": 4,
     "model_channels": 64,
     "model_blocks": 2,
     "model_sequence_blocks": 2,
@@ -96,7 +102,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "wandb_mode": "online",
     "wandb_tags": ["ahc072", "encoder-supervised"],
 }
-PATH_KEYS = ("dataset", "artifact_dir", "encoder_checkpoint", "source_config", "source_split")
+PATH_KEYS = (
+    "dataset",
+    "artifact_dir",
+    "encoder_checkpoint",
+    "source_config",
+    "source_split",
+    "route_labels",
+)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -131,6 +144,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "feature_stage": FEATURE_STAGES,
         "head": ("linear", "mlp"),
         "model_pooling": POOLING_MODES,
+        "model_context": ("none", "attention"),
         "optimizer": ("modula", "adamw"),
     }
     for key, allowed in choices.items():
@@ -143,6 +157,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "model_channels",
         "model_blocks",
         "model_sequence_blocks",
+        "model_attention_blocks",
+        "model_attention_heads",
         "log_interval_steps",
         "validation_interval_steps",
         "benchmark_iterations",
@@ -173,6 +189,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         or set(tasks) - TASK_CLASSES.keys()
     ):
         raise ValueError("tasks must be a nonempty list of distinct supported task names")
+    if {"route_distance", "route_first"}.intersection(tasks) and config["route_labels"] is None:
+        raise ValueError("routing tasks require --route-labels")
+    if config["model_context"] == "attention" and (
+        config["feature_stage"] != "spatial"
+        or config["model_channels"] % config["model_attention_heads"]
+    ):
+        raise ValueError("attention requires spatial stage and heads dividing channels")
     if config["learning_mode"] == "probe" and config["encoder_checkpoint"] is None:
         raise ValueError("probe requires --encoder-checkpoint")
     if config["learning_mode"] == "direct" and any(
@@ -269,19 +292,38 @@ def run(config: dict[str, Any]) -> Path:
                 source_split=config["source_split"],
             )
         info = dataset_info(data, config["dataset"])
+        routes = None
+        if config["route_labels"] is not None:
+            routes = RouteLabels(config["route_labels"])
+            resources.callback(routes.close)
+            if (
+                routes.metadata["dataset_fingerprint"] != info["fingerprint"]
+                or routes.metadata["dataset_bytes"] != info["bytes"]
+            ):
+                raise ValueError("routing cache belongs to a different teacher dataset")
+            info["routing"] = routes.metadata
         loaders = {}
         for partition in ("train", "validation", "test"):
-            view = TeacherDataset(config["dataset"], episode_indices(data, split[partition]))
-            resources.callback(view.close)
-            if len(view) == 0:
+            if routes is not None:
+                dataset = EncoderDataset(data, routes, split[partition])
+            else:
+                view = TeacherDataset(config["dataset"], episode_indices(data, split[partition]))
+                resources.callback(view.close)
+                dataset = EncoderDataset(view)
+            if len(dataset) == 0:
                 raise ValueError(f"{partition} split has no teacher observations")
             loaders[partition] = DataLoader(
-                EncoderDataset(view),
+                dataset,
                 batch_size=config["batch_size"],
                 shuffle=partition == "train",
                 num_workers=config["num_workers"],
                 generator=torch.Generator().manual_seed(config["seed"]),
             )
+        if (
+            config["max_train_steps"]
+            and config["epochs"] * len(loaders["train"]) < config["max_train_steps"]
+        ):
+            raise ValueError("epochs insufficient to reach max_train_steps")
         model = EncoderNetwork(config).to(device)
         master = FP32MasterWeights(model)
         optimizer = build_optimizer(model=model, master_weights=master, config=config)

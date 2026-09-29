@@ -11,7 +11,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from .encoder_supervised import ENCODER_FORMAT, ENCODER_KEYS, flat_metrics
+from .encoder_supervised import ENCODER_FORMAT, ENCODER_KEYS, TASK_CLASSES, flat_metrics
 
 
 def _identifier(value: Any) -> str:
@@ -41,6 +41,7 @@ def comparison_keys(summary: dict[str, Any]) -> tuple[str, str]:
         {
             "dataset_fingerprint": summary["dataset"]["fingerprint"],
             "dataset_bytes": summary["dataset"]["bytes"],
+            "routing": summary["dataset"].get("routing"),
             "split": summary["split"],
             "active_tasks": summary["active_tasks"],
             "device": summary["performance"]["device"],
@@ -137,7 +138,7 @@ def compare_runs(paths: list[Path], output: Path) -> list[dict[str, Any]]:
                 "|---|---:|---:|---:|",
             ]
         )
-        for task in ("terrain", "height", "top", "bottom", "color_count"):
+        for task in TASK_CLASSES:
             if not any(key.startswith(f"test/{task}/") for key in row):
                 continue
             values = []
@@ -146,6 +147,15 @@ def compare_runs(paths: list[Path], output: Path) -> list[dict[str, Any]]:
                 mean = row.get(key + "/mean")
                 values.append("—" if mean is None else f"{mean:.5g} ± {row[key + '/std']:.3g}")
             lines.append(f"| {task} | " + " | ".join(values) + " |")
+        for task, metric in (
+            ("route_distance", "reachable_mae"),
+            ("route_distance", "unreachable_recall"),
+            ("route_first", "height_ge_2/accuracy"),
+        ):
+            key = f"test/{task}/{metric}"
+            mean = row.get(key + "/mean")
+            if mean is not None:
+                lines.append(f"{task}/{metric}: {mean:.5g} ± {row[key + '/std']:.3g}")
         lines.extend(
             [
                 "",

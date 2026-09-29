@@ -1,0 +1,35 @@
+[training]
+dataset = "contests/ahc-072/artifacts/teacher/teacher_data.bin"
+route_labels = "contests/ahc-072/artifacts/teacher/route_labels.bin"
+artifact_dir = "contests/ahc-072/artifacts/encoder_supervised"
+learning_mode = "direct"
+feature_stage = "spatial"
+head = "linear"
+tasks = ["terrain", "height", "top", "bottom", "color_count", "route_distance", "route_first"]
+epochs = 8
+max_train_steps = 4000
+batch_size = 256
+seed = 0
+split_seed = 0
+holdout_fraction = 0.1
+optimizer = "modula"
+lr = 0.3
+validation_interval_steps = 1000
+
+[model]
+channels = 64
+blocks = 2
+sequence_blocks = 2
+pooling = "mean+max"
+top_passthrough = true
+bottom_passthrough = false
+height_input = true
+occupied_input = true
+context = "none"
+attention_blocks = 2
+attention_heads = 4
+
+[wandb]
+enabled = false
+project = "ahcrl-meta-ahc072"
+tags = ["ahc072", "encoder-supervised", "encoder-routing", "routing-4k"]

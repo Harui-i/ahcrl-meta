@@ -23,10 +23,13 @@ from ahcrl.nn.modula import (
 )
 
 from .encoder import MAX_BOARD_SIZE, MAX_COLORS
-from .model import _BoardEncoder
+from .model import _BoardEncoder, _TowerAttentionStack
+from .route_labels import ROUTE_CLASSES, RouteLabels
 from .teacher_data import EPISODE_HEADER_BYTES, SAMPLE_BYTES, TeacherDataset, _split_episodes
 
 TASK_CLASSES = {"terrain": 14, "height": 9, "top": 12, "bottom": 12, "color_count": 9}
+CLASSIFICATION_TASKS = tuple(TASK_CLASSES)
+TASK_CLASSES.update({"route_distance": ROUTE_CLASSES, "route_first": 32})
 IGNORE = -100
 ENCODER_FORMAT = "ahc072_encoder_supervised_v1"
 ENCODER_KEYS = (
@@ -38,29 +41,48 @@ ENCODER_KEYS = (
     "model_height_input",
     "model_occupied_input",
     "model_sequence_blocks",
+    "model_context",
+    "model_attention_blocks",
+    "model_attention_heads",
 )
 
 
 class EncoderDataset(Dataset[dict[str, torch.Tensor]]):
     """Reuse teacher snapshots and expose N/K independently of policy actions."""
 
-    def __init__(self, data: TeacherDataset) -> None:
+    def __init__(
+        self,
+        data: TeacherDataset,
+        routes: RouteLabels | None = None,
+        seeds: list[int] | None = None,
+    ) -> None:
         self.data = data
+        self.routes = routes
+        self.selected = routes.select(data, seeds or []) if routes is not None else None
 
     def __len__(self) -> int:
-        return len(self.data)
+        return len(self.selected) if self.selected is not None else len(self.data)
 
     def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
+        record = None
+        if self.routes is not None and self.selected is not None:
+            record = self.routes.records[self.selected[index]]
+            index = int(record["index"])
         episode, _ = self.data.locate(index)
         floor, nests, stacks, _ = self.data[index]
         n, k = self.data.dimensions[episode]
-        return {
+        result = {
             "floor": floor,
             "nests": nests,
             "stacks": stacks,
             "n": torch.tensor(n),
             "k": torch.tensor(k),
         }
+        if record is not None:
+            distance = torch.from_numpy(record["distance"].astype(np.int64))
+            result["route_distance"] = distance.masked_fill(distance.eq(65535), IGNORE)
+            result["route_first_bits"] = torch.from_numpy(record["first"].astype(np.int64))
+        return result
 
 
 def build_targets(batch: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -79,13 +101,20 @@ def build_targets(batch: Mapping[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     count_mask = valid_floor[:, :, :, None] & (
         colors[None, None, None, :] <= k[:, None, None, None]
     )
-    return {
+    result = {
         "terrain": terrain.masked_fill(~inside, IGNORE).flatten(1),
         "height": heights.masked_fill(~valid_floor, IGNORE).flatten(1),
         "top": top.masked_fill(~occupied, IGNORE).flatten(1),
         "bottom": (stacks[:, 0] - 1).masked_fill(~occupied, IGNORE).flatten(1),
         "color_count": counts.masked_fill(~count_mask, IGNORE).flatten(1, 2),
     }
+    if "route_distance" in batch:
+        result["route_distance"] = batch["route_distance"].long()
+        bits = batch["route_first_bits"].long()
+        shifts = torch.arange(32, device=bits.device)
+        first = ((bits[..., None] >> shifts) & 1).long()
+        result["route_first"] = first.masked_fill(bits.eq(0)[..., None], IGNORE)
+    return result
 
 
 def split_seeds(data: TeacherDataset, fraction: float, seed: int) -> dict[str, list[int]]:
@@ -180,6 +209,31 @@ def check_probe_split(
     }
 
 
+class _AttentionBoardEncoder(_BoardEncoder):
+    """Global attention after CNN features; shares Modula-aware PPO attention blocks."""
+
+    def __init__(self, *args, attention_blocks: int, attention_heads: int, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.context = _TowerAttentionStack(args[0], attention_blocks, attention_heads)
+
+    def forward_features(self, floor, nests, stacks, *, stage="spatial", action_mask=None):
+        features, heights, valid = super().forward_features(
+            floor, nests, stacks, stage=stage, action_mask=action_mask
+        )
+        if stage == "spatial":
+            features = self.context(features, valid.flatten(1).bool())
+        return features, heights, valid
+
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        return ModulaGraphNode(
+            "sequence",
+            (
+                super().modula_node(prefix),
+                module_to_modula_graph(self.context, f"{prefix}.context" if prefix else "context"),
+            ),
+        )
+
+
 class EncoderNetwork(nn.Module):
     """One readout stage with independent linear or MLP task heads."""
 
@@ -192,7 +246,19 @@ class EncoderNetwork(nn.Module):
             self.tasks = tuple(task for task in self.tasks if task != "terrain")
         if not self.tasks:
             raise ValueError("no supported tasks at the selected feature stage")
-        self.encoder = _BoardEncoder(
+        attention = config.get("model_context", "none") == "attention"
+        if attention and self.stage != "spatial":
+            raise ValueError("attention context requires spatial feature stage")
+        encoder_type = _AttentionBoardEncoder if attention else _BoardEncoder
+        extra = (
+            {
+                "attention_blocks": int(config["model_attention_blocks"]),
+                "attention_heads": int(config["model_attention_heads"]),
+            }
+            if attention
+            else {}
+        )
+        self.encoder = encoder_type(
             int(config["model_channels"]),
             int(config["model_blocks"]),
             pooling=str(config["model_pooling"]),
@@ -201,6 +267,7 @@ class EncoderNetwork(nn.Module):
             height_input=bool(config["model_height_input"]),
             occupied_input=bool(config["model_occupied_input"]),
             sequence_blocks=int(config["model_sequence_blocks"]),
+            **extra,
         )
         checkpoint = config.get("encoder_checkpoint")
         if self.frozen:
@@ -253,6 +320,9 @@ class EncoderNetwork(nn.Module):
                 "model_height_input": True,
                 "model_occupied_input": True,
                 "model_sequence_blocks": 2,
+                "model_context": "none",
+                "model_attention_blocks": 2,
+                "model_attention_heads": 4,
             }
             if expected != {key: config[key] for key in ENCODER_KEYS}:
                 raise ValueError("checkpoint encoder configuration mismatch")
@@ -305,6 +375,19 @@ def task_losses(
     means = []
     for task, logits in outputs.items():
         labels = targets[task]
+        if task == "route_first":
+            valid = labels[..., 0].ne(IGNORE)
+            allowed = labels.eq(1)
+            # Ignore empty/no-route cells without ever evaluating logsumexp(-inf,...).
+            safe = allowed | ~valid[..., None]
+            loss = (
+                torch.logsumexp(logits, dim=-1)
+                - torch.logsumexp(logits.masked_fill(~safe, -torch.inf), dim=-1)
+            ).masked_fill(~valid, 0)
+            elements[task] = loss
+            if bool(valid.any().item()):
+                means.append(loss.sum() / valid.sum())
+            continue
         loss = nn.functional.cross_entropy(
             logits.reshape(-1, TASK_CLASSES[task]),
             labels.reshape(-1),
@@ -331,15 +414,20 @@ class FeatureMetrics:
         self.confusion = {
             task: np.zeros((classes, classes), dtype=np.int64)
             for task in tasks
+            if task != "route_first"
             for classes in [TASK_CLASSES[task]]
         }
         self.by_height = {
             task: np.zeros((9, classes, classes), dtype=np.int64)
             for task in tasks
+            if task != "route_first"
             for classes in [TASK_CLASSES[task]]
         }
         self.by_color = np.zeros((12, 9, 9), dtype=np.int64)
         self.loss_sums = dict.fromkeys(tasks, 0.0)
+        self.first_counts = np.zeros(
+            (9, 4), dtype=np.int64
+        )  # count, correct, ambiguous, direction correct
 
     def update(self, outputs, targets, elements, stacks: torch.Tensor) -> None:
         heights = stacks.ne(0).sum(dim=1).flatten(1).cpu().numpy()
@@ -347,6 +435,23 @@ class FeatureMetrics:
             labels = targets[task].detach().cpu().numpy()
             predictions = outputs[task].detach().argmax(dim=-1).cpu().numpy()
             mask = labels != IGNORE
+            if task == "route_first":
+                valid = mask[..., 0]
+                correct = np.take_along_axis(labels, predictions[..., None], axis=-1)[..., 0] == 1
+                ambiguous = (labels == 1).sum(axis=-1) > 1
+                directions = labels == 1
+                directions = directions.reshape(*predictions.shape, 4, 8).any(axis=-1)
+                direction_correct = np.take_along_axis(
+                    directions, (predictions // 8)[..., None], axis=-1
+                )[..., 0]
+                for i, values in enumerate(
+                    (np.ones_like(correct), correct, ambiguous, direction_correct)
+                ):
+                    self.first_counts[:, i] += np.bincount(
+                        heights[valid], weights=values[valid], minlength=9
+                    ).astype(np.int64)
+                self.loss_sums[task] += float(elements[task].detach().sum().item())
+                continue
             c = TASK_CLASSES[task]
             codes = c * labels[mask] + predictions[mask]
             self.confusion[task] += np.bincount(codes, minlength=c * c).reshape(c, c)
@@ -386,6 +491,27 @@ class FeatureMetrics:
         result: dict[str, Any] = {}
         losses = []
         for task in self.tasks:
+            if task == "route_first":
+
+                def summarize_first(counts):
+                    count, correct, ambiguous, direction_correct = (int(value) for value in counts)
+                    return {
+                        "count": count,
+                        "accuracy": correct / count if count else None,
+                        "multiple_optimal_fraction": ambiguous / count if count else None,
+                        "direction_accuracy": direction_correct / count if count else None,
+                    }
+
+                metrics = summarize_first(self.first_counts.sum(axis=0))
+                metrics["loss"] = (
+                    self.loss_sums[task] / metrics["count"] if metrics["count"] else None
+                )
+                metrics["by_height"] = [summarize_first(row) for row in self.first_counts]
+                metrics["height_ge_2"] = summarize_first(self.first_counts[2:].sum(axis=0))
+                if metrics["loss"] is not None:
+                    losses.append(metrics["loss"])
+                result[task] = metrics
+                continue
             metrics = self.summarize_matrix(self.confusion[task])
             metrics["loss"] = self.loss_sums[task] / metrics["count"] if metrics["count"] else None
             if metrics["loss"] is not None:
@@ -393,13 +519,30 @@ class FeatureMetrics:
             metrics["by_height"] = [
                 self.summarize_matrix(matrix) for matrix in self.by_height[task]
             ]
-            if task in {"top", "bottom"}:
+            if task in {"top", "bottom", "route_distance"}:
                 metrics["height_ge_2"] = self.summarize_matrix(self.by_height[task][2:].sum(axis=0))
             if task == "color_count":
                 positive = self.confusion[task].copy()
                 positive[0] = 0
                 metrics["positive"] = self.summarize_matrix(positive)
                 metrics["by_color"] = [self.summarize_matrix(matrix) for matrix in self.by_color]
+            if task == "route_distance":
+                matrix = self.confusion[task]
+                reachable = int(matrix[:400].sum())
+                metrics["reachable_mae"] = (
+                    float(
+                        (
+                            matrix[:400] * np.abs(np.arange(400)[:, None] - np.arange(401)[None, :])
+                        ).sum()
+                        / reachable
+                    )
+                    if reachable
+                    else None
+                )
+                metrics["unreachable_count"] = int(matrix[400].sum())
+                metrics["unreachable_recall"] = metrics["class_recall"][400]
+                for item in [metrics, metrics["height_ge_2"], *metrics["by_height"]]:
+                    item.pop("confusion_matrix", None)
             result[task] = metrics
         result["loss"] = float(np.mean(losses)) if losses else None
         return result

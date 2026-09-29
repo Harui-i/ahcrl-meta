@@ -192,3 +192,41 @@ uv run python3 -m ahcrl.contests.ahc072.compare_encoder_runs \
 計測環境が共通のrunに同じcohortを割り当て、その中でEncoder構成を比較する。
 同じ構成を複数seedで学習した結果は平均・標本標準偏差・件数で集計する。
 比較の際は`split_seed`を固定し、`seed`だけ変える。
+
+### 最短帰巣ルートのEncoder診断
+
+既存5分類に `route_distance` と `route_first` を追加できる。
+「現在の最上スライム1匹だけを動かし、他のスライムは動かさない」条件で、
+帰巣までの最小操作数をRustのBFSで計算する。壁、踏み台、初手の塔の高さ、
+着地前の高さ8制限を考慮する。巣上の出発点で起こる自動帰巣は、その出発点に
+再訪しない最短経路の距離を変えない。全スライムを動かす全体最適手数ではない。
+
+- `route_distance`: 塔のマスだけで0〜399操作を分類。400は到達不能。
+  exact accuracy、到達可能サンプルのMAE（誤って到達不能を出した場合は400として計算）、
+  距離別recall、高さ別精度を記録する。
+- `route_first`: 最上1匹を動かす32候補（U/D/L/R × 飛距離1〜8）のうち、
+  最短手数を達成する全初手を正解とする。
+  Lossは `-log(sum(P(action) for action in optimal_actions))`。
+  空マス、帰巣済み、到達不能は除外し、選択が正解集合に入る率と、方向だけの正解率を評価する。
+  到達不能は距離タスクで学習する。教師が選んだ単一actionへの模倣ではない。
+
+```bash
+cargo build --release --manifest-path contests/ahc-072/rl-tools/Cargo.toml \
+  --bin generate_route_labels
+uv run python3 -m ahcrl.contests.ahc072.route_labels \
+  --dataset contests/ahc-072/artifacts/teacher/teacher_data.bin \
+  --output contests/ahc-072/artifacts/teacher/route_labels.bin \
+  --samples-per-episode 64 --threads 8
+uv run python3 -m ahcrl.contests.ahc072.train_encoder_supervised \
+  --config contests/ahc-072/configs/encoder_routing.toml
+```
+
+各episodeから先頭・末尾を含む最大64盤面を均等抽出し、元データのindexと探索ラベルを
+mmap可能なsidecarに保存する。既存タスクも同じ抽出盤面を使い、seed単位の90/5/5分割は維持する。
+8 epochを上限に **4,000 optimizer step** で停止する。抽出データを複数周するため、
+全盤面を使った従来の1 epoch比較とは別cohortとして扱う。
+
+`encoder_routing_attention.toml` はCNNの後に全床マスの非因果attentionを2段追加する。
+PPOのModula対応attentionブロックを再利用し、独立タスクheadは並列に質量分配する。
+CNNだけの構成に比べてパラメータ数と計算量が増えるため、精度だけでなく速度も比較する。
+これらはEncoderの直接教師あり学習であり、PPOの方策性能を検証する実験ではない。

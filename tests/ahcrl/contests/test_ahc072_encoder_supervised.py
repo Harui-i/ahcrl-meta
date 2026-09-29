@@ -427,3 +427,150 @@ def test_saved_encoder_can_be_probed_and_runs_aggregate_across_learning_seeds(tm
     assert rows[0]["runs"] == 2
     assert rows[0]["test/loss/n"] == 2
     assert rows[0]["test/loss/std"] == pytest.approx(2**-0.5)
+
+
+def test_routing_targets_allow_all_optimal_actions_and_ignore_no_route():
+    value = batch()
+    value["route_distance"] = torch.full((1, 400), IGNORE)
+    value["route_distance"][0, 85] = 2
+    value["route_distance"][0, 126] = 400
+    value["route_first_bits"] = torch.zeros((1, 400), dtype=torch.long)
+    value["route_first_bits"][0, 85] = (1 << 8) | (1 << 24)
+    targets = build_targets(value)
+    assert targets["route_first"][0, 85].sum() == 2
+    assert targets["route_first"][0, 126].eq(IGNORE).all()
+    logits = torch.zeros((1, 400, 32), requires_grad=True)
+    loss, elements = task_losses({"route_first": logits}, targets)
+    assert loss.item() == pytest.approx(np.log(16))
+    loss.backward()
+    assert logits.grad is not None
+    assert torch.isfinite(logits.grad).all()
+    assert logits.grad[0, 85, 8] < 0 and logits.grad[0, 85, 24] < 0
+    assert logits.grad[0, 126].eq(0).all()
+    with torch.no_grad():
+        logits[0, 85, 24] = 3
+    metrics = FeatureMetrics(("route_first",))
+    metrics.update({"route_first": logits}, targets, elements, value["stacks"])
+    result = metrics.result()["route_first"]
+    assert result["count"] == 1 and result["accuracy"] == 1
+    assert result["multiple_optimal_fraction"] == 1
+
+
+def test_routing_distance_metrics_separate_unreachable():
+    value = batch()
+    labels = torch.full((1, 400), IGNORE)
+    labels[0, 85] = 2
+    labels[0, 126] = 400
+    logits = torch.zeros((1, 400, 401))
+    logits[0, 85, 3] = 10
+    logits[0, 126, 400] = 10
+    targets = {"route_distance": labels}
+    _, elements = task_losses({"route_distance": logits}, targets)
+    metrics = FeatureMetrics(("route_distance",))
+    metrics.update({"route_distance": logits}, targets, elements, value["stacks"])
+    result = metrics.result()["route_distance"]
+    assert result["accuracy"] == 0.5
+    assert result["reachable_mae"] == 1
+    assert result["unreachable_recall"] == 1
+    assert "confusion_matrix" not in result
+
+
+def test_routing_cache_split_and_dataset_alignment(tmp_path):
+    from ahcrl.contests.ahc072.route_labels import ROUTE_DTYPE, ROUTE_MAGIC, RouteLabels
+
+    write_dataset(tmp_path / "data.bin")
+    records = np.zeros(6, dtype=ROUTE_DTYPE)
+    records["index"] = np.arange(6)
+    records["distance"] = 65535
+    records["distance"][:, 85] = 2
+    records["first"][:, 85] = 1 << 24
+    path = tmp_path / "routes.bin"
+    path.write_bytes(ROUTE_MAGIC + struct.pack("<Q", 6) + records.tobytes())
+    path.with_suffix(".json").write_text(json.dumps({"samples": 6}))
+    data = TeacherDataset(tmp_path / "data.bin")
+    routes = RouteLabels(path)
+    try:
+        dataset = EncoderDataset(data, routes, [2, 4])
+        assert len(dataset) == 2
+        assert routes.select(data, [2, 4]).tolist() == [1, 3]
+        assert dataset[0]["route_distance"][85] == 2
+        assert dataset[0]["route_distance"][86] == IGNORE
+        assert dataset[0]["route_first_bits"][85] == 1 << 24
+    finally:
+        routes.close()
+        data.close()
+
+
+def test_attention_routing_network_has_complete_modula_graph(tmp_path):
+    values = config(
+        tmp_path,
+        model_context="attention",
+        model_attention_heads=2,
+        tasks=["terrain", "route_distance", "route_first"],
+    )
+    model = EncoderNetwork(values)
+    specs = build_modula_parameter_specs(model)
+    assert {s.name for s in specs} == {n for n, p in model.named_parameters() if p.requires_grad}
+    assert any("encoder.context" in s.name for s in specs)
+    value = batch()
+    outputs = model(value["floor"], value["nests"], value["stacks"])
+    assert outputs["route_distance"].shape == (1, 400, 401)
+    assert outputs["route_first"].shape == (1, 400, 32)
+    assert torch.isfinite(outputs["route_distance"]).all()
+
+
+def test_routing_tasks_require_cache(tmp_path):
+    with pytest.raises(ValueError, match="routing tasks require"):
+        parse_args(["--tasks", "route_distance", "route_first"])
+
+
+def test_attention_routing_training_roundtrip(tmp_path):
+    from ahcrl.contests.ahc072.encoder_supervised import dataset_info
+    from ahcrl.contests.ahc072.route_labels import ROUTE_DTYPE, ROUTE_MAGIC
+
+    path = tmp_path / "data.bin"
+    write_dataset(path)
+    data = TeacherDataset(path)
+    try:
+        info = dataset_info(data, path)
+    finally:
+        data.close()
+    records = np.zeros(6, dtype=ROUTE_DTYPE)
+    records["index"] = np.arange(6)
+    records["distance"] = 65535
+    records["distance"][:, 85] = 2
+    records["first"][:, 85] = (1 << 8) | (1 << 24)
+    routes = tmp_path / "routes.bin"
+    routes.write_bytes(ROUTE_MAGIC + struct.pack("<Q", 6) + records.tobytes())
+    routes.with_suffix(".json").write_text(
+        json.dumps(
+            {
+                "samples": 6,
+                "dataset_fingerprint": info["fingerprint"],
+                "dataset_bytes": info["bytes"],
+            }
+        )
+    )
+    values = config(
+        tmp_path,
+        route_labels=routes,
+        model_context="attention",
+        model_attention_heads=2,
+        optimizer="modula",
+        lr=0.3,
+        tasks=[
+            "terrain",
+            "height",
+            "top",
+            "bottom",
+            "color_count",
+            "route_distance",
+            "route_first",
+        ],
+    )
+    run_dir = run(values)
+    summary = json.loads((run_dir / "summary.json").read_text())
+    assert summary["performance"]["train_samples"] == 2
+    assert summary["test"]["route_distance"]["count"] == len(summary["split"]["test"])
+    assert summary["test"]["route_first"]["count"] == len(summary["split"]["test"])
+    assert np.isfinite(summary["test"]["loss"])
