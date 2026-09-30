@@ -63,6 +63,23 @@ W&B に記録する。評価結果と可視化用入出力は run の `evaluatio
 `evaluations/step_<step>/` に保存される。[evaluation] セクションで seed 数や操作上限を変更できる。
 既存PPOの初期方策に使う場合は、`model.channels` と `model.blocks` を揃えて実行する。
 
+学習済みPPO方策の行動を模倣する場合は、チェックポイントで環境を実行して、各操作直前の盤面と選択 action を保存する。
+データ形式は貪欲教師と共通なので、生成後は既存の `train_supervised` を使える。
+既定の温度はcheckpointの `eval_temperature` を使い、温度0ならargmaxで行動する。
+1例あたり約3.2KBのため、5M stepsのデータ本体は約16GBになる。
+
+```bash
+uv run python3 -m ahcrl.contests.ahc072.collect_policy_data \
+  --checkpoint contests/ahc-072/artifacts/ppo/run_20260930_144226/checkpoint_latest.pt \
+  --steps 5000000 \
+  --num-envs 4096 --device cuda \
+  --output contests/ahc-072/artifacts/teacher/ppo_run_20260930_144226_5m.bin
+
+uv run python3 -m ahcrl.contests.ahc072.train_supervised \
+  --config contests/ahc-072/configs/supervised_train.toml \
+  --dataset contests/ahc-072/artifacts/teacher/ppo_run_20260930_144226_5m.bin
+```
+
 ```bash
 uv run python3 -m ahcrl.contests.ahc072.train_ppo \
   --config contests/ahc-072/configs/ppo_modula.toml \
