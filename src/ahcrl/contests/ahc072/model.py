@@ -451,6 +451,7 @@ class _Actor(nn.Module):
             ModularReadoutLinear(channels, 1, bias=False),
         )
         self.head = _ActionHead(channels, spatial_blocks)
+        self.auxiliary_heads = nn.ModuleDict()
 
     def source_logits(
         self,
@@ -523,6 +524,17 @@ class _Actor(nn.Module):
         action_mask: torch.Tensor,
         source_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        logits, _ = self.forward_with_features(floor, nests, stacks, action_mask, source_ids)
+        return logits
+
+    def forward_with_features(
+        self,
+        floor: torch.Tensor,
+        nests: torch.Tensor,
+        stacks: torch.Tensor,
+        action_mask: torch.Tensor,
+        source_ids: torch.Tensor,
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
         spatial, _, valid = self.encoder(floor, nests, stacks, action_mask)
         conditional_logits = self.head(
             spatial,
@@ -530,10 +542,7 @@ class _Actor(nn.Module):
             source_ids,
             self.board_size,
         )
-        return (
-            self._source_logits(spatial, valid),
-            conditional_logits,
-        )
+        return (self._source_logits(spatial, valid), conditional_logits), spatial
 
     def modula_node(self, prefix: str = "") -> ModulaGraphNode:
         """Both logit heads consume the shared encoder, with source IDs fixed."""
@@ -544,6 +553,22 @@ class _Actor(nn.Module):
                 for name in ("source_head", "head")
             ),
         )
+        if self.auxiliary_heads:
+            heads = ModulaGraphNode(
+                "parallel",
+                (
+                    *heads.children,
+                    *(
+                        module_to_modula_graph(
+                            head,
+                            f"{prefix}.auxiliary_heads.{name}"
+                            if prefix
+                            else f"auxiliary_heads.{name}",
+                        )
+                        for name, head in self.auxiliary_heads.items()
+                    ),
+                ),
+            )
         return ModulaGraphNode(
             "sequence",
             (
@@ -827,6 +852,7 @@ class _TowerActor(nn.Module):
             ModularReadoutLinear(channels, 1, bias=False),
         )
         self.head = _TowerActionHead(channels)
+        self.auxiliary_heads = nn.ModuleDict()
         coords = torch.stack(
             torch.meshgrid(
                 torch.arange(MAX_BOARD_SIZE), torch.arange(MAX_BOARD_SIZE), indexing="ij"
@@ -965,13 +991,29 @@ class _TowerActor(nn.Module):
         action_mask: torch.Tensor,
         source_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        logits, _ = self.forward_with_features(floor, nests, stacks, action_mask, source_ids)
+        return logits
+
+    def forward_with_features(
+        self,
+        floor: torch.Tensor,
+        nests: torch.Tensor,
+        stacks: torch.Tensor,
+        action_mask: torch.Tensor,
+        source_ids: torch.Tensor,
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
         cells, nest_tokens, global_token, nest_ids, top_colors = self._context(
             floor, nests, stacks, action_mask
         )
         heights = stacks.reshape(stacks.shape[0], MAX_STACK_HEIGHT, BOARD_AREA).ne(0).sum(1)
-        return self._source_logits(cells, global_token), self.head(
-            cells, nest_tokens, nest_ids, top_colors, heights, source_ids
+        logits = (
+            self._source_logits(cells, global_token),
+            self.head(cells, nest_tokens, nest_ids, top_colors, heights, source_ids),
         )
+        features = cells.transpose(1, 2).reshape(
+            cells.shape[0], cells.shape[-1], MAX_BOARD_SIZE, MAX_BOARD_SIZE
+        )
+        return logits, features
 
     def modula_node(self, prefix: str = "") -> ModulaGraphNode:
         """Share encoder/context parameters before the two parallel logit heads."""
@@ -987,7 +1029,20 @@ class _TowerActor(nn.Module):
         # the retained cells and the nest/global tokens, without duplicating the
         # shared encoder or token parameters.
         context = ModulaGraphNode("parallel", (ModulaGraphNode("bond"), token_path))
-        heads = ModulaGraphNode("parallel", (node("source_head"), node("head")))
+        heads = ModulaGraphNode(
+            "parallel",
+            (
+                node("source_head"),
+                node("head"),
+                *(
+                    module_to_modula_graph(
+                        head,
+                        f"{prefix}.auxiliary_heads.{name}" if prefix else f"auxiliary_heads.{name}",
+                    )
+                    for name, head in self.auxiliary_heads.items()
+                ),
+            ),
+        )
         return ModulaGraphNode(
             "sequence",
             (node("encoder"), context, heads),

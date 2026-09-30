@@ -10,9 +10,13 @@ from typing import Any
 
 import torch
 from torch import nn
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 
-from ahcrl.nn.modula import module_to_modula_graph, validate_modula_graph
+from ahcrl.nn.modula import (
+    ModularReadoutLinear,
+    module_to_modula_graph,
+    validate_modula_graph,
+)
 from ahcrl.training import (
     FP32MasterWeights,
     HybridModularOptimizer,
@@ -28,7 +32,7 @@ from ahcrl.training import (
     write_config,
 )
 
-from .encoder import ACTIONS_PER_SOURCE, MAX_BOARD_SIZE, MAX_STACK_HEIGHT
+from .encoder import ACTIONS_PER_SOURCE, MAX_BOARD_SIZE, MAX_COLORS, MAX_STACK_HEIGHT
 from .model import CNN_ARCHITECTURE, TOWER_ATTENTION_ARCHITECTURE, PPOModel
 from .teacher_data import MAGIC as MAGIC
 from .teacher_data import TeacherDataset as TeacherDataset
@@ -36,6 +40,9 @@ from .teacher_data import _split_episodes as _split_episodes
 
 ROOT = Path(__file__).resolve().parents[4]
 BOARD_AREA = MAX_BOARD_SIZE * MAX_BOARD_SIZE
+TASK_CLASSES = {"terrain": 14, "height": 9, "top": 12, "bottom": 12, "color_count": 9}
+CLASSIFICATION_TASKS = tuple(TASK_CLASSES)
+IGNORE = -100
 DEFAULT_CONFIG: dict[str, Any] = {
     "dataset": ROOT / "contests/ahc-072/artifacts/teacher/teacher_data.bin",
     "artifact_dir": ROOT / "contests/ahc-072/artifacts/supervised",
@@ -68,6 +75,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "modula_initialize": True,
     "modula_project": False,
     "max_grad_norm": 0.5,
+    "auxiliary_tasks": list(CLASSIFICATION_TASKS),
+    "auxiliary_loss_weight": 1.0,
     "model_channels": 64,
     "model_blocks": 2,
     "model_architecture": CNN_ARCHITECTURE,
@@ -148,6 +157,7 @@ class PolicyNetwork(nn.Module):
         architecture: str = CNN_ARCHITECTURE,
         attention_blocks: int = 2,
         attention_heads: int = 4,
+        auxiliary_tasks: tuple[str, ...] = CLASSIFICATION_TASKS,
     ) -> None:
         super().__init__()
         self.policy = PPOModel(
@@ -157,17 +167,91 @@ class PolicyNetwork(nn.Module):
             attention_blocks=attention_blocks,
             attention_heads=attention_heads,
         ).policy
+        self.auxiliary_tasks = auxiliary_tasks
+        self.policy.auxiliary_heads = nn.ModuleDict(
+            {
+                task: ModularReadoutLinear(
+                    channels, TASK_CLASSES[task] * (MAX_COLORS if task == "color_count" else 1)
+                )
+                for task in auxiliary_tasks
+            }
+        )
         validate_modula_graph(self.modula_graph())
 
     def modula_graph(self):
         return module_to_modula_graph(self.policy, "policy")
 
     def forward(self, floor, nests, stacks, mask, sources):
-        return self.policy(floor, nests, stacks, mask, sources)
+        logits, features = self.policy.forward_with_features(floor, nests, stacks, mask, sources)
+        cells = features.flatten(2).transpose(1, 2)
+        outputs = {task: self.policy.auxiliary_heads[task](cells) for task in self.auxiliary_tasks}
+        if "color_count" in outputs:
+            outputs["color_count"] = outputs["color_count"].reshape(
+                *cells.shape[:2], MAX_COLORS, TASK_CLASSES["color_count"]
+            )
+        return logits, outputs
 
 
-def _loss_and_accuracy(model: PolicyNetwork, batch, device: torch.device):
-    floor, nests, stacks, actions = (value.to(device) for value in batch)
+class PolicyDataset(Dataset[tuple[torch.Tensor, ...]]):
+    """Add episode dimensions needed to mask padded cells and absent colors."""
+
+    def __init__(self, data: TeacherDataset) -> None:
+        self.data = data
+
+    def __len__(self) -> int:
+        return len(self.data)
+
+    def __getitem__(self, index: int) -> tuple[torch.Tensor, ...]:
+        episode, _ = self.data.locate(index)
+        n, k = self.data.dimensions[episode]
+        return (*self.data[index], torch.tensor(n), torch.tensor(k))
+
+
+def _build_auxiliary_targets(batch) -> dict[str, torch.Tensor]:
+    floor, nests, stacks, _actions, n, k = batch
+    floor, nests, stacks = floor.long(), nests.long(), stacks.long()
+    coords = torch.arange(MAX_BOARD_SIZE, device=floor.device)
+    inside = (coords[None, :, None] < n[:, None, None]) & (coords[None, None, :] < n[:, None, None])
+    valid_floor = inside & floor.bool()
+    heights = stacks.ne(0).sum(dim=1)
+    occupied = valid_floor & heights.gt(0)
+    terrain = torch.where(floor.bool(), torch.where(nests.gt(0), nests + 1, 1), 0)
+    top = stacks.gather(1, (heights - 1).clamp_min(0)[:, None]).squeeze(1) - 1
+    colors = torch.arange(1, MAX_COLORS + 1, device=floor.device)
+    counts = stacks[..., None].eq(colors).sum(dim=1)
+    count_mask = valid_floor[..., None] & (colors[None, None, None, :] <= k[:, None, None, None])
+    return {
+        "terrain": terrain.masked_fill(~inside, IGNORE).flatten(1),
+        "height": heights.masked_fill(~valid_floor, IGNORE).flatten(1),
+        "top": top.masked_fill(~occupied, IGNORE).flatten(1),
+        "bottom": (stacks[:, 0] - 1).masked_fill(~occupied, IGNORE).flatten(1),
+        "color_count": counts.masked_fill(~count_mask, IGNORE).flatten(1, 2),
+    }
+
+
+def _auxiliary_task_losses(outputs, targets) -> dict[str, torch.Tensor]:
+    losses = {}
+    for task, logits in outputs.items():
+        labels = targets[task]
+        loss = nn.functional.cross_entropy(
+            logits.reshape(-1, TASK_CLASSES[task]),
+            labels.reshape(-1),
+            ignore_index=IGNORE,
+            reduction="none",
+        ).reshape_as(labels)
+        valid = labels.ne(IGNORE)
+        if bool(valid.any().item()):
+            losses[task] = loss.sum() / valid.sum()
+    return losses
+
+
+def _loss_and_accuracy(
+    model: PolicyNetwork,
+    batch,
+    device: torch.device,
+    auxiliary_loss_weight: float = 1.0,
+):
+    floor, nests, stacks, actions, n, k = (value.to(device) for value in batch)
     mask = _action_mask(floor, stacks)
     if not bool(mask.gather(1, actions[:, None]).all().item()):
         raise ValueError("teacher dataset contains an illegal action")
@@ -177,7 +261,7 @@ def _loss_and_accuracy(model: PolicyNetwork, batch, device: torch.device):
     selected_mask = mask.reshape(-1, BOARD_AREA, ACTIONS_PER_SOURCE)[
         torch.arange(actions.shape[0], device=device), sources
     ]
-    source_logits, local_logits = model(floor, nests, stacks, mask, sources)
+    (source_logits, local_logits), auxiliary_outputs = model(floor, nests, stacks, mask, sources)
     source_logits = source_logits.float().masked_fill(~source_mask, -1e9)
     local_logits = local_logits.float().masked_fill(~selected_mask, -1e9)
     source_loss = nn.functional.cross_entropy(source_logits, sources)
@@ -189,7 +273,24 @@ def _loss_and_accuracy(model: PolicyNetwork, batch, device: torch.device):
         .float()
         .mean()
     )
-    return source_loss + local_loss, source_correct, local_correct, joint_correct
+    imitation_loss = source_loss + local_loss
+    task_losses = _auxiliary_task_losses(
+        auxiliary_outputs,
+        _build_auxiliary_targets((floor, nests, stacks, actions, n, k)),
+    )
+    auxiliary_loss = (
+        torch.stack(tuple(task_losses.values())).mean()
+        if task_losses
+        else imitation_loss.new_zeros(())
+    )
+    metrics = {"imitation_loss": imitation_loss, "auxiliary_loss": auxiliary_loss, **task_losses}
+    return (
+        imitation_loss + auxiliary_loss_weight * auxiliary_loss,
+        source_correct,
+        local_correct,
+        joint_correct,
+        metrics,
+    )
 
 
 def load_policy_checkpoint(
@@ -207,6 +308,7 @@ def load_policy_checkpoint(
     if not isinstance(payload, dict) or payload.get("format") not in {
         "ahc072_supervised_policy_v1",
         "ahc072_supervised_policy_v2",
+        "ahc072_supervised_policy_v3",
     }:
         raise ValueError(f"unsupported supervised policy checkpoint: {path}")
     if (
@@ -219,7 +321,7 @@ def load_policy_checkpoint(
         raise ValueError(
             "supervised checkpoint model architecture does not match PPO configuration"
         )
-    if payload["format"] == "ahc072_supervised_policy_v2" and (
+    if payload["format"] in {"ahc072_supervised_policy_v2", "ahc072_supervised_policy_v3"} and (
         payload.get("model_attention_blocks") != model_attention_blocks
         or payload.get("model_attention_heads") != model_attention_heads
     ):
@@ -284,6 +386,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ):
         if not isinstance(config[key], int) or config[key] <= 0:
             raise ValueError(f"{key} must be positive")
+    tasks = config["auxiliary_tasks"]
+    if (
+        not isinstance(tasks, list)
+        or len(set(tasks)) != len(tasks)
+        or set(tasks) - TASK_CLASSES.keys()
+    ):
+        raise ValueError("auxiliary_tasks must contain distinct supported task names")
+    if not math.isfinite(config["auxiliary_loss_weight"]) or config["auxiliary_loss_weight"] < 0:
+        raise ValueError("auxiliary_loss_weight must be nonnegative and finite")
     if not 0 < config["validation_fraction"] < 1:
         raise ValueError("validation_fraction must be between 0 and 1")
     if config["num_workers"] < 0:
@@ -322,10 +433,13 @@ def main() -> None:
             if len(train_data) == 0 or len(valid_data) == 0:
                 raise ValueError("both training and validation need teacher actions")
             train_loader = DataLoader(
-                train_data, batch_size=args.batch_size, shuffle=True, num_workers=args.num_workers
+                PolicyDataset(train_data),
+                batch_size=args.batch_size,
+                shuffle=True,
+                num_workers=args.num_workers,
             )
             valid_loader = DataLoader(
-                valid_data, batch_size=args.batch_size, num_workers=args.num_workers
+                PolicyDataset(valid_data), batch_size=args.batch_size, num_workers=args.num_workers
             )
             device = torch.device(
                 "cuda"
@@ -341,6 +455,7 @@ def main() -> None:
                 architecture=args.model_architecture,
                 attention_blocks=args.model_attention_blocks,
                 attention_heads=args.model_attention_heads,
+                auxiliary_tasks=tuple(args.auxiliary_tasks),
             ).to(device)
             master = FP32MasterWeights(model)
             optimizer: OptimizerLike = build_optimizer(
@@ -375,9 +490,13 @@ def main() -> None:
                         model.train()
                         # The optimizer owns separate FP32 master weights.
                         model.zero_grad(set_to_none=True)
-                        loss, source_accuracy, local_accuracy, joint_accuracy = _loss_and_accuracy(
-                            model, batch, device
-                        )
+                        (
+                            loss,
+                            source_accuracy,
+                            local_accuracy,
+                            joint_accuracy,
+                            loss_metrics,
+                        ) = _loss_and_accuracy(model, batch, device, args.auxiliary_loss_weight)
                         optimizer.zero_grad(set_to_none=True)
                         loss.backward()
                         master.copy_gradients_from_model()
@@ -404,6 +523,12 @@ def main() -> None:
                             "train/grad_norm": grad_norm,
                             "timing/elapsed_seconds": time.time() - started,
                         }
+                        metrics.update(
+                            {
+                                f"train/{key}": float(value.item())
+                                for key, value in loss_metrics.items()
+                            }
+                        )
                         if validate:
                             model.eval()
                             total, source_total, local_total, joint_total, count = (
@@ -413,16 +538,28 @@ def main() -> None:
                                 0.0,
                                 0,
                             )
+                            validation_loss_totals: dict[str, float] = {}
                             with torch.inference_mode():
                                 for valid_batch in valid_loader:
-                                    valid_loss, valid_source, valid_local, valid_joint = (
-                                        _loss_and_accuracy(model, valid_batch, device)
+                                    (
+                                        valid_loss,
+                                        valid_source,
+                                        valid_local,
+                                        valid_joint,
+                                        valid_loss_metrics,
+                                    ) = _loss_and_accuracy(
+                                        model, valid_batch, device, args.auxiliary_loss_weight
                                     )
-                                    size = valid_batch[-1].numel()
+                                    size = valid_batch[3].numel()
                                     total += float(valid_loss.item()) * size
                                     source_total += float(valid_source.item()) * size
                                     local_total += float(valid_local.item()) * size
                                     joint_total += float(valid_joint.item()) * size
+                                    for key, value in valid_loss_metrics.items():
+                                        validation_loss_totals[key] = (
+                                            validation_loss_totals.get(key, 0.0)
+                                            + float(value.item()) * size
+                                        )
                                     count += size
                             validation_loss = total / count
                             metrics.update(
@@ -433,17 +570,29 @@ def main() -> None:
                                     "validation/joint_accuracy": joint_total / count,
                                 }
                             )
+                            metrics.update(
+                                {
+                                    f"validation/{key}": value / count
+                                    for key, value in validation_loss_totals.items()
+                                }
+                            )
                             if validation_loss < best_loss:
                                 best_loss = validation_loss
+                                auxiliary_heads_state = model.policy.auxiliary_heads.state_dict()
                                 torch.save(
                                     {
-                                        "format": "ahc072_supervised_policy_v2",
+                                        "format": "ahc072_supervised_policy_v3",
                                         "model_channels": args.model_channels,
                                         "model_blocks": args.model_blocks,
                                         "model_architecture": args.model_architecture,
                                         "model_attention_blocks": args.model_attention_blocks,
                                         "model_attention_heads": args.model_attention_heads,
-                                        "policy": model.policy.state_dict(),
+                                        "policy": {
+                                            key: value
+                                            for key, value in model.policy.state_dict().items()
+                                            if not key.startswith("auxiliary_heads.")
+                                        },
+                                        "auxiliary_heads": auxiliary_heads_state,
                                         "best_validation_loss": best_loss,
                                         "epoch": epoch,
                                         "optimizer_step": step,
@@ -473,15 +622,21 @@ def main() -> None:
                                 )
                                 metrics.update(eval_metrics)
                                 eval_checkpoint = run_dir / "checkpoints" / f"policy_step_{step}.pt"
+                                auxiliary_heads_state = model.policy.auxiliary_heads.state_dict()
                                 torch.save(
                                     {
-                                        "format": "ahc072_supervised_policy_v2",
+                                        "format": "ahc072_supervised_policy_v3",
                                         "model_channels": args.model_channels,
                                         "model_blocks": args.model_blocks,
                                         "model_architecture": args.model_architecture,
                                         "model_attention_blocks": args.model_attention_blocks,
                                         "model_attention_heads": args.model_attention_heads,
-                                        "policy": model.policy.state_dict(),
+                                        "policy": {
+                                            key: value
+                                            for key, value in model.policy.state_dict().items()
+                                            if not key.startswith("auxiliary_heads.")
+                                        },
+                                        "auxiliary_heads": auxiliary_heads_state,
                                         "epoch": epoch,
                                         "optimizer_step": step,
                                     },

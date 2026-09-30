@@ -10,9 +10,11 @@ from ahcrl.contests.ahc072.encoder import ACTION_COUNT, ACTIONS_PER_SOURCE
 from ahcrl.contests.ahc072.model import TOWER_ATTENTION_ARCHITECTURE, PPOModel
 from ahcrl.contests.ahc072.train_supervised import (
     MAGIC,
+    PolicyDataset,
     PolicyNetwork,
     TeacherDataset,
     _action_mask,
+    _build_auxiliary_targets,
     _loss_and_accuracy,
     _split_episodes,
     load_policy_checkpoint,
@@ -80,28 +82,65 @@ def test_mask_and_action_encoding_match_official_rules(tmp_path: Path) -> None:
         dataset.close()
 
 
+def test_auxiliary_targets_mask_padding_empty_towers_and_absent_colors(tmp_path: Path) -> None:
+    path = tmp_path / "teacher.bin"
+    _write_dataset(path)
+    dataset = TeacherDataset(path)
+    try:
+        batch = tuple(value[None] for value in PolicyDataset(dataset)[0])
+        targets = _build_auxiliary_targets(batch)
+        assert targets["terrain"].shape == (1, 400)
+        assert targets["terrain"][0, 12] == -100  # outside the 12x12 board
+        assert targets["terrain"][0, 0] == 1  # slime-free floor remains floor
+        assert targets["height"][0, 0] == 1
+        assert targets["height"][0, 1] == 0
+        assert targets["top"][0, 0] == 0
+        assert targets["bottom"][0, 0] == 0
+        counts = targets["color_count"].reshape(1, 400, 12)
+        assert counts[0, 0, 0] == 1
+        assert counts[0, 0, 3] == 0
+        assert counts[0, 0, 4] == -100  # K=4 excludes color id 5 and above
+        assert counts[0, 12, 0] == -100
+    finally:
+        dataset.close()
+
+
 def test_loss_and_checkpoint_load(tmp_path: Path) -> None:
     path = tmp_path / "teacher.bin"
     _write_dataset(path)
     dataset = TeacherDataset(path)
     try:
         model = PolicyNetwork(8, 1)
-        batch = tuple(value[None] for value in dataset[0])
-        loss, source_accuracy, action_accuracy, joint_accuracy = _loss_and_accuracy(
-            model, batch, torch.device("cpu")
+        batch = tuple(value[None] for value in PolicyDataset(dataset)[0])
+        loss, source_accuracy, action_accuracy, joint_accuracy, losses = _loss_and_accuracy(
+            model, batch, torch.device("cpu"), 1.0
         )
         assert torch.isfinite(loss)
         assert 0 <= source_accuracy <= 1
         assert 0 <= action_accuracy <= 1
         assert 0 <= joint_accuracy <= 1
+        assert set(losses) == {
+            "imitation_loss",
+            "auxiliary_loss",
+            "terrain",
+            "height",
+            "top",
+            "bottom",
+            "color_count",
+        }
         loss.backward()
+        assert model.policy.auxiliary_heads["terrain"].weight.grad is not None
         checkpoint = tmp_path / "policy_best.pt"
         torch.save(
             {
                 "format": "ahc072_supervised_policy_v1",
                 "model_channels": 8,
                 "model_blocks": 1,
-                "policy": model.policy.state_dict(),
+                "policy": {
+                    key: value
+                    for key, value in model.policy.state_dict().items()
+                    if not key.startswith("auxiliary_heads.")
+                },
             },
             checkpoint,
         )
@@ -110,6 +149,8 @@ def test_loss_and_checkpoint_load(tmp_path: Path) -> None:
             checkpoint, model=ppo, device=torch.device("cpu"), model_channels=8, model_blocks=1
         )
         for name, value in model.policy.state_dict().items():
+            if name.startswith("auxiliary_heads."):
+                continue
             assert torch.equal(ppo.policy.state_dict()[name], value)
         with pytest.raises(ValueError, match="shape"):
             load_policy_checkpoint(
@@ -124,6 +165,8 @@ def test_supervised_config() -> None:
     assert args.model_channels == 64
     assert args.model_blocks == 2
     assert args.optimizer == "modula"
+    assert args.auxiliary_tasks == ["terrain", "height", "top", "bottom", "color_count"]
+    assert args.auxiliary_loss_weight == 1.0
 
 
 def test_tower_attention_supervised_config_and_checkpoint(tmp_path: Path) -> None:
@@ -140,13 +183,17 @@ def test_tower_attention_supervised_config_and_checkpoint(tmp_path: Path) -> Non
     checkpoint = tmp_path / "policy_best.pt"
     torch.save(
         {
-            "format": "ahc072_supervised_policy_v2",
+            "format": "ahc072_supervised_policy_v3",
             "model_architecture": TOWER_ATTENTION_ARCHITECTURE,
             "model_channels": 8,
             "model_blocks": 1,
             "model_attention_blocks": 1,
             "model_attention_heads": 2,
-            "policy": model.policy.state_dict(),
+            "policy": {
+                key: value
+                for key, value in model.policy.state_dict().items()
+                if not key.startswith("auxiliary_heads.")
+            },
         },
         checkpoint,
     )
@@ -168,6 +215,8 @@ def test_tower_attention_supervised_config_and_checkpoint(tmp_path: Path) -> Non
         model_attention_heads=2,
     )
     for name, value in model.policy.state_dict().items():
+        if name.startswith("auxiliary_heads."):
+            continue
         assert torch.equal(ppo.policy.state_dict()[name], value)
     with pytest.raises(ValueError, match="attention shape"):
         load_policy_checkpoint(

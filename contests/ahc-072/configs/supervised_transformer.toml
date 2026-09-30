@@ -10,7 +10,7 @@ seed = 0
 device = "auto"
 num_workers = 0
 optimizer = "modula"
-lr = 0.3
+lr = 0.4
 weight_decay = 0.0
 modula_momentum = 0.95
 modula_nesterov = false
@@ -18,6 +18,8 @@ modula_diagnostics_interval = 10
 modula_initialize = true
 modula_project = false
 max_grad_norm = 0.5
+auxiliary_tasks = ["terrain", "height", "top", "bottom", "color_count"]
+auxiliary_loss_weight = 1.0
 
 [evaluation]
 enabled = true
@@ -26,7 +28,7 @@ seed_num = 100
 seed_stride = 1
 temperature = 1.0
 max_operations = 512
-num_envs = 64
+num_envs = 100
 env_workers = 0
 
 [model]
