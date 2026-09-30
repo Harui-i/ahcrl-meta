@@ -33,7 +33,12 @@ from ahcrl.training import (
 )
 
 from .encoder import ACTIONS_PER_SOURCE, MAX_BOARD_SIZE, MAX_COLORS, MAX_STACK_HEIGHT
-from .model import CNN_ARCHITECTURE, TOWER_ATTENTION_ARCHITECTURE, PPOModel
+from .model import (
+    CNN_ARCHITECTURE,
+    GRID_TOWER_ATTENTION_ARCHITECTURE,
+    TOWER_ATTENTION_ARCHITECTURE,
+    PPOModel,
+)
 from .teacher_data import MAGIC as MAGIC
 from .teacher_data import TeacherDataset as TeacherDataset
 from .teacher_data import _split_episodes as _split_episodes
@@ -407,11 +412,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError("eval_temperature must be nonnegative")
     if config["optimizer"] not in {"modula", "adamw"}:
         raise ValueError("optimizer must be modula or adamw")
-    if config["model_architecture"] not in {CNN_ARCHITECTURE, TOWER_ATTENTION_ARCHITECTURE}:
+    if config["model_architecture"] not in {
+        CNN_ARCHITECTURE,
+        TOWER_ATTENTION_ARCHITECTURE,
+        GRID_TOWER_ATTENTION_ARCHITECTURE,
+    }:
         raise ValueError("unsupported AHC072 model architecture")
-    if config["model_architecture"] == TOWER_ATTENTION_ARCHITECTURE and (
-        config["model_channels"] % config["model_attention_heads"]
-    ):
+    if config["model_architecture"] in {
+        TOWER_ATTENTION_ARCHITECTURE,
+        GRID_TOWER_ATTENTION_ARCHITECTURE,
+    } and (config["model_channels"] % config["model_attention_heads"]):
         raise ValueError("attention heads must divide channels")
     if not math.isfinite(config["lr"]) or config["lr"] <= 0:
         raise ValueError("lr must be positive and finite")

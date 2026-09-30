@@ -31,6 +31,7 @@ BOARD_AREA = MAX_BOARD_SIZE * MAX_BOARD_SIZE
 DIRECTION_DELTAS = ((-1, 0), (1, 0), (0, -1), (0, 1))
 CNN_ARCHITECTURE = "cell_stack_sequence_v4_source_conditioned"
 TOWER_ATTENTION_ARCHITECTURE = "cell_stack_sequence_v5_tower_attention"
+GRID_TOWER_ATTENTION_ARCHITECTURE = "cell_stack_sequence_v6_grid_tower_attention"
 POOLING_MODES = ("mean", "sum", "max", "mean+max", "sum+max")
 FEATURE_STAGES = ("tower", "cell", "spatial")
 
@@ -838,13 +839,89 @@ class _TowerActionHead(nn.Module):
         )
 
 
+class _GridCellTokenEmbedding(nn.Module):
+    """Add learned embeddings for grid-cell type, position, and route relation."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.floor = ModularEmbedding(2, channels)
+        self.row = ModularEmbedding(MAX_BOARD_SIZE, channels)
+        self.col = ModularEmbedding(MAX_BOARD_SIZE, channels)
+        self.nest_color = ModularEmbedding(MAX_COLORS + 1, channels)
+        self.top_color = ModularEmbedding(MAX_COLORS + 1, channels)
+        self.height = ModularEmbedding(MAX_STACK_HEIGHT + 1, channels)
+        self.goal_row = ModularEmbedding(2 * MAX_BOARD_SIZE, channels)
+        self.goal_col = ModularEmbedding(2 * MAX_BOARD_SIZE, channels)
+
+    def forward(
+        self,
+        cells: torch.Tensor,
+        floor: torch.Tensor,
+        nests: torch.Tensor,
+        top_colors: torch.Tensor,
+        heights: torch.Tensor,
+        goal_delta: torch.Tensor,
+        coords: torch.Tensor,
+    ) -> torch.Tensor:
+        row, col = coords.unbind(dim=-1)
+        goal_row = torch.where(
+            top_colors.gt(0), goal_delta[..., 0] + MAX_BOARD_SIZE - 1, 2 * MAX_BOARD_SIZE - 1
+        )
+        goal_col = torch.where(
+            top_colors.gt(0), goal_delta[..., 1] + MAX_BOARD_SIZE - 1, 2 * MAX_BOARD_SIZE - 1
+        )
+        features = (
+            cells
+            + self.floor(floor.long())
+            + self.row(row[None].expand_as(floor))
+            + self.col(col[None].expand_as(floor))
+            + self.nest_color(nests.long().clamp(0, MAX_COLORS))
+            + self.top_color(top_colors.clamp(0, MAX_COLORS))
+            + self.height(heights.clamp(0, MAX_STACK_HEIGHT))
+            + self.goal_row(goal_row)
+            + self.goal_col(goal_col)
+        )
+        return features / 3.0
+
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        return ModulaGraphNode(
+            "parallel",
+            (
+                ModulaGraphNode("bond"),
+                *(
+                    module_to_modula_graph(
+                        getattr(self, name), f"{prefix}.{name}" if prefix else name
+                    )
+                    for name in (
+                        "floor",
+                        "row",
+                        "col",
+                        "nest_color",
+                        "top_color",
+                        "height",
+                        "goal_row",
+                        "goal_col",
+                    )
+                ),
+            ),
+        )
+
+
 class _TowerActor(nn.Module):
     def __init__(
-        self, channels: int, spatial_blocks: int, attention_blocks: int, heads: int
+        self,
+        channels: int,
+        spatial_blocks: int,
+        attention_blocks: int,
+        heads: int,
+        *,
+        all_cells: bool = False,
     ) -> None:
         super().__init__()
+        self.all_cells = all_cells
         self.encoder = _BoardEncoder(channels, spatial_blocks)
         self.token_input = ModularSequential(ModularLinear(channels + 4, channels), UnitGELU())
+        self.cell_token_input = _GridCellTokenEmbedding(channels) if all_cells else None
         self.attention = _TowerAttentionStack(channels, attention_blocks, heads)
         self.source_head = ModularSequential(
             ModularLinear(channels * 2, channels),
@@ -874,22 +951,64 @@ class _TowerActor(nn.Module):
         cells = spatial.flatten(2).transpose(1, 2)
         heights = heights_grid.flatten(1)
         tower_mask = heights.gt(0)
-        order = torch.argsort(tower_mask.to(torch.int8), dim=1, descending=True, stable=True)
-        tower_count = int(tower_mask.sum(dim=1).amax().item())
-        tower_ids = order[:, :tower_count]
-        tower_valid = tower_mask.gather(1, tower_ids)
-        tower_cells = cells.gather(1, tower_ids[:, :, None].expand(-1, -1, channels))
         stack_flat = stacks.long().reshape(batch, MAX_STACK_HEIGHT, BOARD_AREA)
         top_colors = stack_flat.gather(1, (heights - 1).clamp_min(0).unsqueeze(1)).squeeze(1)
-        tower_colors = top_colors.gather(1, tower_ids)
 
         nests_flat = nests.reshape(batch, BOARD_AREA)
         nest_matches = nests_flat[:, None, :].eq(cast(torch.Tensor, self.color_ids)[None, :, None])
         nest_valid = nest_matches.any(dim=-1)
         nest_ids = nest_matches.to(torch.int8).argmax(dim=-1)
         nest_cells = cells.gather(1, nest_ids[:, :, None].expand(-1, -1, channels))
-        goal_ids = nest_ids.gather(1, (tower_colors - 1).clamp(0, MAX_COLORS - 1))
         coords = cast(torch.Tensor, self.coords)
+        nest_type = torch.zeros(batch, MAX_COLORS, 4, dtype=cells.dtype, device=cells.device)
+        nest_type[:, :, 3] = 1.0
+        valid = valid_grid.flatten(1)
+        global_cell = (cells * valid.unsqueeze(-1)).sum(dim=1, keepdim=True) / valid.sum(
+            dim=1, keepdim=True
+        ).clamp_min(1).unsqueeze(-1)
+        global_type = torch.zeros(batch, 1, 4, dtype=cells.dtype, device=cells.device)
+        if self.all_cells:
+            if self.cell_token_input is None:
+                raise RuntimeError("all-cell attention is missing its cell token projection")
+            target_ids = nest_ids.gather(1, (top_colors - 1).clamp(0, MAX_COLORS - 1))
+            target_coords = coords[target_ids]
+            goal_delta = target_coords - coords[None]
+            cell_tokens = self.cell_token_input(
+                cells,
+                valid.long(),
+                nests_flat,
+                top_colors,
+                heights,
+                goal_delta,
+                coords,
+            )
+            nest_tokens = self.token_input(torch.cat((nest_cells, nest_type), dim=-1))
+            global_token = self.token_input(torch.cat((global_cell, global_type), dim=-1))
+            tokens = torch.cat((cell_tokens, nest_tokens, global_token), dim=1)
+            token_valid = torch.cat(
+                (
+                    torch.ones(batch, BOARD_AREA, dtype=torch.bool, device=cells.device),
+                    nest_valid,
+                    torch.ones(batch, 1, dtype=torch.bool, device=cells.device),
+                ),
+                dim=1,
+            )
+            tokens = self.attention(tokens * token_valid.unsqueeze(-1), token_valid)
+            return (
+                tokens[:, :BOARD_AREA],
+                tokens[:, BOARD_AREA : BOARD_AREA + MAX_COLORS],
+                tokens[:, -1:],
+                nest_ids,
+                top_colors,
+            )
+
+        order = torch.argsort(tower_mask.to(torch.int8), dim=1, descending=True, stable=True)
+        tower_count = int(tower_mask.sum(dim=1).amax().item())
+        tower_ids = order[:, :tower_count]
+        tower_valid = tower_mask.gather(1, tower_ids)
+        tower_cells = cells.gather(1, tower_ids[:, :, None].expand(-1, -1, channels))
+        tower_colors = top_colors.gather(1, tower_ids)
+        goal_ids = nest_ids.gather(1, (tower_colors - 1).clamp(0, MAX_COLORS - 1))
         goal_delta = (coords[goal_ids] - coords[tower_ids]).to(cells.dtype) / MAX_BOARD_SIZE
         tower_type = torch.cat(
             (
@@ -899,13 +1018,6 @@ class _TowerActor(nn.Module):
             ),
             dim=-1,
         )
-        nest_type = torch.zeros(batch, MAX_COLORS, 4, dtype=cells.dtype, device=cells.device)
-        nest_type[:, :, 3] = 1.0
-        valid = valid_grid.flatten(1)
-        global_cell = (cells * valid.unsqueeze(-1)).sum(dim=1, keepdim=True) / valid.sum(
-            dim=1, keepdim=True
-        ).clamp_min(1).unsqueeze(-1)
-        global_type = torch.zeros(batch, 1, 4, dtype=cells.dtype, device=cells.device)
         tokens = self.token_input(
             torch.cat(
                 (
@@ -1029,6 +1141,25 @@ class _TowerActor(nn.Module):
         # the retained cells and the nest/global tokens, without duplicating the
         # shared encoder or token parameters.
         context = ModulaGraphNode("parallel", (ModulaGraphNode("bond"), token_path))
+        if self.all_cells:
+            if self.cell_token_input is None:
+                raise RuntimeError("all-cell attention is missing its cell token projection")
+            context = ModulaGraphNode(
+                "sequence",
+                (
+                    ModulaGraphNode(
+                        "parallel",
+                        (
+                            module_to_modula_graph(
+                                self.cell_token_input,
+                                f"{prefix}.cell_token_input" if prefix else "cell_token_input",
+                            ),
+                            node("token_input"),
+                        ),
+                    ),
+                    node("attention"),
+                ),
+            )
         heads = ModulaGraphNode(
             "parallel",
             (
@@ -1128,7 +1259,11 @@ class PPOModel(nn.Module):
         context: str = "none",
     ) -> None:
         super().__init__()
-        if architecture not in {CNN_ARCHITECTURE, TOWER_ATTENTION_ARCHITECTURE}:
+        if architecture not in {
+            CNN_ARCHITECTURE,
+            TOWER_ATTENTION_ARCHITECTURE,
+            GRID_TOWER_ATTENTION_ARCHITECTURE,
+        }:
             raise ValueError(f"unsupported AHC072 architecture: {architecture}")
         if context not in {"none", "attention"}:
             raise ValueError(f"unsupported encoder context: {context}")
@@ -1141,8 +1276,8 @@ class PPOModel(nn.Module):
         self.architecture = architecture
         self.context = context
         cnn_board_size = board_size if architecture == CNN_ARCHITECTURE else MAX_BOARD_SIZE
-        self.policy = (
-            _Actor(
+        if architecture == CNN_ARCHITECTURE:
+            self.policy = _Actor(
                 channels,
                 spatial_blocks,
                 cnn_board_size,
@@ -1150,9 +1285,12 @@ class PPOModel(nn.Module):
                 attention_blocks=attention_blocks,
                 attention_heads=attention_heads,
             )
-            if architecture == CNN_ARCHITECTURE
-            else _TowerActor(channels, spatial_blocks, attention_blocks, attention_heads)
-        )
+        elif architecture == GRID_TOWER_ATTENTION_ARCHITECTURE:
+            self.policy = _TowerActor(
+                channels, spatial_blocks, attention_blocks, attention_heads, all_cells=True
+            )
+        else:
+            self.policy = _TowerActor(channels, spatial_blocks, attention_blocks, attention_heads)
         self.value = _Critic(
             channels,
             spatial_blocks,

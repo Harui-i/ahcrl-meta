@@ -103,6 +103,12 @@ uv run python3 -m ahcrl.contests.ahc072.train_ppo \
   --init-checkpoint contests/ahc-072/artifacts/supervised/<run>/checkpoints/policy_best.pt
 ```
 
+全マスをtoken化する比較構成は `supervised_grid_attention.toml` を使う。
+塔情報を載せた400マスtokenに12個の巣tokenと全体tokenを加えた413個の固定長列へattentionをかける。
+壁・paddingマスも床フラグと座標を持つtokenとして残すので、マス間の通路配置を直接扱える。
+attention計算量は塔tokenだけの構成より大きい。PPOで使う場合は
+`--model-architecture cell_stack_sequence_v6_grid_tower_attention` を指定する。
+
 ## 公式toolsとの境界
 
 `tools/` は公式スナップショットであり、状態遷移・採点・入力生成の再実装先ではない。RL環境は `rl-tools/` に置く。

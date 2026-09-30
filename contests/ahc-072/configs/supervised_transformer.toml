@@ -39,8 +39,8 @@ attention_blocks = 2
 attention_heads = 4
 
 [wandb]
+tags = ["ahc072", "supervised", "imitation", "tower-attention"]
 enabled = true
 mode = "online"
 project = "ahcrl-meta-ahc072"
 name = "ahc072-supervised-tower-attention"
-tags = ["ahc072", "supervised", "tower-attention"]

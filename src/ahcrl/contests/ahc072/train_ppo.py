@@ -44,7 +44,12 @@ from ahcrl.training import (
 from ahcrl.training.ppo import policy_surrogate, tensor_range
 
 from .encoder import ACTIONS_PER_SOURCE, MAX_BOARD_SIZE
-from .model import CNN_ARCHITECTURE, TOWER_ATTENTION_ARCHITECTURE, PPOModel
+from .model import (
+    CNN_ARCHITECTURE,
+    GRID_TOWER_ATTENTION_ARCHITECTURE,
+    TOWER_ATTENTION_ARCHITECTURE,
+    PPOModel,
+)
 from .train_supervised import load_policy_checkpoint
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -1588,7 +1593,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     config["init_checkpoint"] = init_checkpoint
     if not isinstance(config["env_workers"], int) or config["env_workers"] < 0:
         raise ValueError("env_workers must be a non-negative integer")
-    if config["model_architecture"] not in {CNN_ARCHITECTURE, TOWER_ATTENTION_ARCHITECTURE}:
+    if config["model_architecture"] not in {
+        CNN_ARCHITECTURE,
+        TOWER_ATTENTION_ARCHITECTURE,
+        GRID_TOWER_ATTENTION_ARCHITECTURE,
+    }:
         raise ValueError("unsupported AHC072 model architecture")
     if config["model_context"] not in {"none", "attention"}:
         raise ValueError("unsupported encoder context")
@@ -1603,7 +1612,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         if config[key] <= 0:
             raise ValueError(f"{key} must be positive")
     if (
-        config["model_architecture"] == TOWER_ATTENTION_ARCHITECTURE
+        config["model_architecture"]
+        in {
+            TOWER_ATTENTION_ARCHITECTURE,
+            GRID_TOWER_ATTENTION_ARCHITECTURE,
+        }
         or config["model_context"] == "attention"
     ):
         if config["model_channels"] % config["model_attention_heads"]:

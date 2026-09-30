@@ -7,7 +7,11 @@ import pytest
 import torch
 
 from ahcrl.contests.ahc072.encoder import ACTION_COUNT, ACTIONS_PER_SOURCE
-from ahcrl.contests.ahc072.model import TOWER_ATTENTION_ARCHITECTURE, PPOModel
+from ahcrl.contests.ahc072.model import (
+    GRID_TOWER_ATTENTION_ARCHITECTURE,
+    TOWER_ATTENTION_ARCHITECTURE,
+    PPOModel,
+)
 from ahcrl.contests.ahc072.train_supervised import (
     MAGIC,
     PolicyDataset,
@@ -231,6 +235,19 @@ def test_tower_attention_supervised_config_and_checkpoint(tmp_path: Path) -> Non
         )
 
 
+def test_grid_tower_attention_supervised_config() -> None:
+    args = parse_args(["--config", "contests/ahc-072/configs/supervised_grid_attention.toml"])
+    assert args.model_architecture == GRID_TOWER_ATTENTION_ARCHITECTURE
+    model = PolicyNetwork(
+        8,
+        1,
+        architecture=args.model_architecture,
+        attention_blocks=1,
+        attention_heads=2,
+    )
+    assert model.policy.all_cells
+
+
 def test_short_tower_attention_supervised_training(tmp_path: Path, monkeypatch) -> None:
     dataset_path = tmp_path / "teacher.bin"
     _write_dataset(dataset_path)
@@ -242,6 +259,25 @@ def test_short_tower_attention_supervised_training(tmp_path: Path, monkeypatch) 
         'epochs = 1\nbatch_size = 1\noptimizer = "modula"\nlr = 0.1\n'
         "[model]\n"
         f'architecture = "{TOWER_ATTENTION_ARCHITECTURE}"\n'
+        "channels = 8\nblocks = 1\nattention_blocks = 1\nattention_heads = 2\n"
+        "[wandb]\nenabled = false\n"
+    )
+    monkeypatch.setattr(sys, "argv", ["train_supervised", "--config", str(config_path)])
+    supervised_main()
+    assert len(list((tmp_path / "runs").glob("*/checkpoints/policy_best.pt"))) == 1
+
+
+def test_short_grid_tower_attention_supervised_training(tmp_path: Path, monkeypatch) -> None:
+    dataset_path = tmp_path / "teacher.bin"
+    _write_dataset(dataset_path)
+    config_path = tmp_path / "supervised_grid_attention.toml"
+    config_path.write_text(
+        "[training]\n"
+        f'dataset = "{dataset_path}"\n'
+        f'artifact_dir = "{tmp_path / "runs"}"\n'
+        'epochs = 1\nbatch_size = 1\noptimizer = "adamw"\nlr = 0.001\n'
+        "[model]\n"
+        f'architecture = "{GRID_TOWER_ATTENTION_ARCHITECTURE}"\n'
         "channels = 8\nblocks = 1\nattention_blocks = 1\nattention_heads = 2\n"
         "[wandb]\nenabled = false\n"
     )

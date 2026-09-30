@@ -5,6 +5,7 @@ from torch import nn
 
 from ahcrl.contests.ahc072.encoder import ACTION_COUNT, ACTIONS_PER_SOURCE, MAX_COLORS
 from ahcrl.contests.ahc072.model import (
+    GRID_TOWER_ATTENTION_ARCHITECTURE,
     TOWER_ATTENTION_ARCHITECTURE,
     PPOModel,
     _AttentionBoardEncoder,
@@ -197,6 +198,20 @@ def test_tower_attention_ppo_config_requires_eager_mode() -> None:
         assert "compile=false" in str(error)
     else:
         raise AssertionError("compiled tower attention was accepted")
+
+    grid_args = parse_args(
+        [
+            "--model-architecture",
+            GRID_TOWER_ATTENTION_ARCHITECTURE,
+            "--model-channels",
+            "8",
+            "--model-attention-heads",
+            "2",
+        ]
+    )
+    assert grid_args.compile
+    grid_model = create_model(grid_args, torch.device("cpu"))
+    assert grid_model.architecture == GRID_TOWER_ATTENTION_ARCHITECTURE
 
 
 def test_update_transfers_action_masks_by_minibatch(monkeypatch) -> None:

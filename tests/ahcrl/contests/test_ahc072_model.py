@@ -1,4 +1,4 @@
-from typing import cast
+from typing import Any, cast
 
 import pytest
 import torch
@@ -11,6 +11,7 @@ from ahcrl.contests.ahc072.encoder import (
 )
 from ahcrl.contests.ahc072.model import (
     CNN_ARCHITECTURE,
+    GRID_TOWER_ATTENTION_ARCHITECTURE,
     POOLING_MODES,
     TOWER_ATTENTION_ARCHITECTURE,
     PPOModel,
@@ -226,6 +227,50 @@ def test_tower_attention_forward_backward_and_empty_board() -> None:
     )
     assert torch.isfinite(empty_logits).all()
     assert torch.isfinite(empty_action).all()
+
+
+@pytest.mark.parametrize("board_size", (12, 20))
+def test_grid_tower_attention_tokenizes_every_board_cell(board_size: int) -> None:
+    model = PPOModel(
+        architecture=GRID_TOWER_ATTENTION_ARCHITECTURE,
+        channels=8,
+        spatial_blocks=1,
+        attention_blocks=1,
+        attention_heads=2,
+    )
+    assert validate_modula_graph(model.modula_graph()) > 0
+    floor = torch.zeros(1, 20, 20, dtype=torch.uint8)
+    floor[:, :board_size, :board_size] = 1
+    nests = torch.zeros_like(floor)
+    nests[0, 0, 1] = 1
+    stacks = torch.zeros(1, 8, 20, 20, dtype=torch.uint8)
+    stacks[0, 0, 5, 5] = 1
+    mask = torch.zeros(1, ACTION_COUNT, dtype=torch.uint8)
+    source_id = 5 * 20 + 5
+    mask[0, source_id * ACTIONS_PER_SOURCE] = 1
+
+    inputs = {}
+
+    def capture_tokens(_module, args):
+        inputs["tokens"] = args[0]
+        inputs["valid"] = args[1]
+
+    policy = cast(Any, model.policy)
+    hook = policy.attention.register_forward_pre_hook(capture_tokens)
+    try:
+        (source_logits, action_logits), values = model(
+            floor, nests, stacks, mask, torch.tensor([source_id])
+        )
+    finally:
+        hook.remove()
+
+    assert inputs["tokens"].shape == (1, 413, 8)  # 400 cells + 12 nests + global
+    assert inputs["valid"][:, :400].all()  # walls and padded cells remain explicit tokens
+    assert source_logits.shape == (1, 400)
+    assert action_logits.shape == (1, ACTIONS_PER_SOURCE)
+    assert values.shape == (1,)
+    (source_logits.sum() + action_logits.sum() + values.sum()).backward()
+    assert policy.attention.layers[0].attention.query.weight.grad is not None
 
 
 def test_tower_attention_action_order_matches_cnn() -> None:
