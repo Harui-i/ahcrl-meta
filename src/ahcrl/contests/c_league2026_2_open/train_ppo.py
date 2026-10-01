@@ -21,6 +21,7 @@ from ahcrl.training import (
     RolloutBuffer,
     RolloutFieldSpec,
     TrainingProgress,
+    TrainingSeedCursor,
     WandbConfig,
     build_optimizer,
     build_standard_ppo_metrics,
@@ -150,9 +151,9 @@ def collect_rollout(
     args: argparse.Namespace,
     device: torch.device,
     scaler: RunningRewardScaler | None,
-    next_seed_start: int,
+    seed_cursor: TrainingSeedCursor,
     buffer: RolloutBuffer,
-) -> tuple[dict[str, torch.Tensor], dict[str, np.ndarray], int]:
+) -> tuple[dict[str, torch.Tensor], dict[str, np.ndarray]]:
     buffer.reset()
     for step in range(args.rollout_steps):
         target, occupied, mask = _model_observations(obs, device)
@@ -175,8 +176,9 @@ def collect_rollout(
         )
         obs = result.obs
         if result.done.any():
-            obs = env.reset_done(result.done, next_seed_start, args.seed_stride)
-            next_seed_start += args.num_envs * args.seed_stride
+            obs = env.reset_done(
+                result.done, seed_cursor.allocate_block(args.num_envs), seed_cursor.seed_stride
+            )
 
     stored = buffer.as_dict()
     with torch.inference_mode(), _bf16_autocast(args, device):
@@ -221,7 +223,6 @@ def collect_rollout(
             "returns": advantages + stored["values"],
         },
         obs,
-        next_seed_start,
     )
 
 
@@ -392,6 +393,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         resume_dir=resume_dir,
         allowed_resume_override_keys={
             "total_steps",
+            "num_envs",
+            "env_workers",
             "lr",
             "epochs",
             "wandb_enabled",
@@ -416,8 +419,9 @@ def main() -> None:
     args = parse_args()
     args.run_dir = prepare_run_dir(artifact_dir=args.artifact_dir, resume_dir=args.resume_dir)
     device = torch.device(args.device)
+    seed_cursor = TrainingSeedCursor(args.seed_start, args.seed_stride)
     torch.manual_seed(args.seed_start)
-    np.random.seed(args.seed_start)
+    np.random.seed(args.seed_start % (1 << 32))
     raw_model = create_model(args, device)
     learnable_parameters = sum(
         parameter.numel() for parameter in raw_model.parameters() if parameter.requires_grad
@@ -455,13 +459,16 @@ def main() -> None:
             args.resume_dir, model=raw_model, optimizer=optimizer, device=device
         )
         global_step, update = checkpoint.progress.global_step, checkpoint.progress.update
+        seed_cursor = TrainingSeedCursor.from_checkpoint(
+            checkpoint, seed_start=args.seed_start, seed_stride=args.seed_stride
+        )
         master.load_state_dict(checkpoint.extras["master_weights"])
         master.copy_master_to_model()
     env = RustVecEnv(
         cargo_server_command(RL_TOOLS_MANIFEST),
         args.num_envs,
         workers=args.env_workers,
-        seed_start=args.seed_start,
+        seed_start=seed_cursor.allocate_block(args.num_envs),
         seed_stride=args.seed_stride,
         cwd=ROOT,
     )
@@ -471,7 +478,6 @@ def main() -> None:
     saved_config = config_for_save(vars(args), runtime_keys=RUNTIME_KEYS)
     wandb_run = None
     started = time.time()
-    next_seed_start = args.seed_start + args.num_envs * args.seed_stride
     try:
         wandb_run = init_wandb(
             WandbConfig(
@@ -487,8 +493,8 @@ def main() -> None:
         )
         write_config(args.run_dir, saved_config)
         while global_step < args.total_steps:
-            rollout, obs, next_seed_start = collect_rollout(
-                model, env, obs, args, device, scaler, next_seed_start, buffer
+            rollout, obs = collect_rollout(
+                model, env, obs, args, device, scaler, seed_cursor, buffer
             )
             stats = update_model(
                 model, raw_model, optimizer, rollout, args, device, master, proximal
@@ -504,6 +510,7 @@ def main() -> None:
                     config=saved_config,
                     progress=TrainingProgress(global_step=global_step, update=update),
                     extras={
+                        "seed_cursor": seed_cursor.state_dict(),
                         "master_weights": master.state_dict(),
                         "proximal_policy_ewma": (
                             None if proximal is None else proximal.state_dict()
@@ -518,6 +525,7 @@ def main() -> None:
                 rollout=rollout,
                 update_stats=stats,
             )
+            metrics["train/next_seed_start"] = seed_cursor.next_seed_start
             update_run_state(
                 args.run_dir,
                 global_step=global_step,

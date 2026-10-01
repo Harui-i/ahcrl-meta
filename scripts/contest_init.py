@@ -193,6 +193,26 @@ git diff --no-index /dev/null contests/ahc-063/tools/src/rl_bridge.rs
     files[f"src/ahcrl/contests/{slug}/train_ppo.py"] = (
         '"""コンテスト固有の PPO-EWMA エントリポイント。"""\n\n'
         "# TODO: Rust環境とモデルの完成後、コンテスト固有の PPO-EWMA loop を実装する。\n"
+        "\n# 学習 seed の利用例（環境の途中状態は保存せず、新規 episode から再開する）:\n"
+        "# from ahcrl.training import TrainingSeedCursor\n"
+        "# cursor = TrainingSeedCursor(args.seed_start, args.seed_stride)\n"
+        "# if args.resume_dir is not None:\n"
+        "#     checkpoint = load_latest_training_checkpoint(...)\n"
+        "#     cursor = TrainingSeedCursor.from_checkpoint(\n"
+        "#         checkpoint, seed_start=args.seed_start, seed_stride=args.seed_stride\n"
+        "#     )\n"
+        "# env = RustVecEnv(..., args.num_envs,\n"
+        "#                  seed_start=cursor.allocate_block(args.num_envs),\n"
+        "#                  seed_stride=cursor.seed_stride)\n"
+        "# # rollout 間も同じ cursor を保持する。終了なしなら割り当てない。\n"
+        "# if result.done.any():\n"
+        "#     obs = env.reset_done(result.done, cursor.allocate_block(args.num_envs),\n"
+        "#                          cursor.seed_stride)\n"
+        "# save_training_checkpoint(..., extras={\n"
+        "#     'seed_cursor': cursor.state_dict(), ...\n"
+        "# })\n"
+        "# metrics['train/next_seed_start'] = cursor.next_seed_start\n"
+        "# init-checkpoint は重みのみ読み込み、cursor は seed_start から新規作成する。\n"
     )
     files[f"contests/{directory}/scripts/README.md"] = """# Scripts
 

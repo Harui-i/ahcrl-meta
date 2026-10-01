@@ -22,6 +22,7 @@ from ahcrl.training import (
     RolloutBuffer,
     RolloutFieldSpec,
     TrainingProgress,
+    TrainingSeedCursor,
     WandbConfig,
     append_evaluation_record,
     build_evaluation_metrics,
@@ -474,6 +475,7 @@ def collect_rollout(
     device: torch.device,
     reward_scaler: RunningRewardScaler | None,
     *,
+    seed_cursor: TrainingSeedCursor,
     rollout_buffer: RolloutBuffer | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, np.ndarray], dict[str, float]]:
     if rollout_buffer is None:
@@ -555,7 +557,7 @@ def collect_rollout(
         if result.done.any():
             obs = env.reset_done(
                 result.done,
-                args.seed_start + step + 1,
+                seed_cursor.allocate_block(args.num_envs),
                 args.seed_stride,
             )
         rollout_store_seconds += time.perf_counter() - store_started
@@ -949,8 +951,9 @@ def main() -> None:
         resume_dir=args.resume_dir,
     )
     saved_config = config_for_save(vars(args), runtime_keys=RUNTIME_KEYS)
+    seed_cursor = TrainingSeedCursor(args.seed_start, args.seed_stride)
     torch.manual_seed(args.seed_start)
-    np.random.seed(args.seed_start)
+    np.random.seed(args.seed_start % (1 << 32))
     device = torch.device(args.device)
     raw_model = create_model(args, device)
     print(f"model parameters: {sum(p.numel() for p in raw_model.parameters()):,}")
@@ -984,6 +987,9 @@ def main() -> None:
         )
         global_step = checkpoint.progress.global_step
         update = checkpoint.progress.update
+        seed_cursor = TrainingSeedCursor.from_checkpoint(
+            checkpoint, seed_start=args.seed_start, seed_stride=args.seed_stride
+        )
         master_state = checkpoint.extras.get("master_weights")
         if not isinstance(master_state, (dict, list)):
             raise ValueError("checkpoint extras missing master_weights")
@@ -1014,7 +1020,7 @@ def main() -> None:
             "max_steps_per_cell": args.max_steps_per_cell,
         },
         workers=args.env_workers,
-        seed_start=args.seed_start,
+        seed_start=seed_cursor.allocate_block(args.num_envs),
         seed_stride=args.seed_stride,
         cwd=ROOT,
     )
@@ -1104,6 +1110,7 @@ def main() -> None:
                 args,
                 device,
                 scaler,
+                seed_cursor=seed_cursor,
                 rollout_buffer=rollout_buffer,
             )
             stats = update_model(
@@ -1155,6 +1162,7 @@ def main() -> None:
                     config=saved_config,
                     progress=TrainingProgress(global_step=global_step, update=update),
                     extras={
+                        "seed_cursor": seed_cursor.state_dict(),
                         "reward_scaler": None if scaler is None else scaler.state_dict(),
                         "master_weights": master_weights.state_dict(),
                         "proximal_policy_ewma": (
@@ -1228,6 +1236,7 @@ def main() -> None:
                 if stat_name in stats
             }
             metrics |= evaluation_metrics
+            metrics["train/next_seed_start"] = seed_cursor.next_seed_start
             update_run_state(
                 args.run_dir,
                 global_step=global_step,
