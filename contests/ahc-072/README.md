@@ -41,6 +41,37 @@ pooling・正規化・観測の前処理まで含む厳密なLipschitz保証で�
 保守的な宣言になる。graph修正により各層の更新配分は旧版から変わる。
 既存checkpointを読み込む場合も、以後の更新には新しい配分を使う。
 
+## 1024手の学習と継続
+
+履歴8手の1024手用設定は次を使う。PPOのエピソード上限と評価上限は1024手、
+更新用の `rollout_steps` は512、gammaは0.99、GAE lambdaは0.95のまま。
+過去の512手用設定と保存済みrunは変更しない。
+
+- PPO: `configs/ppo_grid_attention_history_1024.toml`
+- 教師あり学習: `configs/supervised_grid_attention_history_1024.toml`
+
+教師あり学習は `--dataset` でPPO教師データを指定できる。貪欲教師生成は既に
+公式上限100000手まで扱うため、512手からの延長は不要。
+
+`--resume-dir` はモデル、optimizer、FP32 master weights、PPO-EWMA、
+報酬正規化、乱数状態、環境seedカーソル、累積step/updateを復元し、
+毎回新しいrun directoryとW&B runへ分岐する。元runには書き込まない。
+環境の途中盤面と行動履歴は保存していないため、新しいエピソードから開始する。
+新runの `resume.json` に継承元checkpoint、開始step/update、設定変更を保存する。
+
+```bash
+uv run python3 -m ahcrl.contests.ahc072.train_ppo \
+  --resume-dir contests/ahc-072/artifacts/ppo/<source-run> \
+  --max-operations 1024 --eval-max-operations 1024 \
+  --gamma 0.99 --total-steps 140324096 \
+  --wandb-name ahc072-h8-1024-g099
+```
+
+`--total-steps` は追加step数ではなく、継承した累積stepを含む終了目標。
+上の値は120324096 stepのcheckpointから20M step追加する例。
+分岐時の `--config` は変更を許可した項目だけを含むTOMLにするか、
+上のようにCLIで変更する。モデル構成や `rollout_steps` の変更は許可しない。
+
 ## 貪欲教師と教師あり学習
 
 Rust教師は塔の一番上のスライムをランダムに選び、その1匹だけを合法ジャンプで
@@ -68,12 +99,15 @@ W&B に記録する。評価結果と可視化用入出力は run の `evaluatio
 学習済みPPO方策の行動を模倣する場合は、チェックポイントで環境を実行して、各操作直前の盤面と選択 action を保存する。
 データ形式は貪欲教師と共通なので、生成後は既存の `train_supervised` を使える。
 既定の温度はcheckpointの `eval_temperature` を使い、温度0ならargmaxで行動する。
+収集のエピソード上限はcheckpointの `max_operations` を使う。
+`--max-operations 1024` で上書きでき、実際の上限はデータのJSON metadataにも保存する。
+checkpointに上限がない場合は公式上限100000手を使う。
 1例あたり約3.2KBのため、5M stepsのデータ本体は約16GBになる。
 
 ```bash
 uv run python3 -m ahcrl.contests.ahc072.collect_policy_data \
   --checkpoint contests/ahc-072/artifacts/ppo/run_20260930_144226/checkpoint_latest.pt \
-  --steps 5000000 \
+  --steps 5000000 --max-operations 1024 \
   --num-envs 4096 --device cuda \
   --output contests/ahc-072/artifacts/teacher/ppo_run_20260930_144226_5m.bin
 

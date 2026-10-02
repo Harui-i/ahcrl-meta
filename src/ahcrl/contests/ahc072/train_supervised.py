@@ -67,7 +67,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "eval_fixed_k": None,
     "eval_fixed_rho": None,
     "eval_fixed_beta": None,
-    "eval_max_operations": 512,
+    "eval_max_operations": 1024,
     "eval_num_envs": 64,
     "eval_env_workers": 0,
     "seed": 0,

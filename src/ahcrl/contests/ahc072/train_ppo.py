@@ -2,6 +2,7 @@
 
 import argparse
 import copy
+import json
 import math
 import time
 from pathlib import Path
@@ -42,6 +43,7 @@ from ahcrl.training import (
     update_run_state,
     write_config,
 )
+from ahcrl.training.checkpoint import LoadedTrainingCheckpoint
 from ahcrl.training.ppo import policy_surrogate, tensor_range
 
 from .encoder import ACTIONS_PER_SOURCE, MAX_BOARD_SIZE
@@ -136,6 +138,8 @@ EVALUATION_CONFIG_KEYS = {
 }
 RESUME_ALLOWED_OVERRIDE_KEYS = {
     "total_steps",
+    "max_operations",
+    "gamma",
     "epochs",
     "lr",
     "num_envs",
@@ -1213,12 +1217,32 @@ def update_model(
     return result
 
 
+def _prepare_training_run(
+    args: argparse.Namespace,
+    saved_config: dict[str, Any],
+    checkpoint: LoadedTrainingCheckpoint | None,
+) -> Path:
+    run_dir = prepare_run_dir(artifact_dir=args.artifact_dir, resume_dir=None)
+    if checkpoint is not None:
+        source_dir = args.resume_dir.resolve()
+        overrides = {
+            key: {"before": checkpoint.config.get(key, DEFAULT_CONFIG.get(key)), "after": value}
+            for key, value in saved_config.items()
+            if value != checkpoint.config.get(key, DEFAULT_CONFIG.get(key))
+        }
+        lineage = {
+            "source_run_dir": str(source_dir),
+            "source_checkpoint": str(source_dir / "checkpoint_latest.pt"),
+            "global_step": checkpoint.progress.global_step,
+            "update": checkpoint.progress.update,
+            "overrides": overrides,
+        }
+        (run_dir / "resume.json").write_text(json.dumps(lineage, indent=2, sort_keys=True) + "\n")
+    return run_dir
+
+
 def main() -> None:
     args = parse_args()
-    args.run_dir = prepare_run_dir(
-        artifact_dir=args.artifact_dir,
-        resume_dir=args.resume_dir,
-    )
     saved_config = config_for_save(vars(args), runtime_keys=RUNTIME_KEYS)
     seed_cursor = TrainingSeedCursor(args.seed_start, args.seed_stride)
     torch.manual_seed(args.seed_start)
@@ -1285,6 +1309,7 @@ def main() -> None:
     )
     scaler = RunningRewardScaler() if args.reward_scale else None
     global_step = update = 0
+    checkpoint = None
     if args.resume_dir is not None:
         checkpoint = load_latest_training_checkpoint(
             args.resume_dir,
@@ -1317,6 +1342,7 @@ def main() -> None:
                 f"total_steps ({args.total_steps}) must be greater than resumed "
                 f"global_step ({global_step})"
             )
+    args.run_dir = _prepare_training_run(args, saved_config, checkpoint)
     env = RustVecEnv(
         cargo_server_command(RL_TOOLS_MANIFEST),
         args.num_envs,
@@ -1742,6 +1768,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError("timing_log_interval must be non-negative")
     if not math.isfinite(config["proximal_ewma_com"]) or config["proximal_ewma_com"] <= 0.0:
         raise ValueError("proximal_ewma_com must be finite and positive")
+    if not math.isfinite(config["gamma"]) or not 0 < config["gamma"] <= 1:
+        raise ValueError("gamma must be finite and in (0, 1]")
     if config["eval_temperature"] < 0.0:
         raise ValueError("eval_temperature must be non-negative")
     if config["eval_seed_num"] <= 0:

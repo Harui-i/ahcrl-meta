@@ -1,7 +1,9 @@
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 from torch import nn
 
@@ -439,3 +441,134 @@ def test_evaluation_passes_previous_actions_to_policy(monkeypatch) -> None:
     train_ppo.evaluate_policy(model, args, torch.device("cpu"))
     assert model.seen[0].tolist() == [[-1, -1, -1], [-1, -1, -1]]
     assert model.seen[1].tolist() == [[0, -1, -1], [0, -1, -1]]
+
+
+def test_resume_forks_without_changing_source_and_restores_training_state(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    args = parse_args(
+        ["--config", "contests/ahc-072/configs/ppo_smoke.toml", "--optimizer", "adamw"]
+    )
+    args.artifact_dir = tmp_path / "branches"
+    args.max_operations = args.eval_max_operations = 512
+    args.gamma = 0.99
+    config = train_ppo.config_for_save(vars(args), runtime_keys=train_ppo.RUNTIME_KEYS)
+    train_ppo.write_config(source, config)
+    train_ppo.update_run_state(source, global_step=128, update=1, wandb_run_id="source-wandb")
+    model = create_model(args, torch.device("cpu"))
+    master = train_ppo.FP32MasterWeights(model)
+    optimizer = train_ppo.build_optimizer(model=model, master_weights=master, config=config)
+    for parameter in master.parameters:
+        parameter.grad = torch.ones_like(parameter)
+    optimizer.step()
+    master.copy_master_to_model()
+    proximal = train_ppo.ProximalPolicyEWMA(model, master.parameters, args.proximal_ewma_com)
+    proximal.update(master.parameters)
+    scaler = train_ppo.RunningRewardScaler()
+    scaler.scale(torch.tensor([1.0, 3.0]))
+    train_ppo.save_training_checkpoint(
+        source,
+        model=model,
+        optimizer=optimizer,
+        config=config,
+        progress=train_ppo.TrainingProgress(global_step=128, update=1),
+        extras={
+            "master_weights": master.state_dict(),
+            "proximal_policy_ewma": proximal.state_dict(),
+            "reward_scaler": scaler.state_dict(),
+            "seed_cursor": TrainingSeedCursor(0, next_seed_start=2048).state_dict(),
+        },
+    )
+    original_files = {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
+    resumed_args = parse_args(
+        [
+            "--resume-dir",
+            str(source),
+            "--max-operations",
+            "1024",
+            "--eval-max-operations",
+            "1024",
+            "--gamma",
+            "0.999",
+            "--total-steps",
+            "4096",
+        ]
+    )
+    assert resumed_args.rollout_steps == args.rollout_steps
+    captured = {}
+
+    def capture_factory(name, factory):
+        def create(*args, **kwargs):
+            result = factory(*args, **kwargs)
+            captured[name] = result
+            return result
+
+        return create
+
+    for name in ["create_model", "build_optimizer", "ProximalPolicyEWMA", "RunningRewardScaler"]:
+        monkeypatch.setattr(train_ppo, name, capture_factory(name, getattr(train_ppo, name)))
+    monkeypatch.setattr(train_ppo, "parse_args", lambda: resumed_args)
+
+    class StopBeforeRollout(Exception):
+        pass
+
+    def inspect_env(command, num_envs, *, config, seed_start, **kwargs):
+        assert config["max_operations"] == 1024
+        assert seed_start == 2048
+        raise StopBeforeRollout
+
+    monkeypatch.setattr(train_ppo, "RustVecEnv", inspect_env)
+    with pytest.raises(StopBeforeRollout):
+        train_ppo.main()
+
+    restored_model = captured["create_model"]
+    for key, value in model.state_dict().items():
+        torch.testing.assert_close(restored_model.state_dict()[key], value, rtol=0, atol=0)
+    assert captured["RunningRewardScaler"].state_dict() == scaler.state_dict()
+    restored_optimizer = captured["build_optimizer"].state_dict()
+    for key, state in optimizer.state_dict()["state"].items():
+        for name, value in state.items():
+            torch.testing.assert_close(
+                restored_optimizer["state"][key][name], value, rtol=0, atol=0
+            )
+    restored_proximal = captured["ProximalPolicyEWMA"].state_dict()
+    assert restored_proximal["total_weight"] == proximal.total_weight
+    assert restored_proximal["weighted_age"] == proximal.weighted_age
+    for actual, expected in zip(
+        restored_proximal["master_parameters"], proximal.master_parameters, strict=True
+    ):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert {p: p.read_bytes() for p in source.rglob("*") if p.is_file()} == original_files
+    branch = resumed_args.run_dir
+    assert branch != source and train_ppo.get_wandb_run_id(branch) is None
+    lineage = json.loads((branch / "resume.json").read_text())
+    assert lineage["source_checkpoint"] == str(source / "checkpoint_latest.pt")
+    assert lineage["global_step"] == 128 and lineage["update"] == 1
+    assert lineage["overrides"]["max_operations"] == {"before": 512, "after": 1024}
+    assert lineage["overrides"]["gamma"] == {"before": 0.99, "after": 0.999}
+    assert lineage["overrides"]["eval_max_operations"] == {"before": 512, "after": 1024}
+
+
+def test_1024_training_configs_keep_rollout_length_and_discount() -> None:
+    args = parse_args(["--config", "contests/ahc-072/configs/ppo_grid_attention_history_1024.toml"])
+    assert args.max_operations == args.eval_max_operations == 1024
+    assert args.rollout_steps == 512
+    assert args.gamma == 0.99 and args.gae_lambda == 0.95
+    assert args.model_history_length == 8 and args.modula_history_separate_allocation
+
+
+@pytest.mark.parametrize("gamma", [0.0, -0.1, 1.1, float("nan"), float("inf")])
+def test_invalid_discount_is_rejected(gamma) -> None:
+    with pytest.raises(ValueError, match="gamma"):
+        parse_args(["--gamma", str(gamma)])
+
+
+def test_resume_still_rejects_model_changes(tmp_path: Path) -> None:
+    args = parse_args([])
+    train_ppo.write_config(
+        tmp_path, train_ppo.config_for_save(vars(args), runtime_keys=train_ppo.RUNTIME_KEYS)
+    )
+    with pytest.raises(ValueError, match="model_history_length"):
+        parse_args(["--resume-dir", str(tmp_path), "--model-history-length", "8"])

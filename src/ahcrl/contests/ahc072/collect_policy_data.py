@@ -239,6 +239,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--seed-start", type=int, default=0)
     parser.add_argument("--policy-seed", type=int, default=0)
     parser.add_argument("--temperature", type=float)
+    parser.add_argument("--max-operations", type=int, help="override checkpoint episode limit")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     args = parser.parse_args(argv)
     if args.steps <= 0:
@@ -247,6 +248,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--num-envs must be positive")
     if args.env_workers is not None and args.env_workers < 0:
         parser.error("--env-workers must be non-negative")
+    if args.max_operations is not None and not 1 <= args.max_operations <= MAX_OFFICIAL_STEPS:
+        parser.error(f"--max-operations must be in 1..={MAX_OFFICIAL_STEPS}")
     if not 0 <= args.seed_start <= UINT64_MAX:
         parser.error("--seed-start must fit in uint64")
     if not 0 <= args.policy_seed <= UINT64_MAX:
@@ -281,12 +284,19 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     if args.seed_start + num_envs - 1 > UINT64_MAX:
         raise ValueError("initial environment seed range overflows uint64")
 
+    max_operations = (
+        args.max_operations
+        if args.max_operations is not None
+        else int(config.get("max_operations", MAX_OFFICIAL_STEPS))
+    )
+    if not 1 <= max_operations <= MAX_OFFICIAL_STEPS:
+        raise ValueError(f"max_operations must be in 1..={MAX_OFFICIAL_STEPS}")
     environment_config = {
         "fixed_n": config.get("fixed_n"),
         "fixed_k": config.get("fixed_k"),
         "fixed_rho": config.get("fixed_rho"),
         "fixed_beta": config.get("fixed_beta"),
-        "max_operations": int(config.get("max_operations", MAX_OFFICIAL_STEPS)),
+        "max_operations": max_operations,
     }
     seed_cursor = args.seed_start + num_envs
     episode_seeds = [args.seed_start + index for index in range(num_envs)]
@@ -414,6 +424,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "steps": completed_steps,
         "episodes": episode_count,
         "temperature": temperature,
+        "max_operations": max_operations,
         "policy_seed": args.policy_seed,
         "seed_start": args.seed_start,
         "num_envs": num_envs,

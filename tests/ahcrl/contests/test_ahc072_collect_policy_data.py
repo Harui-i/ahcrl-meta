@@ -1,5 +1,11 @@
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
 import torch
 
+from ahcrl.contests.ahc072 import collect_policy_data
 from ahcrl.contests.ahc072.collect_policy_data import _pick_actions, _read_checkpoint
 from ahcrl.contests.ahc072.encoder import ACTION_COUNT
 from ahcrl.contests.ahc072.model import GRID_TOWER_ATTENTION_ARCHITECTURE, PPOModel
@@ -47,3 +53,84 @@ def test_policy_data_collector_loads_and_uses_action_history(tmp_path) -> None:
         history=torch.full((1, 2), -1, dtype=torch.int32),
     )
     assert actions.tolist() == [0]
+
+
+@pytest.mark.parametrize(
+    ("checkpoint_config", "override", "expected"),
+    [
+        ({"max_operations": 512}, None, 512),
+        ({"max_operations": 512}, 1024, 1024),
+        ({}, None, 100_000),
+    ],
+)
+def test_collection_operation_limit_reaches_env_and_metadata(
+    tmp_path, monkeypatch, checkpoint_config, override, expected
+) -> None:
+    class FakeEnv:
+        def __init__(self, command, num_envs, *, config, **kwargs):
+            assert config["max_operations"] == expected
+            self.obs = {
+                "floor": np.ones((1, 20, 20), dtype=np.uint8),
+                "nests": np.zeros((1, 20, 20), dtype=np.uint8),
+                "stacks": np.zeros((1, 8, 20, 20), dtype=np.uint8),
+                "action_mask": np.ones((1, ACTION_COUNT), dtype=np.uint8),
+            }
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def visualizer_data(self):
+            return [("20 4\n", "")]
+
+        def step_mask(self, active, actions):
+            return SimpleNamespace(obs=self.obs, done=np.array([False]))
+
+    monkeypatch.setattr(collect_policy_data, "RustVecEnv", FakeEnv)
+    monkeypatch.setattr(
+        collect_policy_data,
+        "_read_checkpoint",
+        lambda *args: (None, checkpoint_config, {}),
+    )
+    monkeypatch.setattr(
+        collect_policy_data,
+        "_pick_actions",
+        lambda *args, **kwargs: torch.zeros(1, dtype=torch.long),
+    )
+    output = tmp_path / "teacher.bin"
+    options = [
+        "--checkpoint",
+        str(tmp_path / "checkpoint.pt"),
+        "--output",
+        str(output),
+        "--steps",
+        "1",
+        "--num-envs",
+        "1",
+        "--device",
+        "cpu",
+    ]
+    if override is not None:
+        options += ["--max-operations", str(override)]
+    metadata = collect_policy_data.run(collect_policy_data.parse_args(options))
+    assert metadata["max_operations"] == expected
+    assert json.loads(output.with_suffix(".bin.json").read_text())["max_operations"] == expected
+
+
+@pytest.mark.parametrize("limit", [0, -1, 100_001])
+def test_collection_rejects_invalid_operation_limit(limit) -> None:
+    with pytest.raises(SystemExit):
+        collect_policy_data.parse_args(
+            [
+                "--checkpoint",
+                "checkpoint.pt",
+                "--output",
+                "teacher.bin",
+                "--steps",
+                "1",
+                "--max-operations",
+                str(limit),
+            ]
+        )

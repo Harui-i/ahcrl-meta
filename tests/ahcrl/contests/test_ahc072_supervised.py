@@ -376,3 +376,14 @@ def test_short_supervised_training_saves_policy(tmp_path: Path, monkeypatch) -> 
     monkeypatch.setattr(sys, "argv", ["train_supervised", "--config", str(config_path)])
     supervised_main()
     assert len(list((tmp_path / "runs").glob("*/checkpoints/policy_best.pt"))) == 1
+
+
+def test_history_1024_config_and_default_evaluation_limit() -> None:
+    args = parse_args(
+        ["--config", "contests/ahc-072/configs/supervised_grid_attention_history_1024.toml"]
+    )
+    assert args.eval_max_operations == 1024
+    assert args.model_history_length == 8
+    assert args.max_steps == 10000
+    assert args.auxiliary_tasks == ["terrain", "height", "top", "bottom", "color_count"]
+    assert parse_args([]).eval_max_operations == 1024
