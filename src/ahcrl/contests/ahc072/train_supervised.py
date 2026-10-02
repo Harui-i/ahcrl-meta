@@ -6,7 +6,7 @@ import argparse
 import math
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch import nn
@@ -52,6 +52,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "dataset": ROOT / "contests/ahc-072/artifacts/teacher/teacher_data.bin",
     "artifact_dir": ROOT / "contests/ahc-072/artifacts/supervised",
     "epochs": 20,
+    "initial_step": 0,
+    "max_steps": 0,
     "batch_size": 64,
     "log_interval_steps": 100,
     "validation_interval_steps": 1000,
@@ -87,6 +89,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "model_architecture": CNN_ARCHITECTURE,
     "model_attention_blocks": 2,
     "model_attention_heads": 4,
+    "model_history_length": 0,
     "wandb_enabled": False,
     "wandb_project": "ahcrl-meta-ahc072",
     "wandb_entity": None,
@@ -162,6 +165,7 @@ class PolicyNetwork(nn.Module):
         architecture: str = CNN_ARCHITECTURE,
         attention_blocks: int = 2,
         attention_heads: int = 4,
+        history_length: int = 0,
         auxiliary_tasks: tuple[str, ...] = CLASSIFICATION_TASKS,
     ) -> None:
         super().__init__()
@@ -171,7 +175,14 @@ class PolicyNetwork(nn.Module):
             spatial_blocks=blocks,
             attention_blocks=attention_blocks,
             attention_heads=attention_heads,
+            history_length=history_length,
         ).policy
+        self.architecture = architecture
+        self.history_length = history_length
+        self.model_channels = channels
+        self.model_blocks = blocks
+        self.model_attention_blocks = attention_blocks
+        self.model_attention_heads = attention_heads
         self.auxiliary_tasks = auxiliary_tasks
         self.policy.auxiliary_heads = nn.ModuleDict(
             {
@@ -186,8 +197,15 @@ class PolicyNetwork(nn.Module):
     def modula_graph(self):
         return module_to_modula_graph(self.policy, "policy")
 
-    def forward(self, floor, nests, stacks, mask, sources):
-        logits, features = self.policy.forward_with_features(floor, nests, stacks, mask, sources)
+    def forward(self, floor, nests, stacks, mask, sources, history=None):
+        if history is None or history.shape[1] == 0:
+            logits, features = self.policy.forward_with_features(
+                floor, nests, stacks, mask, sources
+            )
+        else:
+            logits, features = cast(Any, self.policy).forward_with_features(
+                floor, nests, stacks, mask, sources, history
+            )
         cells = features.flatten(2).transpose(1, 2)
         outputs = {task: self.policy.auxiliary_heads[task](cells) for task in self.auxiliary_tasks}
         if "color_count" in outputs:
@@ -200,8 +218,9 @@ class PolicyNetwork(nn.Module):
 class PolicyDataset(Dataset[tuple[torch.Tensor, ...]]):
     """Add episode dimensions needed to mask padded cells and absent colors."""
 
-    def __init__(self, data: TeacherDataset) -> None:
+    def __init__(self, data: TeacherDataset, history_length: int = 0) -> None:
         self.data = data
+        self.history_length = history_length
 
     def __len__(self) -> int:
         return len(self.data)
@@ -209,11 +228,16 @@ class PolicyDataset(Dataset[tuple[torch.Tensor, ...]]):
     def __getitem__(self, index: int) -> tuple[torch.Tensor, ...]:
         episode, _ = self.data.locate(index)
         n, k = self.data.dimensions[episode]
-        return (*self.data[index], torch.tensor(n), torch.tensor(k))
+        return (
+            *self.data[index],
+            torch.tensor(n),
+            torch.tensor(k),
+            self.data.action_history(index, self.history_length),
+        )
 
 
 def _build_auxiliary_targets(batch) -> dict[str, torch.Tensor]:
-    floor, nests, stacks, _actions, n, k = batch
+    floor, nests, stacks, _actions, n, k = batch[:6]
     floor, nests, stacks = floor.long(), nests.long(), stacks.long()
     coords = torch.arange(MAX_BOARD_SIZE, device=floor.device)
     inside = (coords[None, :, None] < n[:, None, None]) & (coords[None, None, :] < n[:, None, None])
@@ -256,7 +280,8 @@ def _loss_and_accuracy(
     device: torch.device,
     auxiliary_loss_weight: float = 1.0,
 ):
-    floor, nests, stacks, actions, n, k = (value.to(device) for value in batch)
+    floor, nests, stacks, actions, n, k = (value.to(device) for value in batch[:6])
+    history = batch[6].to(device) if len(batch) > 6 and batch[6].shape[1] else None
     mask = _action_mask(floor, stacks)
     if not bool(mask.gather(1, actions[:, None]).all().item()):
         raise ValueError("teacher dataset contains an illegal action")
@@ -266,7 +291,9 @@ def _loss_and_accuracy(
     selected_mask = mask.reshape(-1, BOARD_AREA, ACTIONS_PER_SOURCE)[
         torch.arange(actions.shape[0], device=device), sources
     ]
-    (source_logits, local_logits), auxiliary_outputs = model(floor, nests, stacks, mask, sources)
+    (source_logits, local_logits), auxiliary_outputs = model(
+        floor, nests, stacks, mask, sources, history
+    )
     source_logits = source_logits.float().masked_fill(~source_mask, -1e9)
     local_logits = local_logits.float().masked_fill(~selected_mask, -1e9)
     source_loss = nn.functional.cross_entropy(source_logits, sources)
@@ -301,13 +328,14 @@ def _loss_and_accuracy(
 def load_policy_checkpoint(
     path: Path,
     *,
-    model: PPOModel,
+    model: PPOModel | PolicyNetwork,
     device: torch.device,
     model_channels: int,
     model_blocks: int,
     model_architecture: str = CNN_ARCHITECTURE,
     model_attention_blocks: int = 2,
     model_attention_heads: int = 4,
+    model_history_length: int = 0,
 ) -> None:
     payload = torch.load(path, map_location=device, weights_only=False)
     if not isinstance(payload, dict) or payload.get("format") not in {
@@ -331,14 +359,29 @@ def load_policy_checkpoint(
         or payload.get("model_attention_heads") != model_attention_heads
     ):
         raise ValueError("supervised checkpoint attention shape does not match PPO configuration")
+    if payload.get("model_history_length", 0) != model_history_length:
+        raise ValueError("supervised checkpoint history length does not match PPO configuration")
     if not isinstance(payload.get("policy"), dict):
         raise ValueError("supervised checkpoint is missing policy weights")
-    model.policy.load_state_dict(payload["policy"], strict=True)
+    if getattr(model, "history_length", 0) != model_history_length:
+        raise ValueError("model history length does not match requested checkpoint shape")
+    if isinstance(model, PolicyNetwork):
+        missing, unexpected = model.policy.load_state_dict(payload["policy"], strict=False)
+        expected_missing = {
+            key for key in model.policy.state_dict() if key.startswith("auxiliary_heads.")
+        }
+        if set(missing) != expected_missing or unexpected:
+            raise ValueError("supervised checkpoint policy parameters do not match model")
+        if isinstance(payload.get("auxiliary_heads"), dict):
+            model.policy.auxiliary_heads.load_state_dict(payload["auxiliary_heads"], strict=True)
+    else:
+        model.policy.load_state_dict(payload["policy"], strict=True)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Train AHC072 policy from Rust teacher data")
     parser.add_argument("--config", type=Path)
+    parser.add_argument("--init-checkpoint", type=Path)
     for key, default in DEFAULT_CONFIG.items():
         if key in WANDB_KEYS:
             continue
@@ -367,6 +410,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--wandb-tag", dest="wandb_tags", action="append", default=argparse.SUPPRESS
     )
     cli = vars(parser.parse_args(argv))
+    init_checkpoint = cli.pop("init_checkpoint", None)
     config = resolve_config(
         DEFAULT_CONFIG,
         cli_values=cli,
@@ -375,6 +419,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         allowed_resume_override_keys=(),
         path_keys=("dataset", "artifact_dir"),
     )
+    config["init_checkpoint"] = init_checkpoint
     for key in (
         "epochs",
         "batch_size",
@@ -391,6 +436,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ):
         if not isinstance(config[key], int) or config[key] <= 0:
             raise ValueError(f"{key} must be positive")
+    if not isinstance(config["initial_step"], int) or config["initial_step"] < 0:
+        raise ValueError("initial_step must be a nonnegative integer")
+    if not isinstance(config["max_steps"], int) or config["max_steps"] < 0:
+        raise ValueError("max_steps must be a nonnegative integer")
+    if config["max_steps"] and config["max_steps"] <= config["initial_step"]:
+        raise ValueError("max_steps must be greater than initial_step")
     tasks = config["auxiliary_tasks"]
     if (
         not isinstance(tasks, list)
@@ -423,6 +474,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         GRID_TOWER_ATTENTION_ARCHITECTURE,
     } and (config["model_channels"] % config["model_attention_heads"]):
         raise ValueError("attention heads must divide channels")
+    if (
+        not isinstance(config["model_history_length"], int)
+        or config["model_history_length"] < 0
+        or (
+            config["model_history_length"]
+            and config["model_architecture"] != GRID_TOWER_ATTENTION_ARCHITECTURE
+        )
+    ):
+        raise ValueError("model history requires grid tower attention architecture")
     if not math.isfinite(config["lr"]) or config["lr"] <= 0:
         raise ValueError("lr must be positive and finite")
     return argparse.Namespace(**config)
@@ -443,13 +503,15 @@ def main() -> None:
             if len(train_data) == 0 or len(valid_data) == 0:
                 raise ValueError("both training and validation need teacher actions")
             train_loader = DataLoader(
-                PolicyDataset(train_data),
+                PolicyDataset(train_data, args.model_history_length),
                 batch_size=args.batch_size,
                 shuffle=True,
                 num_workers=args.num_workers,
             )
             valid_loader = DataLoader(
-                PolicyDataset(valid_data), batch_size=args.batch_size, num_workers=args.num_workers
+                PolicyDataset(valid_data, args.model_history_length),
+                batch_size=args.batch_size,
+                num_workers=args.num_workers,
             )
             device = torch.device(
                 "cuda"
@@ -465,13 +527,30 @@ def main() -> None:
                 architecture=args.model_architecture,
                 attention_blocks=args.model_attention_blocks,
                 attention_heads=args.model_attention_heads,
+                history_length=args.model_history_length,
                 auxiliary_tasks=tuple(args.auxiliary_tasks),
             ).to(device)
+            if args.init_checkpoint is not None:
+                load_policy_checkpoint(
+                    args.init_checkpoint,
+                    model=model,
+                    device=device,
+                    model_channels=args.model_channels,
+                    model_blocks=args.model_blocks,
+                    model_architecture=args.model_architecture,
+                    model_attention_blocks=args.model_attention_blocks,
+                    model_attention_heads=args.model_attention_heads,
+                    model_history_length=args.model_history_length,
+                )
             master = FP32MasterWeights(model)
             optimizer: OptimizerLike = build_optimizer(
                 model=model, master_weights=master, config=vars(args)
             )
-            if isinstance(optimizer, HybridModularOptimizer) and args.modula_initialize:
+            if (
+                isinstance(optimizer, HybridModularOptimizer)
+                and args.modula_initialize
+                and args.init_checkpoint is None
+            ):
                 optimizer.initialize_modular_parameters()
                 master.copy_master_to_model()
             run_dir = prepare_run_dir(artifact_dir=args.artifact_dir, resume_dir=None)
@@ -492,7 +571,8 @@ def main() -> None:
                 step_metric="optimizer_step",
             )
             best_loss = float("inf")
-            step = 0
+            step = args.initial_step
+            stop_training = False
             started = time.time()
             try:
                 for epoch in range(1, args.epochs + 1):
@@ -521,7 +601,8 @@ def main() -> None:
                         optimizer.step()
                         master.copy_master_to_model()
                         step += 1
-                        is_epoch_end = batch_index + 1 == len(train_loader)
+                        reached_max_steps = bool(args.max_steps and step >= args.max_steps)
+                        is_epoch_end = batch_index + 1 == len(train_loader) or reached_max_steps
                         validate = step % args.validation_interval_steps == 0 or is_epoch_end
                         metrics: dict[str, float | int] = {
                             "optimizer_step": step,
@@ -597,6 +678,7 @@ def main() -> None:
                                         "model_architecture": args.model_architecture,
                                         "model_attention_blocks": args.model_attention_blocks,
                                         "model_attention_heads": args.model_attention_heads,
+                                        "model_history_length": args.model_history_length,
                                         "policy": {
                                             key: value
                                             for key, value in model.policy.state_dict().items()
@@ -626,6 +708,7 @@ def main() -> None:
                                     eval_fixed_rho=args.eval_fixed_rho,
                                     eval_fixed_beta=args.eval_fixed_beta,
                                     eval_max_operations=args.eval_max_operations,
+                                    model_history_length=args.model_history_length,
                                 )
                                 eval_metrics, eval_result = evaluate_policy(
                                     model.policy, eval_args, device
@@ -641,6 +724,7 @@ def main() -> None:
                                         "model_architecture": args.model_architecture,
                                         "model_attention_blocks": args.model_attention_blocks,
                                         "model_attention_heads": args.model_attention_heads,
+                                        "model_history_length": args.model_history_length,
                                         "policy": {
                                             key: value
                                             for key, value in model.policy.state_dict().items()
@@ -691,6 +775,11 @@ def main() -> None:
                             )
                             if wandb_run is not None:
                                 wandb_run.log(metrics, step=step)
+                        if reached_max_steps:
+                            stop_training = True
+                            break
+                    if stop_training:
+                        break
             finally:
                 finish_wandb(wandb_run)
         finally:

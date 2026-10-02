@@ -1241,6 +1241,7 @@ def main() -> None:
                 model_architecture=args.model_architecture,
                 model_attention_blocks=args.model_attention_blocks,
                 model_attention_heads=args.model_attention_heads,
+                model_history_length=args.model_history_length,
             )
         else:
             load_initial_model(

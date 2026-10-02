@@ -27,7 +27,7 @@ from ahcrl.contests.ahc072.train_supervised import (
 from ahcrl.contests.ahc072.train_supervised import main as supervised_main
 
 
-def _write_dataset(path: Path) -> None:
+def _write_dataset(path: Path, actions: tuple[int, ...] = (3,)) -> None:
     floor = np.zeros((20, 20), dtype=np.uint8)
     floor[:12, :12] = 1
     nests = np.zeros((20, 20), dtype=np.uint8)
@@ -42,9 +42,10 @@ def _write_dataset(path: Path) -> None:
         for seed in (11, 12):
             file.write(struct.pack("<QBB", seed, 12, 4))
             file.write(floor.tobytes() + nests.tobytes())
-            file.write(struct.pack("<I", 1))
-            file.write(stacks.tobytes())
-            file.write(struct.pack("<I", 3))
+            file.write(struct.pack("<I", len(actions)))
+            for action in actions:
+                file.write(stacks.tobytes())
+                file.write(struct.pack("<I", action))
 
 
 def test_dataset_round_trip_and_seed_split(tmp_path: Path) -> None:
@@ -66,6 +67,19 @@ def test_dataset_round_trip_and_seed_split(tmp_path: Path) -> None:
             assert len(view) == 1
         finally:
             view.close()
+    finally:
+        dataset.close()
+
+
+def test_teacher_action_history_resets_at_episode_boundaries(tmp_path: Path) -> None:
+    path = tmp_path / "teacher.bin"
+    _write_dataset(path, actions=(3, 7, 11))
+    dataset = TeacherDataset(path)
+    try:
+        assert dataset.action_history(0, 3).tolist() == [-1, -1, -1]
+        assert dataset.action_history(1, 3).tolist() == [3, -1, -1]
+        assert dataset.action_history(2, 3).tolist() == [7, 3, -1]
+        assert dataset.action_history(3, 3).tolist() == [-1, -1, -1]
     finally:
         dataset.close()
 
@@ -246,6 +260,67 @@ def test_grid_tower_attention_supervised_config() -> None:
         attention_heads=2,
     )
     assert model.policy.all_cells
+
+
+def test_grid_tower_attention_history_supervised_config() -> None:
+    args = parse_args(
+        [
+            "--model-architecture",
+            GRID_TOWER_ATTENTION_ARCHITECTURE,
+            "--model-history-length",
+            "8",
+        ]
+    )
+    assert args.model_history_length == 8
+
+
+def test_history_checkpoint_restores_policy_and_auxiliary_heads(tmp_path: Path) -> None:
+    kwargs = {
+        "architecture": GRID_TOWER_ATTENTION_ARCHITECTURE,
+        "attention_blocks": 1,
+        "attention_heads": 2,
+        "history_length": 8,
+    }
+    trained = PolicyNetwork(8, 1, **kwargs)
+    checkpoint = tmp_path / "policy_step_5000.pt"
+    torch.save(
+        {
+            "format": "ahc072_supervised_policy_v3",
+            "model_architecture": GRID_TOWER_ATTENTION_ARCHITECTURE,
+            "model_channels": 8,
+            "model_blocks": 1,
+            "model_attention_blocks": 1,
+            "model_attention_heads": 2,
+            "model_history_length": 8,
+            "policy": {
+                key: value
+                for key, value in trained.policy.state_dict().items()
+                if not key.startswith("auxiliary_heads.")
+            },
+            "auxiliary_heads": trained.policy.auxiliary_heads.state_dict(),
+        },
+        checkpoint,
+    )
+    resumed = PolicyNetwork(8, 1, **kwargs)
+    load_policy_checkpoint(
+        checkpoint,
+        model=resumed,
+        device=torch.device("cpu"),
+        model_channels=8,
+        model_blocks=1,
+        model_architecture=GRID_TOWER_ATTENTION_ARCHITECTURE,
+        model_attention_blocks=1,
+        model_attention_heads=2,
+        model_history_length=8,
+    )
+    for key, value in trained.policy.state_dict().items():
+        assert torch.equal(resumed.policy.state_dict()[key], value)
+
+
+def test_supervised_step_limit_config() -> None:
+    args = parse_args(["--initial-step", "2258", "--max-steps", "5000"])
+    assert args.initial_step == 2258
+    assert args.max_steps == 5000
 
 
 def test_short_tower_attention_supervised_training(tmp_path: Path, monkeypatch) -> None:

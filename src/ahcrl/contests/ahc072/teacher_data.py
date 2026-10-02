@@ -100,6 +100,25 @@ class TeacherDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, tor
         sample_offset = samples_offset + (index - self._starts[episode_position]) * SAMPLE_BYTES
         return episode_index, sample_offset
 
+    def action_history(self, index: int, length: int) -> torch.Tensor:
+        """Return prior episode actions, newest first, padded with -1."""
+        if length < 0:
+            raise ValueError("history length must be nonnegative")
+        episode_index, sample_offset = self.locate(index)
+        _, _, samples_offset, _ = self.episodes[episode_index]
+        position = (sample_offset - samples_offset) // SAMPLE_BYTES
+        actions = []
+        for distance in range(1, length + 1):
+            prior_position = position - distance
+            if prior_position < 0:
+                actions.append(-1)
+                continue
+            action_offset = samples_offset + prior_position * SAMPLE_BYTES + STACK_BYTES
+            actions.append(
+                int.from_bytes(self._mapping[action_offset : action_offset + 4], "little")
+            )
+        return torch.tensor(actions, dtype=torch.int32)
+
     def close(self) -> None:
         self._mapping.close()
         self._file.close()
