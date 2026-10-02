@@ -21,7 +21,7 @@ from ahcrl.envs import RustVecEnv, cargo_server_command
 from .encoder import ACTIONS_PER_SOURCE, MAX_BOARD_SIZE, MAX_STACK_HEIGHT
 from .model import CNN_ARCHITECTURE, PPOModel
 from .teacher_data import MAGIC
-from .train_ppo import MODEL_DTYPE
+from .train_ppo import MODEL_DTYPE, _advance_action_history
 from .train_ppo import ROOT as PROJECT_ROOT
 
 RL_TOOLS_MANIFEST = PROJECT_ROOT / "contests" / "ahc-072" / "rl-tools" / "Cargo.toml"
@@ -157,6 +157,7 @@ def _read_checkpoint(
         spatial_blocks=blocks,
         attention_blocks=attention_blocks,
         attention_heads=attention_heads,
+        history_length=int(config.get("model_history_length", 0)),
         context=context,
     ).to(device=device)
     if device.type == "cuda":
@@ -181,13 +182,14 @@ def _pick_actions(
     *,
     temperature: float,
     generator: torch.Generator,
+    history: torch.Tensor | None = None,
 ) -> torch.Tensor:
     floor, nests, stacks, action_mask = observations
     mask = action_mask.bool()
     batch_size = floor.shape[0]
     source_mask = mask.reshape(batch_size, BOARD_AREA, ACTIONS_PER_SOURCE).any(dim=-1)
     with torch.inference_mode():
-        context = model.actor_context(floor, nests, stacks, action_mask)
+        context = model.actor_context(floor, nests, stacks, action_mask, history=history)
         source_logits = context[0].float()
         if not bool(torch.isfinite(source_logits).all().item()):
             raise FloatingPointError("non-finite source logits during policy data collection")
@@ -289,6 +291,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     seed_cursor = args.seed_start + num_envs
     episode_seeds = [args.seed_start + index for index in range(num_envs)]
     policy_generator = torch.Generator(device=device).manual_seed(args.policy_seed)
+    history_length = int(config.get("model_history_length", 0))
+    history_state = (
+        torch.full((num_envs, history_length), -1, dtype=torch.int32) if history_length else None
+    )
     started = time.perf_counter()
     completed_steps = 0
     last_report = 0
@@ -326,11 +332,13 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     active = np.zeros(num_envs, dtype=np.bool_)
                     active[:take] = True
                     observations = _model_observations(obs, device)
+                    history = None if history_state is None else history_state.to(device)
                     actions = _pick_actions(
                         model,
                         observations,
                         temperature=temperature,
                         generator=policy_generator,
+                        history=history,
                     )
                     action_values = actions.cpu().numpy()
 
@@ -342,6 +350,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
                     result = env.step_mask(active, action_values)
                     obs = result.obs
+                    if history_state is not None:
+                        _advance_action_history(
+                            history_state,
+                            torch.from_numpy(action_values),
+                            torch.from_numpy(result.done),
+                        )
                     completed_steps += take
                     done = result.done & active
                     for slot in np.flatnonzero(done):
