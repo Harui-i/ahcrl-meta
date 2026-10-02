@@ -112,6 +112,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "model_blocks": 4,
     "model_attention_blocks": 2,
     "model_attention_heads": 4,
+    "model_history_length": 0,
+    "modula_history_separate_allocation": False,
     "wandb_enabled": False,
     "wandb_project": "ahcrl-meta",
     "wandb_entity": None,
@@ -304,6 +306,7 @@ def create_model(args: argparse.Namespace, device: torch.device) -> PPOModel:
         spatial_blocks=args.model_blocks,
         attention_blocks=args.model_attention_blocks,
         attention_heads=args.model_attention_heads,
+        history_length=args.model_history_length,
         context=args.model_context,
         board_size=MAX_BOARD_SIZE,
     ).to(device=device)
@@ -316,9 +319,14 @@ OBSERVATION_KEYS = ("floor", "nests", "stacks", "action_mask")
 
 
 def _model_forward(
-    model: nn.Module, observations: tuple[torch.Tensor, ...], source_ids: torch.Tensor
+    model: nn.Module,
+    observations: tuple[torch.Tensor, ...],
+    source_ids: torch.Tensor,
+    history: torch.Tensor | None = None,
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
-    return model(*observations, source_ids)  # type: ignore[call-arg]
+    if history is None:
+        return model(*observations, source_ids)  # type: ignore[call-arg]
+    return model(*observations, source_ids, history)  # type: ignore[call-arg]
 
 
 def _model_source_logits(model: nn.Module, observations: tuple[torch.Tensor, ...]) -> torch.Tensor:
@@ -335,9 +343,14 @@ def _model_policy_logits(
 
 
 def _proximal_policy_logits(
-    model: nn.Module, observations: tuple[torch.Tensor, ...], source_ids: torch.Tensor
+    model: nn.Module,
+    observations: tuple[torch.Tensor, ...],
+    source_ids: torch.Tensor,
+    history: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return model(*observations, source_ids)  # type: ignore[call-arg]
+    if history is None:
+        return model(*observations, source_ids)  # type: ignore[call-arg]
+    return model(*observations, source_ids, history)  # type: ignore[call-arg]
 
 
 def _model_value(model: nn.Module, observations: tuple[torch.Tensor, ...]) -> torch.Tensor:
@@ -490,6 +503,15 @@ def _observation_tensors(
     return tuple(_to_model_tensor(obs[key], device) for key in OBSERVATION_KEYS)
 
 
+def _advance_action_history(
+    history: torch.Tensor, actions: torch.Tensor, done: torch.Tensor
+) -> None:
+    """Store newest actions first, then clear slots that started new episodes."""
+    history[:, 1:] = history[:, :-1].clone()
+    history[:, 0] = actions.to(device=history.device, dtype=history.dtype)
+    history[done.to(device=history.device, dtype=torch.bool)] = -1
+
+
 def _flatten_observations(
     stored: dict[str, torch.Tensor],
     *,
@@ -517,6 +539,7 @@ def evaluate_policy(
 ) -> tuple[dict[str, float | int], FixedSeedEvaluation]:
     """現在の方策を固定 seed 集合で評価し、W&B メトリクスも返す。"""
     generators: dict[int, torch.Generator] = {}
+    histories: dict[int, torch.Tensor] = {}
 
     def make_env(num_envs: int, seed_start: int, seed_stride: int) -> RustVecEnv:
         return RustVecEnv(
@@ -540,8 +563,19 @@ def evaluate_policy(
     ) -> np.ndarray:
         encoded = _observation_tensors(obs, device)
         mask = encoded[-1].bool()
+        history = None
+        history_length = getattr(args, "model_history_length", 0)
+        if history_length:
+            history = torch.stack(
+                [
+                    histories.setdefault(
+                        int(seed), torch.full((history_length,), -1, dtype=torch.int32)
+                    )
+                    for seed in seeds
+                ]
+            ).to(device)
         with torch.inference_mode():
-            context = model.actor_context(*encoded)  # type: ignore[attr-defined]
+            context = model.actor_context(*(encoded + (() if history is None else (history,))))  # type: ignore[attr-defined]
             source_logits = context[0]
             if not bool(torch.isfinite(source_logits).all().item()):
                 raise FloatingPointError("non-finite source logits during evaluation")
@@ -580,6 +614,15 @@ def evaluate_policy(
                         generator=generators[int(seeds[index])],
                     ).squeeze(0)
             actions = source * ACTIONS_PER_SOURCE + parameter
+        if history is not None:
+            updated = history.cpu()
+            _advance_action_history(
+                updated,
+                actions.cpu(),
+                torch.from_numpy(~active),
+            )
+            for index in np.flatnonzero(active):
+                histories[int(seeds[index])] = updated[index].clone()
         return actions.cpu().numpy()
 
     was_training = model.training
@@ -609,6 +652,7 @@ def collect_rollout(
     *,
     seed_cursor: TrainingSeedCursor,
     rollout_buffer: RolloutBuffer | None = None,
+    history_state: torch.Tensor | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, np.ndarray], dict[str, float]]:
     if rollout_buffer is None:
         model_device = device if device.type == "cuda" else torch.device("cpu")
@@ -636,6 +680,15 @@ def collect_rollout(
                 "masks": RolloutFieldSpec(
                     tuple(obs["action_mask"].shape[1:]), torch.bool, torch.device("cpu")
                 ),
+                **(
+                    {
+                        "history": RolloutFieldSpec(
+                            (args.model_history_length,), torch.int32, torch.device("cpu")
+                        )
+                    }
+                    if history_state is not None
+                    else {}
+                ),
             },
         )
     rollout_buffer.reset()
@@ -659,7 +712,8 @@ def collect_rollout(
         _synchronize_device(device)
         forward_started = time.perf_counter()
         with torch.inference_mode():
-            context = model.actor_context(*encoded)  # type: ignore[attr-defined]
+            history = None if history_state is None else history_state.to(device)
+            context = model.actor_context(*(encoded + (() if history is None else (history,))))  # type: ignore[attr-defined]
             source_logits = context[0]
             if not bool(torch.isfinite(source_logits).all().item()):
                 raise FloatingPointError("non-finite source logits during rollout")
@@ -695,7 +749,10 @@ def collect_rollout(
             dones=torch.from_numpy(result.done.astype(np.float32)),
             scores=torch.from_numpy(result.score.copy()),
             masks=mask.cpu(),
+            **({"history": history_state} if history_state is not None else {}),
         )
+        if history_state is not None:
+            _advance_action_history(history_state, action_cpu, torch.from_numpy(result.done))
         obs = result.obs
         if result.done.any():
             obs = env.reset_done(
@@ -804,6 +861,7 @@ def update_model(
     advantages = rollout["advantages"].flatten()
     returns = rollout["returns"].flatten()
     masks = rollout["masks"].flatten(0, 1)
+    histories = rollout["history"].flatten(0, 1) if "history" in rollout else None
     advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
     batch_size = observations[0].shape[0]
     minibatch_size = min(args.minibatch_size, batch_size)
@@ -866,7 +924,8 @@ def update_model(
                 _synchronize_device(device)
             model_forward_started = time.perf_counter()
             source_ids = torch.div(action_batch, ACTIONS_PER_SOURCE, rounding_mode="floor")
-            logits, value = _model_forward(model, observation_batch, source_ids)
+            history_batch = None if histories is None else histories[index].to(device)
+            logits, value = _model_forward(model, observation_batch, source_ids, history_batch)
             if profile_timing:
                 _synchronize_device(device)
             model_forward_elapsed = time.perf_counter() - model_forward_started
@@ -903,7 +962,7 @@ def update_model(
                 proximal_forward_started = time.perf_counter()
                 with torch.inference_mode():
                     proximal_logits = _proximal_policy_logits(
-                        proximal_model, observation_batch, source_ids
+                        proximal_model, observation_batch, source_ids, history_batch
                     )
                     if not all(bool(torch.isfinite(part).all().item()) for part in proximal_logits):
                         raise FloatingPointError("non-finite proximal policy logits")
@@ -1184,9 +1243,26 @@ def main() -> None:
                 model_attention_heads=args.model_attention_heads,
             )
         else:
-            load_initial_model(args.init_checkpoint, model=raw_model, device=device)
+            load_initial_model(
+                args.init_checkpoint,
+                model=raw_model,
+                device=device,
+                new_parameter_prefixes=("policy.history_attention.",)
+                if args.model_history_length
+                else (),
+            )
     master_weights = FP32MasterWeights(raw_model)
-    optimizer = build_optimizer(model=raw_model, master_weights=master_weights, config=vars(args))
+    target_norm_overrides = (
+        raw_model.modula_graph_without_history().allocate()
+        if args.modula_history_separate_allocation
+        else None
+    )
+    optimizer = build_optimizer(
+        model=raw_model,
+        master_weights=master_weights,
+        config=vars(args),
+        target_norm_overrides=target_norm_overrides,
+    )
     if (
         isinstance(optimizer, HybridModularOptimizer)
         and device.type == "cuda"
@@ -1269,6 +1345,11 @@ def main() -> None:
             else proximal_ewma.model,
         )
     obs = env.obs
+    history_state = (
+        torch.full((args.num_envs, args.model_history_length), -1, dtype=torch.int32)
+        if args.model_history_length
+        else None
+    )
     rollout_buffer = RolloutBuffer(
         args.rollout_steps,
         args.num_envs,
@@ -1294,8 +1375,20 @@ def main() -> None:
             "masks": RolloutFieldSpec(
                 tuple(obs["action_mask"].shape[1:]), torch.bool, torch.device("cpu")
             ),
+            **(
+                {
+                    "history": RolloutFieldSpec(
+                        (args.model_history_length,), torch.int32, torch.device("cpu")
+                    )
+                }
+                if history_state is not None
+                else {}
+            ),
         },
     )
+    if args.init_checkpoint is not None:
+        # Both branches use the same sampling stream after different model initializations.
+        torch.manual_seed(args.seed_start)
     started = time.time()
     timing_totals = {
         "forward_seconds": 0.0,
@@ -1350,6 +1443,7 @@ def main() -> None:
                 scaler,
                 seed_cursor=seed_cursor,
                 rollout_buffer=rollout_buffer,
+                history_state=history_state,
             )
             stats = update_model(
                 model,
@@ -1612,6 +1706,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError("unsupported encoder context")
     if config["model_context"] == "attention" and config["model_architecture"] != CNN_ARCHITECTURE:
         raise ValueError("cell attention context requires CNN architecture")
+    if config["model_history_length"] < 0 or (
+        config["model_history_length"]
+        and config["model_architecture"] != GRID_TOWER_ATTENTION_ARCHITECTURE
+    ):
+        raise ValueError("model_history_length requires grid tower attention architecture")
+    if config["modula_history_separate_allocation"] and (
+        config["optimizer"] != "modula" or not config["model_history_length"]
+    ):
+        raise ValueError("separate history allocation requires Modula and action history")
     for key in (
         "model_channels",
         "model_blocks",

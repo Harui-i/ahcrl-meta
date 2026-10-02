@@ -1,8 +1,11 @@
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import torch
 from torch import nn
 
+from ahcrl.contests.ahc072 import train_ppo
 from ahcrl.contests.ahc072.encoder import ACTION_COUNT, ACTIONS_PER_SOURCE, MAX_COLORS
 from ahcrl.contests.ahc072.model import (
     GRID_TOWER_ATTENTION_ARCHITECTURE,
@@ -12,13 +15,18 @@ from ahcrl.contests.ahc072.model import (
 )
 from ahcrl.contests.ahc072.train_ppo import (
     DEFAULT_CONFIG,
+    _advance_action_history,
     _model_policy_logits,
     _policy_distributions,
     _PPOInferenceMethods,
+    collect_rollout,
     create_model,
     parse_args,
     update_model,
 )
+from ahcrl.envs import RustVecEnv
+from ahcrl.training import FixedSeedEvaluation, TrainingSeedCursor
+from ahcrl.training.checkpoint import load_initial_model
 
 
 def test_policy_logits_supports_actor_only_supervised_model() -> None:
@@ -185,6 +193,27 @@ def test_ppo_modula_config_enables_wandb_and_modula() -> None:
     assert isinstance(args.artifact_dir, Path)
 
 
+def test_separate_history_allocation_requires_modula_and_history() -> None:
+    options = [
+        "--model-architecture",
+        GRID_TOWER_ATTENTION_ARCHITECTURE,
+        "--model-history-length",
+        "8",
+        "--modula-history-separate-allocation",
+    ]
+    assert parse_args(options).modula_history_separate_allocation
+    for invalid in (
+        [*options, "--model-history-length", "0"],
+        [*options, "--optimizer", "adamw"],
+    ):
+        try:
+            parse_args(invalid)
+        except ValueError as error:
+            assert "separate history allocation" in str(error)
+        else:
+            raise AssertionError("invalid separate history allocation was accepted")
+
+
 def test_tower_attention_ppo_config_requires_eager_mode() -> None:
     args = parse_args(["--config", "contests/ahc-072/configs/ppo_transformer.toml"])
     assert args.model_architecture == TOWER_ATTENTION_ARCHITECTURE
@@ -264,3 +293,149 @@ def test_update_transfers_action_masks_by_minibatch(monkeypatch) -> None:
 
     assert stats["minibatch_count"] == 3
     assert sorted(mask_transfer_sizes) == [1, 1, 2, 2, 2, 2]
+
+
+def test_action_history_keeps_newest_first_and_clears_done_slots() -> None:
+    history = torch.full((2, 3), -1, dtype=torch.int32)
+    _advance_action_history(history, torch.tensor([10, 20]), torch.tensor([False, True]))
+    assert history.tolist() == [[10, -1, -1], [-1, -1, -1]]
+    _advance_action_history(history, torch.tensor([11, 21]), torch.tensor([False, False]))
+    assert history.tolist() == [[11, 10, -1], [21, -1, -1]]
+
+
+def test_action_history_survives_rollout_and_resets_on_done() -> None:
+    class SimplePolicy(nn.Module):
+        def actor_context(self, floor, nests, stacks, mask, history):
+            assert history.shape == (2, 3)
+            return (torch.zeros(2, 400),)
+
+        def policy_logits_from_context(self, floor, source, context):
+            return context[0], torch.zeros(2, ACTIONS_PER_SOURCE)
+
+        def value_predictions(self, floor, nests, stacks, mask):
+            return torch.zeros(floor.shape[0])
+
+    class SimpleEnv(RustVecEnv):
+        def __init__(self) -> None:
+            self.steps = 0
+            self.obs = {
+                "floor": np.ones((2, 20, 20), dtype=np.uint8),
+                "nests": np.zeros((2, 20, 20), dtype=np.uint8),
+                "stacks": np.zeros((2, 8, 20, 20), dtype=np.uint8),
+                "action_mask": np.zeros((2, ACTION_COUNT), dtype=np.uint8),
+            }
+            self.obs["action_mask"][:, 0] = 1
+
+        def step(self, actions):
+            assert actions.tolist() == [0, 0]
+            self.steps += 1
+            return SimpleNamespace(
+                obs=self.obs,
+                reward=np.zeros(2, dtype=np.float32),
+                done=np.array([self.steps == 1, False]),
+                score=np.zeros(2, dtype=np.int64),
+            )
+
+        def reset_done(self, done, seed_start, seed_stride):
+            return self.obs
+
+    args = parse_args(["--model-architecture", GRID_TOWER_ATTENTION_ARCHITECTURE])
+    args.num_envs = 2
+    args.rollout_steps = 2
+    args.model_history_length = 3
+    history = torch.full((2, 3), -1, dtype=torch.int32)
+    env = SimpleEnv()
+    rollout, _, _ = collect_rollout(
+        SimplePolicy(),
+        env,
+        env.obs,
+        args,
+        torch.device("cpu"),
+        None,
+        seed_cursor=TrainingSeedCursor(0, 1),
+        history_state=history,
+    )
+    assert rollout["history"].tolist() == [
+        [[-1, -1, -1], [-1, -1, -1]],
+        [[-1, -1, -1], [0, -1, -1]],
+    ]
+    assert history.tolist() == [[0, -1, -1], [0, 0, -1]]
+
+
+def test_initial_checkpoint_only_allows_new_history_parameters(tmp_path: Path) -> None:
+    class Extended(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.base = nn.Linear(2, 2)
+            self.history = nn.Linear(2, 2)
+
+    model = Extended()
+    path = tmp_path / "initial.pt"
+    torch.save(
+        {
+            "format_version": 1,
+            "model": {"base.weight": torch.ones(2, 2), "base.bias": torch.zeros(2)},
+            "optimizer": {},
+            "config": {},
+            "progress": {"global_step": 1, "update": 1},
+            "rng": {"torch": torch.get_rng_state(), "numpy": np.random.get_state()},
+            "extras": {},
+        },
+        path,
+    )
+    load_initial_model(
+        path,
+        model=model,
+        device=torch.device("cpu"),
+        new_parameter_prefixes=("history.",),
+    )
+    torch.testing.assert_close(model.base.weight, torch.ones(2, 2))
+    try:
+        load_initial_model(
+            path,
+            model=model,
+            device=torch.device("cpu"),
+            new_parameter_prefixes=("unrelated.",),
+        )
+    except ValueError as error:
+        assert "checkpoint model keys" in str(error)
+    else:
+        raise AssertionError("unrelated missing parameters were accepted")
+
+
+def test_evaluation_passes_previous_actions_to_policy(monkeypatch) -> None:
+    class SimplePolicy(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen: list[torch.Tensor] = []
+
+        def actor_context(self, floor, nests, stacks, mask, history):
+            self.seen.append(history.clone())
+            return (torch.zeros(2, 400),)
+
+        def policy_logits_from_context(self, floor, source, context):
+            return context[0], torch.zeros(2, ACTIONS_PER_SOURCE)
+
+    model = SimplePolicy()
+    obs = {
+        "floor": np.ones((2, 20, 20), dtype=np.uint8),
+        "nests": np.zeros((2, 20, 20), dtype=np.uint8),
+        "stacks": np.zeros((2, 8, 20, 20), dtype=np.uint8),
+        "action_mask": np.zeros((2, ACTION_COUNT), dtype=np.uint8),
+    }
+    obs["action_mask"][:, 0] = 1
+
+    def fake_evaluation(**kwargs):
+        selector = kwargs["action_selector"]
+        seeds = np.array([100, 101], dtype=np.uint64)
+        assert selector(obs, np.array([True, True]), seeds).tolist() == [0, 0]
+        assert selector(obs, np.array([False, True]), seeds).tolist()[1] == 0
+        return FixedSeedEvaluation(((100, 0), (101, 0)), 0.0)
+
+    monkeypatch.setattr(train_ppo, "evaluate_fixed_seeds", fake_evaluation)
+    args = parse_args(["--model-architecture", GRID_TOWER_ATTENTION_ARCHITECTURE])
+    args.model_history_length = 3
+    args.eval_temperature = 0.0
+    train_ppo.evaluate_policy(model, args, torch.device("cpu"))
+    assert model.seen[0].tolist() == [[-1, -1, -1], [-1, -1, -1]]
+    assert model.seen[1].tolist() == [[0, -1, -1], [0, -1, -1]]

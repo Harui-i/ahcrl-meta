@@ -907,6 +907,79 @@ class _GridCellTokenEmbedding(nn.Module):
         )
 
 
+class _ActionHistoryAttention(nn.Module):
+    """Let board tokens read recent raw actions with a zero-initialized residual."""
+
+    def __init__(self, channels: int, heads: int, history_length: int) -> None:
+        super().__init__()
+        self.heads = heads
+        self.head_dim = channels // heads
+        self.history_length = history_length
+        self.source = ModularEmbedding(BOARD_AREA + 1, channels)
+        self.parameter = ModularEmbedding(ACTIONS_PER_SOURCE + 1, channels)
+        self.recency = ModularEmbedding(history_length, channels)
+        self.query = ModularLinear(channels, channels, bias=False)
+        self.key = ModularLinear(channels, channels, bias=False)
+        self.value = ModularLinear(channels, channels, bias=False)
+        self.output = ModularLinear(channels, channels, bias=False)
+        nn.init.zeros_(self.output.weight)
+
+    def forward(self, board_tokens: torch.Tensor, history: torch.Tensor) -> torch.Tensor:
+        batch, token_count, channels = board_tokens.shape
+        if history.shape != (batch, self.history_length):
+            raise ValueError(
+                f"history must have shape {(batch, self.history_length)}, "
+                f"got {tuple(history.shape)}"
+            )
+        valid = history.ge(0)
+        action = history.long().clamp_min(0)
+        source = torch.div(action, ACTIONS_PER_SOURCE, rounding_mode="floor")
+        parameter = action.remainder(ACTIONS_PER_SOURCE)
+        age = torch.arange(self.history_length, device=history.device)
+        action_tokens = (
+            self.source(torch.where(valid, source, BOARD_AREA))
+            + self.parameter(torch.where(valid, parameter, ACTIONS_PER_SOURCE))
+            + self.recency(age)[None]
+        )
+        action_tokens = action_tokens * valid.unsqueeze(-1)
+        query = self.query(board_tokens).reshape(batch, token_count, self.heads, self.head_dim)
+        query = query.transpose(1, 2)
+        key = self.key(action_tokens).reshape(batch, self.history_length, self.heads, self.head_dim)
+        value = self.value(action_tokens).reshape(
+            batch, self.history_length, self.heads, self.head_dim
+        )
+        key = key.transpose(1, 2)
+        value = value.transpose(1, 2)
+        # A null token keeps attention well-defined at the start of an episode.
+        empty = torch.zeros_like(key[:, :, :1])
+        key = torch.cat((key, empty), dim=2)
+        value = torch.cat((value, empty), dim=2)
+        key_valid = torch.cat((valid, torch.ones_like(valid[:, :1])), dim=1)
+        attended = F.scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            attn_mask=key_valid[:, None, None, :],
+            dropout_p=0.0,
+            is_causal=False,
+            scale=self.head_dim**-1,
+        )
+        merged = attended.transpose(1, 2).reshape(batch, token_count, channels)
+        return self.output(merged)
+
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        def node(name: str) -> ModulaGraphNode:
+            return module_to_modula_graph(
+                getattr(self, name), f"{prefix}.{name}" if prefix else name
+            )
+
+        embeddings = ModulaGraphNode(
+            "parallel", (node("source"), node("parameter"), node("recency"))
+        )
+        projections = ModulaGraphNode("parallel", (node("query"), node("key"), node("value")))
+        return ModulaGraphNode("sequence", (embeddings, projections, node("output")))
+
+
 class _TowerActor(nn.Module):
     def __init__(
         self,
@@ -916,6 +989,7 @@ class _TowerActor(nn.Module):
         heads: int,
         *,
         all_cells: bool = False,
+        history_length: int = 0,
     ) -> None:
         super().__init__()
         self.all_cells = all_cells
@@ -923,6 +997,9 @@ class _TowerActor(nn.Module):
         self.token_input = ModularSequential(ModularLinear(channels + 4, channels), UnitGELU())
         self.cell_token_input = _GridCellTokenEmbedding(channels) if all_cells else None
         self.attention = _TowerAttentionStack(channels, attention_blocks, heads)
+        self.history_attention = (
+            _ActionHistoryAttention(channels, heads, history_length) if history_length else None
+        )
         self.source_head = ModularSequential(
             ModularLinear(channels * 2, channels),
             UnitGELU(),
@@ -945,6 +1022,7 @@ class _TowerActor(nn.Module):
         nests: torch.Tensor,
         stacks: torch.Tensor,
         action_mask: torch.Tensor,
+        history: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         spatial, heights_grid, valid_grid = self.encoder(floor, nests, stacks, action_mask)
         batch, channels = spatial.shape[:2]
@@ -994,6 +1072,12 @@ class _TowerActor(nn.Module):
                 dim=1,
             )
             tokens = self.attention(tokens * token_valid.unsqueeze(-1), token_valid)
+            if self.history_attention is not None:
+                if history is None:
+                    raise ValueError("history is required for a history-enabled policy")
+                tokens = tokens + self.history_attention(tokens, history) * token_valid.unsqueeze(
+                    -1
+                )
             return (
                 tokens[:, :BOARD_AREA],
                 tokens[:, BOARD_AREA : BOARD_AREA + MAX_COLORS],
@@ -1058,8 +1142,9 @@ class _TowerActor(nn.Module):
         nests: torch.Tensor,
         stacks: torch.Tensor,
         action_mask: torch.Tensor,
+        history: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        cells, _, global_token, _, _ = self._context(floor, nests, stacks, action_mask)
+        cells, _, global_token, _, _ = self._context(floor, nests, stacks, action_mask, history)
         return self._source_logits(cells, global_token)
 
     def actor_context(
@@ -1068,9 +1153,10 @@ class _TowerActor(nn.Module):
         nests: torch.Tensor,
         stacks: torch.Tensor,
         action_mask: torch.Tensor,
+        history: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
         cells, nest_tokens, global_token, nest_ids, top_colors = self._context(
-            floor, nests, stacks, action_mask
+            floor, nests, stacks, action_mask, history
         )
         heights = stacks.reshape(stacks.shape[0], MAX_STACK_HEIGHT, BOARD_AREA).ne(0).sum(1)
         return (
@@ -1102,8 +1188,11 @@ class _TowerActor(nn.Module):
         stacks: torch.Tensor,
         action_mask: torch.Tensor,
         source_ids: torch.Tensor,
+        history: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        logits, _ = self.forward_with_features(floor, nests, stacks, action_mask, source_ids)
+        logits, _ = self.forward_with_features(
+            floor, nests, stacks, action_mask, source_ids, history
+        )
         return logits
 
     def forward_with_features(
@@ -1113,9 +1202,10 @@ class _TowerActor(nn.Module):
         stacks: torch.Tensor,
         action_mask: torch.Tensor,
         source_ids: torch.Tensor,
+        history: torch.Tensor | None = None,
     ) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
         cells, nest_tokens, global_token, nest_ids, top_colors = self._context(
-            floor, nests, stacks, action_mask
+            floor, nests, stacks, action_mask, history
         )
         heights = stacks.reshape(stacks.shape[0], MAX_STACK_HEIGHT, BOARD_AREA).ne(0).sum(1)
         logits = (
@@ -1127,7 +1217,7 @@ class _TowerActor(nn.Module):
         )
         return logits, features
 
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+    def modula_node(self, prefix: str = "", *, include_history: bool = True) -> ModulaGraphNode:
         """Share encoder/context parameters before the two parallel logit heads."""
 
         def node(name: str) -> ModulaGraphNode:
@@ -1160,6 +1250,8 @@ class _TowerActor(nn.Module):
                     node("attention"),
                 ),
             )
+        if include_history and self.history_attention is not None:
+            context = ModulaGraphNode("residual", (context, node("history_attention")))
         heads = ModulaGraphNode(
             "parallel",
             (
@@ -1257,6 +1349,7 @@ class PPOModel(nn.Module):
         attention_heads: int = 4,
         board_size: int = MAX_BOARD_SIZE,
         context: str = "none",
+        history_length: int = 0,
     ) -> None:
         super().__init__()
         if architecture not in {
@@ -1269,12 +1362,17 @@ class PPOModel(nn.Module):
             raise ValueError(f"unsupported encoder context: {context}")
         if context == "attention" and architecture != CNN_ARCHITECTURE:
             raise ValueError("cell attention context requires CNN architecture")
+        if history_length < 0 or (
+            history_length and architecture != GRID_TOWER_ATTENTION_ARCHITECTURE
+        ):
+            raise ValueError("action history requires grid tower attention architecture")
         if blocks is not None:
             spatial_blocks = blocks
         if not 1 <= board_size <= MAX_BOARD_SIZE:
             raise ValueError(f"board_size must be in 1..={MAX_BOARD_SIZE}, got {board_size}")
         self.architecture = architecture
         self.context = context
+        self.history_length = history_length
         cnn_board_size = board_size if architecture == CNN_ARCHITECTURE else MAX_BOARD_SIZE
         if architecture == CNN_ARCHITECTURE:
             self.policy = _Actor(
@@ -1287,7 +1385,12 @@ class PPOModel(nn.Module):
             )
         elif architecture == GRID_TOWER_ATTENTION_ARCHITECTURE:
             self.policy = _TowerActor(
-                channels, spatial_blocks, attention_blocks, attention_heads, all_cells=True
+                channels,
+                spatial_blocks,
+                attention_blocks,
+                attention_heads,
+                all_cells=True,
+                history_length=history_length,
             )
         else:
             self.policy = _TowerActor(channels, spatial_blocks, attention_blocks, attention_heads)
@@ -1310,6 +1413,18 @@ class PPOModel(nn.Module):
             ),
         )
 
+    def modula_graph_without_history(self) -> ModulaGraphNode:
+        """Recover the original allocation for parameters shared with a history-free model."""
+        if not isinstance(self.policy, _TowerActor) or self.policy.history_attention is None:
+            raise ValueError("a history-equipped tower actor is required")
+        return ModulaGraphNode(
+            "parallel",
+            (
+                self.policy.modula_node("policy", include_history=False),
+                module_to_modula_graph(self.value, "value"),
+            ),
+        )
+
     def forward(
         self,
         floor: torch.Tensor,
@@ -1317,9 +1432,15 @@ class PPOModel(nn.Module):
         stacks: torch.Tensor,
         action_mask: torch.Tensor,
         source_ids: torch.Tensor,
+        history: torch.Tensor | None = None,
     ) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
         inputs = (floor, nests, stacks, action_mask)
-        return self.policy(*inputs, source_ids), self.value(*inputs)
+        policy = (
+            self.policy(*inputs, source_ids)
+            if history is None
+            else self.policy(*inputs, source_ids, history)
+        )
+        return policy, self.value(*inputs)
 
     def source_logits(
         self,
@@ -1327,8 +1448,13 @@ class PPOModel(nn.Module):
         nests: torch.Tensor,
         stacks: torch.Tensor,
         action_mask: torch.Tensor,
+        history: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self.policy.source_logits(floor, nests, stacks, action_mask)
+        if history is None:
+            return self.policy.source_logits(floor, nests, stacks, action_mask)
+        return cast(_TowerActor, self.policy).source_logits(
+            floor, nests, stacks, action_mask, history
+        )
 
     def actor_context(
         self,
@@ -1336,8 +1462,13 @@ class PPOModel(nn.Module):
         nests: torch.Tensor,
         stacks: torch.Tensor,
         action_mask: torch.Tensor,
+        history: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
-        return self.policy.actor_context(floor, nests, stacks, action_mask)
+        if history is None:
+            return self.policy.actor_context(floor, nests, stacks, action_mask)
+        return cast(_TowerActor, self.policy).actor_context(
+            floor, nests, stacks, action_mask, history
+        )
 
     def policy_logits_from_context(
         self,
@@ -1354,8 +1485,11 @@ class PPOModel(nn.Module):
         stacks: torch.Tensor,
         action_mask: torch.Tensor,
         source_ids: torch.Tensor,
+        history: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.policy(floor, nests, stacks, action_mask, source_ids)
+        if history is None:
+            return self.policy(floor, nests, stacks, action_mask, source_ids)
+        return self.policy(floor, nests, stacks, action_mask, source_ids, history)
 
     def value_predictions(
         self,

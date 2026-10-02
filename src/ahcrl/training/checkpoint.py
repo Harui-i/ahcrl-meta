@@ -104,10 +104,25 @@ def load_training_checkpoint(
     )
 
 
-def load_initial_model(path: Path, *, model: nn.Module, device: torch.device) -> None:
+def load_initial_model(
+    path: Path,
+    *,
+    model: nn.Module,
+    device: torch.device,
+    new_parameter_prefixes: tuple[str, ...] = (),
+) -> None:
     """新形式 checkpoint の model state のみを読み込む。"""
     payload = _load_payload(path, device=device)
-    model.load_state_dict(payload["model"])
+    if not new_parameter_prefixes:
+        model.load_state_dict(payload["model"])
+        return
+    missing, unexpected = model.load_state_dict(payload["model"], strict=False)
+    expected_missing = {key for key in model.state_dict() if key.startswith(new_parameter_prefixes)}
+    if set(missing) != expected_missing or unexpected:
+        raise ValueError(
+            "checkpoint model keys do not match the requested extension: "
+            f"missing={sorted(missing)}, unexpected={sorted(unexpected)}"
+        )
 
 
 def _load_payload(path: Path, *, device: torch.device) -> dict[str, Any]:

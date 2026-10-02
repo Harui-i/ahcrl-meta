@@ -30,6 +30,50 @@ from ahcrl.nn.modula import (
     module_to_modula_graph,
     validate_modula_graph,
 )
+from ahcrl.training.optimizer import FP32MasterWeights, HybridModularOptimizer, build_optimizer
+
+
+def test_history_separate_allocation_preserves_baseline_and_history_targets() -> None:
+    def make_model(history_length: int) -> PPOModel:
+        return PPOModel(
+            architecture=GRID_TOWER_ATTENTION_ARCHITECTURE,
+            channels=8,
+            blocks=1,
+            attention_blocks=1,
+            attention_heads=2,
+            history_length=history_length,
+        )
+
+    baseline = make_model(0)
+    history = make_model(8)
+    baseline_targets = {
+        spec.name: spec.target_norm for spec in build_modula_parameter_specs(baseline)
+    }
+    full_targets = {spec.name: spec.target_norm for spec in build_modula_parameter_specs(history)}
+    overrides = history.modula_graph_without_history().allocate()
+    assert overrides == baseline_targets
+
+    optimizer = build_optimizer(
+        model=history,
+        master_weights=FP32MasterWeights(history),
+        config={
+            "optimizer": "modula",
+            "lr": 0.3,
+            "weight_decay": 1e-6,
+            "modula_momentum": 0.95,
+            "modula_nesterov": False,
+            "modula_project": False,
+            "modula_diagnostics_interval": 100,
+        },
+        target_norm_overrides=overrides,
+    )
+    assert isinstance(optimizer, HybridModularOptimizer)
+    actual_targets = {spec.name: spec.target_norm for spec in optimizer.specs}
+    for name, target in baseline_targets.items():
+        assert actual_targets[name] == target
+    for name, target in full_targets.items():
+        if name.startswith("policy.history_attention."):
+            assert actual_targets[name] == target
 
 
 @pytest.mark.parametrize("architecture", (CNN_ARCHITECTURE, TOWER_ATTENTION_ARCHITECTURE))
@@ -288,3 +332,44 @@ def test_tower_attention_action_order_matches_cnn() -> None:
     torch.testing.assert_close(tower_destinations, cnn_destinations)
     assert cnn_valid.all()
     torch.testing.assert_close(tower.policy.head.retained, cnn.policy.head.retained)
+
+
+def test_action_history_adapter_preserves_initial_logits_and_learns() -> None:
+    kwargs = {
+        "architecture": GRID_TOWER_ATTENTION_ARCHITECTURE,
+        "channels": 8,
+        "spatial_blocks": 1,
+        "attention_blocks": 1,
+        "attention_heads": 2,
+    }
+    old = PPOModel(**kwargs)
+    history_model = PPOModel(**kwargs, history_length=8)
+    missing, unexpected = history_model.load_state_dict(old.state_dict(), strict=False)
+    assert missing and all(name.startswith("policy.history_attention.") for name in missing)
+    assert not unexpected
+    floor = torch.ones(1, 20, 20, dtype=torch.uint8)
+    nests = torch.zeros_like(floor)
+    stacks = torch.zeros(1, 8, 20, 20, dtype=torch.uint8)
+    mask = torch.ones(1, ACTION_COUNT, dtype=torch.uint8)
+    source = torch.zeros(1, dtype=torch.long)
+    history = torch.tensor([[42, 17, -1, -1, -1, -1, -1, -1]], dtype=torch.int32)
+
+    old_logits, old_value = old(floor, nests, stacks, mask, source)
+    new_logits, new_value = history_model(floor, nests, stacks, mask, source, history)
+    for actual, expected in zip(new_logits, old_logits, strict=True):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    torch.testing.assert_close(new_value, old_value, rtol=0, atol=0)
+
+    policy = cast(Any, history_model.policy)
+    new_logits[0][0, 0].backward()
+    assert policy.history_attention.output.weight.grad is not None
+    assert policy.history_attention.output.weight.grad.abs().sum() > 0
+    with torch.no_grad():
+        policy.history_attention.output.weight.add_(
+            policy.history_attention.output.weight.grad, alpha=0.01
+        )
+    history_model.zero_grad(set_to_none=True)
+    changed_logits = history_model.policy_logits(floor, nests, stacks, mask, source, history)
+    changed_logits[0][0, 0].backward()
+    assert policy.history_attention.source.weight.grad is not None
+    assert policy.history_attention.source.weight.grad.abs().sum() > 0

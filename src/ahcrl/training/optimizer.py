@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any, Protocol, runtime_checkable
 
 import torch
@@ -529,9 +530,12 @@ def build_optimizer(
     model: nn.Module,
     master_weights: FP32MasterWeights,
     config: Mapping[str, Any],
+    target_norm_overrides: Mapping[str, float] | None = None,
 ) -> torch.optim.Optimizer | HybridModularOptimizer:
     optimizer_name = str(config["optimizer"])
     if optimizer_name == "adamw":
+        if target_norm_overrides is not None:
+            raise ValueError("target norm overrides require Modula")
         return torch.optim.AdamW(
             master_weights.parameters,
             lr=float(config["lr"]),
@@ -540,6 +544,16 @@ def build_optimizer(
     if optimizer_name != "modula":
         raise ValueError(f"unknown optimizer: {optimizer_name}")
     specs = build_modula_parameter_specs(model)
+    if target_norm_overrides is not None:
+        unknown = set(target_norm_overrides) - {spec.name for spec in specs}
+        if unknown:
+            raise ValueError(f"unknown target norm overrides: {sorted(unknown)}")
+        if any(not math.isfinite(value) or value <= 0 for value in target_norm_overrides.values()):
+            raise ValueError("target norm overrides must be finite and positive")
+        specs = tuple(
+            replace(spec, target_norm=target_norm_overrides.get(spec.name, spec.target_norm))
+            for spec in specs
+        )
     return HybridModularOptimizer(
         specs,
         dict(master_weights.named_parameters()),
