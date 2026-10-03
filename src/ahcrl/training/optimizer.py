@@ -57,22 +57,26 @@ class FP32MasterWeights:
 
     @torch.no_grad()
     def copy_master_to_model(self) -> None:
-        for model_parameter, master_parameter in zip(
-            self.model_parameters, self.parameters, strict=True
-        ):
-            model_parameter.copy_(master_parameter.to(dtype=model_parameter.dtype))
+        # foreach_copy also casts fp32 masters into the model dtype without
+        # allocating one temporary tensor and launching one kernel per weight.
+        torch._foreach_copy_(tuple(self.model_parameters), tuple(self.parameters))  # pyright: ignore[reportPrivateImportUsage]
 
     def copy_gradients_from_model(self) -> None:
+        destinations: list[torch.Tensor] = []
+        sources: list[torch.Tensor] = []
         for model_parameter, master_parameter in zip(
             self.model_parameters, self.parameters, strict=True
         ):
             model_gradient = model_parameter.grad
             if model_gradient is None:
                 master_parameter.grad = None
-            elif master_parameter.grad is None:
-                master_parameter.grad = model_gradient.detach().float().clone()
             else:
-                master_parameter.grad.copy_(model_gradient.detach())
+                if master_parameter.grad is None:
+                    master_parameter.grad = torch.empty_like(master_parameter)
+                destinations.append(master_parameter.grad)
+                sources.append(model_gradient.detach())
+        if destinations:
+            torch._foreach_copy_(destinations, sources)  # pyright: ignore[reportPrivateImportUsage]
 
     def first_nonfinite_gradient(self) -> str | None:
         for name, parameter in self.named_parameters():
@@ -259,7 +263,8 @@ class HybridModularOptimizer:
         if not gradients:
             self._gradients_validated = True
             return 0.0
-        total = torch.linalg.vector_norm(torch.stack([gradient.norm() for gradient in gradients]))
+        norms = torch._foreach_norm(gradients)  # pyright: ignore[reportPrivateImportUsage]
+        total = torch.linalg.vector_norm(torch.stack(norms))
         total_value = float(total.item())
         if not math.isfinite(total_value):
             for name, parameter in self.parameters_by_name.items():

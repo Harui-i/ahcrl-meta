@@ -46,12 +46,13 @@ from ahcrl.training import (
 from ahcrl.training.checkpoint import LoadedTrainingCheckpoint
 from ahcrl.training.ppo import policy_surrogate, tensor_range
 
-from .encoder import ACTIONS_PER_SOURCE, MAX_BOARD_SIZE
+from .encoder import ACTIONS_PER_SOURCE, COMPACT_ACTION_MASK_SIZE, MAX_BOARD_SIZE
 from .model import (
     CNN_ARCHITECTURE,
     GRID_TOWER_ATTENTION_ARCHITECTURE,
     TOWER_ATTENTION_ARCHITECTURE,
     PPOModel,
+    compact_action_mask,
 )
 from .train_supervised import load_policy_checkpoint
 
@@ -232,10 +233,7 @@ class ProximalPolicyEWMA:
 
     @torch.no_grad()
     def _copy_master_to_model(self) -> None:
-        for model_parameter, master_parameter in zip(
-            self.model_parameters, self.master_parameters, strict=True
-        ):
-            model_parameter.copy_(master_parameter.to(dtype=model_parameter.dtype))
+        torch._foreach_copy_(tuple(self.model_parameters), self.master_parameters)  # pyright: ignore[reportPrivateImportUsage]
 
     @torch.no_grad()
     def update(self, source_parameters: list[nn.Parameter]) -> None:
@@ -245,11 +243,9 @@ class ProximalPolicyEWMA:
         new_weight = 1.0 + self.decay * previous_weight
         previous_coefficient = self.decay * previous_weight / new_weight
         current_coefficient = 1.0 / new_weight
-        for proximal, index in zip(self.master_parameters, self.parameter_indices, strict=True):
-            current = source_parameters[index]
-            proximal.mul_(previous_coefficient).add_(
-                current.detach().float(), alpha=current_coefficient
-            )
+        current = [source_parameters[index].detach().float() for index in self.parameter_indices]
+        torch._foreach_mul_(self.master_parameters, previous_coefficient)  # pyright: ignore[reportPrivateImportUsage]
+        torch._foreach_add_(self.master_parameters, current, alpha=current_coefficient)  # pyright: ignore[reportPrivateImportUsage]
         self.weighted_age = self.decay * (self.weighted_age + previous_weight)
         self.total_weight = new_weight
         self._copy_master_to_model()
@@ -385,24 +381,54 @@ class _ModelMethod(nn.Module):
         return method(*inputs)
 
 
+class _RolloutActor(nn.Module):
+    """Trace both autoregressive heads and sampling in one inference graph."""
+
+    def __init__(self, model: PPOModel) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(self, *observations: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        mask = observations[3].bool()
+        context = self.model.actor_context(*observations)
+        source_dist = _source_distribution(context[0], mask)
+        source = source_dist.sample()
+        logits = self.model.policy_logits_from_context(observations[0], source, context)
+        distributions = _policy_distributions(logits, mask, source)
+        action = source * ACTIONS_PER_SOURCE + distributions[1].sample()
+        finite = torch.stack([torch.isfinite(part).all() for part in logits]).all()
+        return (
+            action,
+            _action_logprob(distributions, action),
+            source_dist.log_prob(source),
+            finite,
+            compact_action_mask(mask, source),
+            mask.count_nonzero(),
+        )
+
+
 class _PPOInferenceMethods(nn.Module):
     """Compiled entry points for the split actor and critic inference calls."""
 
     def __init__(self, model: PPOModel, *, compile_model: bool) -> None:
         super().__init__()
         methods: dict[str, nn.Module] = {
+            "sample_actions": _RolloutActor(model),
             "actor_context": _ModelMethod(model, "actor_context"),
             "policy_logits_from_context": _ModelMethod(model, "policy_logits_from_context"),
             "value_predictions": _ModelMethod(model, "value_predictions"),
         }
         if compile_model:
             for name, method in methods.items():
-                if name == "value_predictions":
+                if name in ("value_predictions", "sample_actions"):
                     compiled = torch.compile(method, mode="reduce-overhead")
                 else:
                     compiled = torch.compile(method, options={"triton.cudagraphs": False})
                 methods[name] = cast(nn.Module, compiled)
         self.methods = nn.ModuleDict(methods)
+
+    def sample_actions(self, *observations: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return self.methods["sample_actions"](*observations)
 
     def actor_context(self, *observations: torch.Tensor) -> tuple[torch.Tensor, ...]:
         return self.methods["actor_context"](*observations)
@@ -429,19 +455,28 @@ def _first_nonfinite_model_output(
 def _policy_distributions(
     logits: tuple[torch.Tensor, torch.Tensor], mask: torch.Tensor, source_ids: torch.Tensor
 ) -> tuple[Categorical, Categorical]:
-    conditional_mask = mask.reshape(-1, MAX_BOARD_SIZE * MAX_BOARD_SIZE, ACTIONS_PER_SOURCE)
-    source_mask = conditional_mask.any(dim=-1)
-    source_dist = Categorical(logits=logits[0].float().masked_fill(~source_mask, -1e9))
-    selected_mask = conditional_mask.gather(
-        1, source_ids[:, None, None].expand(-1, 1, ACTIONS_PER_SOURCE)
-    ).squeeze(1)
-    conditional_dist = Categorical(logits=logits[1].float().masked_fill(~selected_mask, -1e9))
+    board_area = MAX_BOARD_SIZE * MAX_BOARD_SIZE
+    if mask.shape[-1] == COMPACT_ACTION_MASK_SIZE:
+        source_mask = mask[:, :board_area].bool()
+        selected_mask = mask[:, 2 * board_area :].bool()
+    else:
+        conditional_mask = mask.reshape(-1, board_area, ACTIONS_PER_SOURCE).bool()
+        source_mask = conditional_mask.any(dim=-1)
+        selected_mask = conditional_mask.gather(
+            1, source_ids[:, None, None].expand(-1, 1, ACTIONS_PER_SOURCE)
+        ).squeeze(1)
+    source_dist = Categorical(
+        logits=logits[0].float().masked_fill(~source_mask, -1e9), validate_args=False
+    )
+    conditional_dist = Categorical(
+        logits=logits[1].float().masked_fill(~selected_mask, -1e9), validate_args=False
+    )
     return source_dist, conditional_dist
 
 
 def _source_distribution(logits: torch.Tensor, mask: torch.Tensor) -> Categorical:
     source_mask = mask.reshape(-1, MAX_BOARD_SIZE * MAX_BOARD_SIZE, ACTIONS_PER_SOURCE).any(-1)
-    return Categorical(logits=logits.float().masked_fill(~source_mask, -1e9))
+    return Categorical(logits=logits.float().masked_fill(~source_mask, -1e9), validate_args=False)
 
 
 def _action_logprob(
@@ -566,7 +601,7 @@ def evaluate_policy(
         obs: dict[str, np.ndarray], active: np.ndarray, seeds: np.ndarray
     ) -> np.ndarray:
         encoded = _observation_tensors(obs, device)
-        mask = encoded[-1].bool()
+        mask = encoded[-1] if isinstance(model, _PPOInferenceMethods) else encoded[-1].bool()
         history = None
         history_length = getattr(args, "model_history_length", 0)
         if history_length:
@@ -682,7 +717,7 @@ def collect_rollout(
                 "dones": RolloutFieldSpec((), torch.float32, torch.device("cpu")),
                 "scores": RolloutFieldSpec((), torch.int64, torch.device("cpu")),
                 "masks": RolloutFieldSpec(
-                    tuple(obs["action_mask"].shape[1:]), torch.bool, torch.device("cpu")
+                    (COMPACT_ACTION_MASK_SIZE,), torch.uint8, torch.device("cpu")
                 ),
                 **(
                     {
@@ -697,6 +732,7 @@ def collect_rollout(
         )
     rollout_buffer.reset()
     profile_timing = args.timing_log_interval > 0
+    valid_action_count = 0
     forward_seconds = 0.0
     observation_seconds = 0.0
     rollout_store_seconds = 0.0
@@ -713,36 +749,60 @@ def collect_rollout(
         if profile_timing:
             _synchronize_device(device)
         observation_seconds += time.perf_counter() - observation_started
-        _synchronize_device(device)
+        if profile_timing:
+            _synchronize_device(device)
         forward_started = time.perf_counter()
         with torch.inference_mode():
             history = None if history_state is None else history_state.to(device)
-            context = model.actor_context(*(encoded + (() if history is None else (history,))))  # type: ignore[attr-defined]
-            source_logits = context[0]
-            if not bool(torch.isfinite(source_logits).all().item()):
-                raise FloatingPointError("non-finite source logits during rollout")
-            source_dist = _source_distribution(source_logits, mask)
-            source = source_dist.sample()
-            logits = _model_policy_logits_from_context(model, encoded[0], source, context)
-            if not all(bool(torch.isfinite(part).all().item()) for part in logits):
-                raise FloatingPointError(
-                    "non-finite actor output during rollout; the model weights became non-finite"
+            inputs = encoded + (() if history is None else (history,))
+            if isinstance(model, _PPOInferenceMethods):
+                if args.compile and device.type == "cuda":
+                    torch.compiler.cudagraph_mark_step_begin()
+                action, logprob, source_logprob, finite, compact_mask, legal_count = (
+                    model.sample_actions(*inputs)
                 )
-            distributions = _policy_distributions(logits, mask, source)
-            parameter = distributions[1].sample()
-            action = source * ACTIONS_PER_SOURCE + parameter
-            logprob = _action_logprob(distributions, action)
-        _synchronize_device(device)
+                sampling_checks = torch.stack((finite.long(), legal_count)).cpu().tolist()
+                valid_action_count += int(sampling_checks[1])
+                if not bool(sampling_checks[0]):
+                    raise FloatingPointError("non-finite actor output during rollout")
+            else:
+                context = model.actor_context(*(encoded + (() if history is None else (history,))))  # type: ignore[attr-defined]
+                source_logits = context[0]
+                if not bool(torch.isfinite(source_logits).all().item()):
+                    raise FloatingPointError("non-finite source logits during rollout")
+                source_dist = _source_distribution(source_logits, mask)
+                source = source_dist.sample()
+                logits = _model_policy_logits_from_context(model, encoded[0], source, context)
+                if not all(bool(torch.isfinite(part).all().item()) for part in logits):
+                    raise FloatingPointError(
+                        "non-finite actor output during rollout; "
+                        "the model weights became non-finite"
+                    )
+                distributions = _policy_distributions(logits, mask, source)
+                parameter = distributions[1].sample()
+                action = source * ACTIONS_PER_SOURCE + parameter
+                logprob = _action_logprob(distributions, action)
+                source_logprob = source_dist.log_prob(source)
+                compact_mask = compact_action_mask(mask, source)
+                valid_action_count += int(mask.count_nonzero().item())
+        if profile_timing:
+            _synchronize_device(device)
         forward_seconds += time.perf_counter() - forward_started
+        # Rust reuses its observation arrays on step(). Snapshot byte fields
+        # before stepping, rather than copying the GPU inputs back to the CPU.
+        stored_observations = {
+            f"obs_{key}": torch.from_numpy(obs[key].copy())
+            if rollout_buffer.fields[f"obs_{key}"].device.type == "cpu"
+            and obs[key].dtype == np.uint8
+            else encoded[index]
+            for index, key in enumerate(OBSERVATION_KEYS[:-1])
+        }
         env_step_started = time.perf_counter()
         action_cpu = action.cpu()
         result = env.step(action_cpu.numpy())
         env_step_seconds += time.perf_counter() - env_step_started
         store_started = time.perf_counter()
-        stored_logprobs = torch.stack((logprob.float(), source_dist.log_prob(source).float())).cpu()
-        stored_observations = {
-            f"obs_{key}": encoded[index] for index, key in enumerate(OBSERVATION_KEYS[:-1])
-        }
+        stored_logprobs = torch.stack((logprob.float(), source_logprob.float())).cpu()
         rollout_buffer.store(
             step,
             **stored_observations,
@@ -752,7 +812,9 @@ def collect_rollout(
             rewards=torch.from_numpy(result.reward.copy()),
             dones=torch.from_numpy(result.done.astype(np.float32)),
             scores=torch.from_numpy(result.score.copy()),
-            masks=mask.cpu(),
+            masks=compact_mask.cpu()
+            if rollout_buffer.fields["masks"].shape == (COMPACT_ACTION_MASK_SIZE,)
+            else mask.cpu(),
             **({"history": history_state} if history_state is not None else {}),
         )
         if history_state is not None:
@@ -774,7 +836,8 @@ def collect_rollout(
     critic_started = time.perf_counter()
     with torch.inference_mode():
         next_value = _model_value(model, next_encoded).float().cpu()
-    _synchronize_device(device)
+    if profile_timing:
+        _synchronize_device(device)
     critic_elapsed = time.perf_counter() - critic_started
     critic_forward_seconds += critic_elapsed
     critic_next_forward_seconds += critic_elapsed
@@ -782,25 +845,27 @@ def collect_rollout(
     flat_observations = _flatten_observations(stored, keys=OBSERVATION_KEYS[:-1])
     flat_masks = stored["masks"].flatten(0, 1)
     batch_size = min(max(int(args.minibatch_size), 1), flat_observations[0].shape[0])
-    values: list[torch.Tensor] = []
+    values = torch.empty(flat_observations[0].shape[0], device=device, dtype=torch.float32)
     for start in range(0, flat_observations[0].shape[0], batch_size):
         index = slice(start, start + batch_size)
-        _synchronize_device(device)
+        if profile_timing:
+            _synchronize_device(device)
         critic_started = time.perf_counter()
         with torch.inference_mode():
             value = _model_value(
                 model,
                 tuple(item[index].to(device) for item in flat_observations)
-                + (flat_masks[index].to(device=device, dtype=torch.uint8),),
+                + (flat_masks[index].to(device),),
             )
-            if not bool(torch.isfinite(value).all().item()):
-                raise FloatingPointError("non-finite critic output after rollout")
-        _synchronize_device(device)
+            values[index].copy_(value.float())
+        if profile_timing:
+            _synchronize_device(device)
         critic_elapsed = time.perf_counter() - critic_started
         critic_forward_seconds += critic_elapsed
         critic_batch_forward_seconds += critic_elapsed
-        values.append(value.float().cpu())
-    stored["values"] = torch.cat(values).reshape(args.rollout_steps, args.num_envs)
+    if not bool(torch.isfinite(values).all().item()):
+        raise FloatingPointError("non-finite critic output after rollout")
+    stored["values"] = values.cpu().reshape(args.rollout_steps, args.num_envs)
     gae_started = time.perf_counter()
     raw_rewards = stored["rewards"]
     scaled_rewards = reward_scaler.scale(raw_rewards) if reward_scaler is not None else raw_rewards
@@ -827,6 +892,11 @@ def collect_rollout(
             "values": stacked_values,
             "advantages": advantages,
             "returns": advantages + stacked_values,
+            "valid_action_fraction": torch.tensor(
+                valid_action_count
+                / (args.rollout_steps * args.num_envs * obs["action_mask"].shape[-1]),
+                dtype=torch.float64,
+            ),
         },
         obs,
         {
@@ -927,6 +997,10 @@ def update_model(
             if profile_timing:
                 _synchronize_device(device)
             model_forward_started = time.perf_counter()
+            if args.compile and device.type == "cuda":
+                # The previous minibatch has completed backward and all of its
+                # logged metrics own detached storage. Start a fresh graph step.
+                torch.compiler.cudagraph_mark_step_begin()
             source_ids = torch.div(action_batch, ACTIONS_PER_SOURCE, rounding_mode="floor")
             history_batch = None if histories is None else histories[index].to(device)
             logits, value = _model_forward(model, observation_batch, source_ids, history_batch)
@@ -962,7 +1036,8 @@ def update_model(
             proximal_logprob = None
             proximal_distributions = None
             if proximal_model is not None:
-                _synchronize_device(device)
+                if profile_timing:
+                    _synchronize_device(device)
                 proximal_forward_started = time.perf_counter()
                 with torch.inference_mode():
                     proximal_logits = _proximal_policy_logits(
@@ -974,7 +1049,8 @@ def update_model(
                         proximal_logits, mask_batch, source_ids
                     )
                     proximal_logprob = _action_logprob(proximal_distributions, action_batch)
-                _synchronize_device(device)
+                if profile_timing:
+                    _synchronize_device(device)
                 proximal_forward_seconds += time.perf_counter() - proximal_forward_started
             policy = policy_surrogate(
                 new_logprob=new_logprob,
@@ -1242,6 +1318,7 @@ def _prepare_training_run(
 
 
 def main() -> None:
+    process_started = time.perf_counter()
     args = parse_args()
     saved_config = config_for_save(vars(args), runtime_keys=RUNTIME_KEYS)
     seed_cursor = TrainingSeedCursor(args.seed_start, args.seed_stride)
@@ -1288,11 +1365,7 @@ def main() -> None:
         config=vars(args),
         target_norm_overrides=target_norm_overrides,
     )
-    if (
-        isinstance(optimizer, HybridModularOptimizer)
-        and device.type == "cuda"
-        and args.timing_log_interval == 0
-    ):
+    if isinstance(optimizer, HybridModularOptimizer) and device.type == "cuda":
         optimizer.enable_cuda_graph()
     if (
         isinstance(optimizer, HybridModularOptimizer)
@@ -1400,7 +1473,7 @@ def main() -> None:
             "dones": RolloutFieldSpec((), torch.float32, torch.device("cpu")),
             "scores": RolloutFieldSpec((), torch.int64, torch.device("cpu")),
             "masks": RolloutFieldSpec(
-                tuple(obs["action_mask"].shape[1:]), torch.bool, torch.device("cpu")
+                (COMPACT_ACTION_MASK_SIZE,), torch.uint8, torch.device("cpu")
             ),
             **(
                 {
@@ -1416,6 +1489,7 @@ def main() -> None:
     if args.init_checkpoint is not None:
         # Both branches use the same sampling stream after different model initializations.
         torch.manual_seed(args.seed_start)
+    initial_global_step = global_step
     started = time.time()
     timing_totals = {
         "forward_seconds": 0.0,
@@ -1511,6 +1585,7 @@ def main() -> None:
                 timing_totals[key] += stats[key]
             global_step += args.num_envs * args.rollout_steps
             update += 1
+            steps_wall_seconds = time.perf_counter() - process_started
             checkpoint = None
             evaluation_metrics: dict[str, float | int] = {}
             if update % args.checkpoint_interval_updates == 0 or global_step >= args.total_steps:
@@ -1552,6 +1627,11 @@ def main() -> None:
                 update_stats=stats,
             )
             metrics |= {f"timing/{key}_total": value for key, value in timing_totals.items()}
+            metrics["timing/steps_wall_seconds"] = steps_wall_seconds
+            metrics["timing/process_wall_seconds"] = time.perf_counter() - process_started
+            metrics["timing/process_fps"] = (global_step - initial_global_step) / metrics[
+                "timing/process_wall_seconds"
+            ]
             metrics["timing/iteration_wall_seconds"] = iteration_wall_seconds
             metrics["timing/iteration_fps"] = (
                 args.num_envs * args.rollout_steps / max(iteration_wall_seconds, 1e-6)
@@ -1575,6 +1655,7 @@ def main() -> None:
             metrics |= {
                 "train/current_behavior_approx_kl": stats["current_behavior_approx_kl"],
                 "train/ppo_epochs": stats["training_epochs"],
+                "train/minibatch_count": stats["minibatch_count"],
             }
             ewma_metric_names = {
                 "behavior_proximal_approx_kl": "train/behavior_proximal_approx_kl",
@@ -1596,6 +1677,8 @@ def main() -> None:
             }
             metrics |= evaluation_metrics
             metrics["train/next_seed_start"] = seed_cursor.next_seed_start
+            with (args.run_dir / "metrics.jsonl").open("a") as metrics_file:
+                metrics_file.write(json.dumps(metrics) + "\n")
             if checkpoint is not None:
                 update_run_state(
                     args.run_dir,
@@ -1627,6 +1710,7 @@ def main() -> None:
             print(
                 f"update={update} step={global_step} fps={metrics['summary/fps']:.1f} "
                 f"iter_fps={metrics['timing/iteration_fps']:.1f} "
+                f"wall={steps_wall_seconds:.1f}s mb={int(stats['minibatch_count'])} "
                 f"mean_reward={metrics['train/mean_reward']:.5f} "
                 f"explained_variance={metrics['train/explained_variance']:.5f} "
                 f"epochs={int(stats['training_epochs'])} "

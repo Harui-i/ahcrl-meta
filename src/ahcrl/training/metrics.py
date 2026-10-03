@@ -78,9 +78,13 @@ def build_standard_ppo_metrics(
     explained_variance_tensor = 1.0 - (float_returns - float_values).var(
         unbiased=False
     ) / return_variance.clamp_min(1e-8)
-    valid_action_fraction = (
-        1.0 if masks is None else int(masks.count_nonzero().item()) / masks.numel()
-    )
+    if "valid_action_fraction" in rollout:
+        # Compressed masks may retain only the sampled conditional branch.
+        valid_action_fraction = float(rollout["valid_action_fraction"].item())
+    else:
+        valid_action_fraction = (
+            1.0 if masks is None else int(masks.count_nonzero().item()) / masks.numel()
+        )
     score_summaries: tuple[torch.Tensor, ...] = ()
     scores = rollout.get("scores")
     if scores is not None:

@@ -30,7 +30,7 @@ dev = [
 requires-dist = [
     { name = "jaxtyping", specifier = ">=0.3.11" },
     { name = "numpy", specifier = ">=2.0" },
-    { name = "torch", specifier = ">=2.3" },
+    { name = "torch", specifier = ">=2.12" },
     { name = "wandb", specifier = ">=0.28.0" },
 ]
 

@@ -52,6 +52,35 @@ def test_policy_logits_supports_actor_only_supervised_model() -> None:
     assert conditional_logits.shape == (1, ACTION_COUNT // 400)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("key_length", [9, 413])
+def test_packed_flash_attention_matches_masked_sdpa_and_gradients(key_length: int) -> None:
+    from ahcrl.contests.ahc072.model import _masked_attention
+
+    torch.manual_seed(72)
+    query = torch.randn(3, 4, 413, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    key = torch.randn(3, 4, key_length, 16, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    value = torch.randn_like(key, requires_grad=True)
+    valid = torch.rand(3, key_length, device="cuda") > 0.5
+    valid[:, -1] = True
+    valid[0] = True
+    valid[1] = False
+    valid[1, -1] = True
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        query, key, value, attn_mask=valid[:, None, None, :], scale=1 / 16
+    )
+    actual = _masked_attention(query, key, value, valid, scale=1 / 16)
+    torch.testing.assert_close(actual, expected, atol=0.016, rtol=0.016)
+    gradient = torch.randn_like(actual)
+    for reference, packed in zip(
+        torch.autograd.grad(expected, (query, key, value), gradient),
+        torch.autograd.grad(actual, (query, key, value), gradient),
+        strict=True,
+    ):
+        torch.testing.assert_close(packed, reference, atol=0.032, rtol=0.032)
+        assert torch.isfinite(packed).all()
+
+
 def test_defaults_use_modula_and_proximal_ewma() -> None:
     args = parse_args([])
     assert args.optimizer == "modula"
@@ -59,6 +88,67 @@ def test_defaults_use_modula_and_proximal_ewma() -> None:
     assert args.proximal_ewma_com == 256.0
     assert args.max_operations == 100_000
     assert DEFAULT_CONFIG["model_architecture"] == "cell_stack_sequence_v4_source_conditioned"
+
+
+def test_rollout_actor_returns_same_logprob_as_conditioned_policy() -> None:
+    args = parse_args(["--config", "contests/ahc-072/configs/ppo_smoke.toml"])
+    model = create_model(args, torch.device("cpu"))
+    floor = torch.zeros(2, 20, 20, dtype=torch.uint8)
+    nests = torch.zeros_like(floor)
+    stacks = torch.zeros(2, 8, 20, 20, dtype=torch.uint8)
+    mask = torch.zeros(2, ACTION_COUNT, dtype=torch.uint8)
+    mask[:, :ACTIONS_PER_SOURCE] = 1
+    inputs = (floor, nests, stacks, mask)
+    with torch.inference_mode():
+        actions, logprob, source_logprob, finite, _, legal_count = train_ppo._RolloutActor(model)(
+            *inputs
+        )
+        sources = actions // ACTIONS_PER_SOURCE
+        logits = model.policy_logits(*inputs, sources)
+        distributions = _policy_distributions(logits, mask.bool(), sources)
+        expected = train_ppo._action_logprob(distributions, actions)
+        assert finite.item()
+        assert legal_count.item() == mask.count_nonzero().item()
+        assert (sources == 0).all()
+        torch.testing.assert_close(logprob, expected)
+        torch.testing.assert_close(source_logprob, distributions[0].log_prob(sources))
+
+
+@pytest.mark.parametrize("board_size", [12, 20])
+def test_compact_masks_preserve_encoder_outputs_distributions_and_gradients(
+    board_size: int,
+) -> None:
+    from ahcrl.contests.ahc072.model import _BoardEncoder, compact_action_mask
+
+    torch.manual_seed(72)
+    mask = torch.rand(2, ACTION_COUNT) > 0.9
+    sources = torch.tensor([3, 117])
+    compact = compact_action_mask(mask, sources)
+    stacks = torch.zeros(2, 8, board_size, board_size, dtype=torch.uint8)
+    cropped = mask.reshape(2, 20, 20, ACTIONS_PER_SOURCE)
+    cropped = cropped[:, :board_size, :board_size].reshape(2, -1)
+    # Zero-colored stacks exercise the historical mask-derived height fallback.
+    torch.testing.assert_close(
+        _BoardEncoder._infer_height(stacks, compact),
+        _BoardEncoder._infer_height(stacks, cropped),
+    )
+    logits = (
+        torch.randn(2, 400, requires_grad=True),
+        torch.randn(2, ACTIONS_PER_SOURCE, requires_grad=True),
+    )
+    original = _policy_distributions(logits, mask, sources)
+    compressed = _policy_distributions(logits, compact, sources)
+    for expected, actual in zip(original, compressed, strict=True):
+        torch.testing.assert_close(actual.logits, expected.logits, rtol=0, atol=0)
+        torch.testing.assert_close(actual.entropy(), expected.entropy(), rtol=0, atol=0)
+    original_loss = torch.stack([dist.entropy().sum() for dist in original]).sum()
+    compressed_loss = torch.stack([dist.entropy().sum() for dist in compressed]).sum()
+    for expected, actual in zip(
+        torch.autograd.grad(original_loss, logits),
+        torch.autograd.grad(compressed_loss, logits),
+        strict=True,
+    ):
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_cell_attention_ppo_config_keeps_compile_enabled() -> None:

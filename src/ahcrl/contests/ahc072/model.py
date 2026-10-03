@@ -22,6 +22,7 @@ from ahcrl.nn.modula import (
 from .encoder import (
     ACTION_COUNT,
     ACTIONS_PER_SOURCE,
+    COMPACT_ACTION_MASK_SIZE,
     MAX_BOARD_SIZE,
     MAX_COLORS,
     MAX_STACK_HEIGHT,
@@ -49,6 +50,21 @@ def _action_parameter_layout() -> tuple[torch.Tensor, ...]:
     return tuple(
         torch.tensor(values, dtype=torch.long) for values in (retained, directions, lengths)
     )
+
+
+def compact_action_mask(mask: torch.Tensor, source_ids: torch.Tensor) -> torch.Tensor:
+    """Preserve all mask information consumed for a fixed sampled source.
+
+    Encoder heights also include the old-cache fallback; simply storing stack
+    heights would silently change observations with zero-valued top colors.
+    """
+    legal = mask.reshape(-1, BOARD_AREA, ACTIONS_PER_SOURCE).bool()
+    keep = _action_parameter_layout()[0].to(device=mask.device, dtype=torch.uint8)
+    legal_heights = (legal.to(torch.uint8) * (keep + 1)).amax(-1)
+    selected = legal.gather(1, source_ids[:, None, None].expand(-1, 1, ACTIONS_PER_SOURCE)).squeeze(
+        1
+    )
+    return torch.cat((legal.any(-1).to(torch.uint8), legal_heights, selected.to(torch.uint8)), -1)
 
 
 class _BoardEncoder(nn.Module):
@@ -112,9 +128,19 @@ class _BoardEncoder(nn.Module):
         # Stack colors use zero for empty and color + 1 for occupied slots.
         # The action mask remains a consistency fallback for observations that
         # contain a stack whose top color is zero in older cached rollouts.
-        legal = action_mask.reshape(batch, board_area, ACTIONS_PER_SOURCE).bool()
-        keep, _, _ = (value.to(device=stacks.device) for value in _action_parameter_layout())
-        legal_heights = (legal.to(torch.long) * (keep + 1).view(1, 1, -1)).amax(dim=-1)
+        if action_mask.shape[-1] == COMPACT_ACTION_MASK_SIZE:
+            legal_heights = (
+                action_mask[:, BOARD_AREA : 2 * BOARD_AREA]
+                .reshape(batch, MAX_BOARD_SIZE, MAX_BOARD_SIZE)[
+                    :, : stacks.shape[-2], : stacks.shape[-1]
+                ]
+                .flatten(1)
+                .long()
+            )
+        else:
+            legal = action_mask.reshape(batch, board_area, ACTIONS_PER_SOURCE).bool()
+            keep, _, _ = (value.to(device=stacks.device) for value in _action_parameter_layout())
+            legal_heights = (legal.to(torch.long) * (keep + 1).view(1, 1, -1)).amax(dim=-1)
         nonzero = stacks.reshape(batch, MAX_STACK_HEIGHT, board_area).ne(0)
         level_numbers = torch.arange(1, MAX_STACK_HEIGHT + 1, device=stacks.device).view(1, -1, 1)
         observed_heights = (nonzero.to(torch.long) * level_numbers).amax(dim=1)
@@ -161,9 +187,10 @@ class _BoardEncoder(nn.Module):
         if action_mask is None:
             heights = stacks_flat.ne(0).sum(dim=1)
         else:
-            action_mask = action_mask.reshape(
-                batch, MAX_BOARD_SIZE, MAX_BOARD_SIZE, ACTIONS_PER_SOURCE
-            )[:, :board_size, :board_size].reshape(batch, floor_area, ACTIONS_PER_SOURCE)
+            if action_mask.shape[-1] != COMPACT_ACTION_MASK_SIZE:
+                action_mask = action_mask.reshape(
+                    batch, MAX_BOARD_SIZE, MAX_BOARD_SIZE, ACTIONS_PER_SOURCE
+                )[:, :board_size, :board_size].reshape(batch, floor_area, ACTIONS_PER_SOURCE)
             heights = self._infer_height(stacks, action_mask)
         level_ids = cast(torch.Tensor, self.levels).view(1, MAX_STACK_HEIGHT, 1)
         occupied = level_ids < heights[:, None, :]
@@ -579,6 +606,64 @@ class _Actor(nn.Module):
         )
 
 
+def _masked_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    valid: torch.Tensor,
+    *,
+    scale: float,
+) -> torch.Tensor:
+    """Run exact masked attention with fixed-capacity packed FlashAttention.
+
+    The unused tail of the KV buffers is outside cu_seq_k[-1]. Keeping that
+    capacity fixed lets torch.compile/CUDA graphs handle changing key counts.
+    CPU/fp32 callers retain ordinary SDPA.
+    """
+    if query.device.type != "cuda" or query.dtype not in (torch.float16, torch.bfloat16):
+        return F.scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            attn_mask=valid[:, None, None, :],
+            dropout_p=0.0,
+            is_causal=False,
+            scale=scale,
+        )
+    from torch.nn.attention.varlen import varlen_attn
+
+    batch, heads, query_length, head_dim = query.shape
+    key_length = key.shape[2]
+    flat_valid = valid.flatten()
+    positions = (flat_valid.to(torch.int32).cumsum(0, dtype=torch.int32) - 1).clamp_min(0)
+    indices = positions.long()[:, None, None].expand(-1, heads, head_dim)
+    flat_key = key.transpose(1, 2).reshape(-1, heads, head_dim)
+    flat_value = value.transpose(1, 2).reshape_as(flat_key)
+    packed_key = torch.zeros_like(flat_key).scatter_add(
+        0, indices, flat_key * flat_valid[:, None, None]
+    )
+    packed_value = torch.zeros_like(flat_value).scatter_add(
+        0, indices, flat_value * flat_valid[:, None, None]
+    )
+    cu_seq_q = torch.arange(batch + 1, device=query.device, dtype=torch.int32) * query_length
+    lengths = valid.sum(-1, dtype=torch.int32)
+    cu_seq_k = torch.cat((lengths.new_zeros(1), lengths.cumsum(0, dtype=torch.int32)))
+    attended = cast(
+        torch.Tensor,
+        varlen_attn(
+            query.transpose(1, 2).reshape(-1, heads, head_dim),
+            packed_key,
+            packed_value,
+            cu_seq_q,
+            cu_seq_k,
+            query_length,
+            key_length,
+            scale=scale,
+        ),
+    )
+    return attended.reshape(batch, query_length, heads, head_dim).transpose(1, 2)
+
+
 class _TowerAttention(nn.Module):
     """Modula-aware, noncausal attention over tower, nest, and global tokens."""
 
@@ -604,15 +689,7 @@ class _TowerAttention(nn.Module):
         query = self._split(self.query(tokens))
         key = self._split(self.key(tokens))
         value = self._split(self.value(tokens))
-        attended = F.scaled_dot_product_attention(
-            query,
-            key,
-            value,
-            attn_mask=valid[:, None, None, :],
-            dropout_p=0.0,
-            is_causal=False,
-            scale=self.logit_scale,
-        )
+        attended = _masked_attention(query, key, value, valid, scale=self.logit_scale)
         merged = attended.transpose(1, 2).reshape_as(tokens)
         return self.output(merged / 3.0) * valid.unsqueeze(-1)
 
@@ -955,15 +1032,7 @@ class _ActionHistoryAttention(nn.Module):
         key = torch.cat((key, empty), dim=2)
         value = torch.cat((value, empty), dim=2)
         key_valid = torch.cat((valid, torch.ones_like(valid[:, :1])), dim=1)
-        attended = F.scaled_dot_product_attention(
-            query,
-            key,
-            value,
-            attn_mask=key_valid[:, None, None, :],
-            dropout_p=0.0,
-            is_causal=False,
-            scale=self.head_dim**-1,
-        )
+        attended = _masked_attention(query, key, value, key_valid, scale=self.head_dim**-1)
         merged = attended.transpose(1, 2).reshape(batch, token_count, channels)
         return self.output(merged)
 

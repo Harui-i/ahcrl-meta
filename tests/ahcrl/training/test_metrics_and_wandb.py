@@ -8,7 +8,8 @@ from ahcrl.training.metrics import build_completed_episode_score_metrics, build_
 from ahcrl.training.wandb import WandbConfig, finish_wandb, init_wandb
 
 
-def test_standard_ppo_metrics_contains_only_common_diagnostics() -> None:
+@pytest.mark.parametrize("compressed", [False, True])
+def test_standard_ppo_metrics_contains_only_common_diagnostics(compressed: bool) -> None:
     rollout = {
         "rewards": torch.tensor([[1.0, 3.0], [5.0, 7.0]]),
         "scaled_rewards": torch.tensor([[0.5, 1.5], [2.5, 3.5]]),
@@ -18,6 +19,10 @@ def test_standard_ppo_metrics_contains_only_common_diagnostics() -> None:
         "returns": torch.tensor([[2.0, 3.0], [4.0, 5.0]]),
         "masks": torch.tensor([[[True, False], [True, True]]]),
     }
+    if compressed:
+        # Compact mask summaries are not the full set of legal actions.
+        rollout["masks"] = torch.tensor([[[1, 8, 1]]], dtype=torch.uint8)
+        rollout["valid_action_fraction"] = torch.tensor(0.75, dtype=torch.float64)
     stats = {
         "policy_loss": 0.1,
         "value_loss": 0.2,
