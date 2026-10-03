@@ -73,6 +73,61 @@ def test_checkpoint_rejects_unsupported_format(tmp_path: Path) -> None:
         load_initial_model(path, model=nn.Linear(1, 1), device=torch.device("cpu"))
 
 
+@pytest.mark.parametrize(
+    ("missing_keys", "unexpected_key", "should_reject"),
+    [
+        ((), None, False),
+        (("history.weight", "history.bias"), None, False),
+        (("history.bias",), None, False),
+        (("base.bias",), None, True),
+        ((), "unrelated.weight", True),
+    ],
+)
+def test_initial_model_allows_only_missing_extension_parameters(
+    tmp_path: Path,
+    missing_keys: tuple[str, ...],
+    unexpected_key: str | None,
+    should_reject: bool,
+) -> None:
+    source = nn.ModuleDict({"base": nn.Linear(2, 2), "history": nn.Linear(2, 2)})
+    path = save_training_checkpoint(
+        tmp_path,
+        model=source,
+        optimizer=torch.optim.AdamW(source.parameters()),
+        config={},
+        progress=TrainingProgress(global_step=1, update=1),
+        extras={},
+    )
+    payload = torch.load(path, weights_only=False)
+    for key in missing_keys:
+        del payload["model"][key]
+    if unexpected_key is not None:
+        payload["model"][unexpected_key] = torch.zeros(2, 2)
+    torch.save(payload, path)
+
+    target = nn.ModuleDict({"base": nn.Linear(2, 2), "history": nn.Linear(2, 2)})
+    initial_state = {key: value.clone() for key, value in target.state_dict().items()}
+    if should_reject:
+        with pytest.raises(ValueError, match="checkpoint model keys"):
+            load_initial_model(
+                path,
+                model=target,
+                device=torch.device("cpu"),
+                new_parameter_prefixes=("history.",),
+            )
+        return
+
+    load_initial_model(
+        path,
+        model=target,
+        device=torch.device("cpu"),
+        new_parameter_prefixes=("history.",),
+    )
+    for key, value in target.state_dict().items():
+        expected = initial_state[key] if key in missing_keys else source.state_dict()[key]
+        torch.testing.assert_close(value, expected)
+
+
 def test_run_state_preserves_wandb_id_and_writes_config(tmp_path: Path) -> None:
     write_config(tmp_path, {"path": "artifact", "steps": 10})
     update_run_state(tmp_path, global_step=10, update=1, wandb_run_id="run-1")

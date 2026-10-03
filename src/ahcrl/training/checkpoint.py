@@ -111,14 +111,14 @@ def load_initial_model(
     device: torch.device,
     new_parameter_prefixes: tuple[str, ...] = (),
 ) -> None:
-    """新形式 checkpoint の model state のみを読み込む。"""
+    """model state を読み込み、指定 prefix のパラメータの不足のみ許容する。"""
     payload = _load_payload(path, device=device)
     if not new_parameter_prefixes:
         model.load_state_dict(payload["model"])
         return
     missing, unexpected = model.load_state_dict(payload["model"], strict=False)
-    expected_missing = {key for key in model.state_dict() if key.startswith(new_parameter_prefixes)}
-    if set(missing) != expected_missing or unexpected:
+    allowed_missing = {key for key in model.state_dict() if key.startswith(new_parameter_prefixes)}
+    if not set(missing).issubset(allowed_missing) or unexpected:
         raise ValueError(
             "checkpoint model keys do not match the requested extension: "
             f"missing={sorted(missing)}, unexpected={sorted(unexpected)}"
