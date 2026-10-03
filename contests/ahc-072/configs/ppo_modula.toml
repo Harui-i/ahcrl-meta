@@ -1,18 +1,18 @@
 [training]
 env_workers = 0
-num_envs = 1024
+num_envs = 512
 total_steps = 20000000
-rollout_steps = 256
+rollout_steps = 512
 seed_start = 0
 seed_stride = 1
 device = "cuda"
 compile = true
 artifact_dir = "contests/ahc-072/artifacts/ppo"
 checkpoint_interval_updates = 20
-max_operations = 256
+max_operations = 4096
 
 [ppo]
-lr = 0.2
+lr = 0.3
 optimizer = "modula"
 weight_decay = 0.000001
 modula_momentum = 0.95
@@ -25,24 +25,40 @@ gamma = 0.99
 gae_lambda = 0.95
 clip = 0.2
 epochs = 1
-minibatch_size = 1024
+minibatch_size = 512
 entropy_coef = 0.001
 value_coef = 0.5
 max_grad_norm = 0.5
 proximal_ewma = true
 proximal_ewma_com = 256.0
+reward_scale = true
+
+modula_history_separate_allocation = true
 
 [wandb]
 enabled = true
 project = "ahcrl-meta-ahc072"
-name = "ahc072-ppo-ewma-com256"
-tags = ["ahc072", "ppo-ewma", "ewma"]
+tags = [
+  "ahc072",
+  "ppo",
+  "grid-tower-attention",
+  "action-history",
+  "operations-4096",
+]
 
 [evaluation]
 enabled = true
-temperature = 0.0
-max_operations = 512
+seed_start = 0
+seed_num = 100
+seed_stride = 1
+temperature = 1.0
+max_operations = 4096
 
 [model]
+architecture = "cell_stack_sequence_v6_grid_tower_attention"
 channels = 64
 blocks = 2
+attention_blocks = 2
+attention_heads = 4
+context = "none"
+history_length = 8
