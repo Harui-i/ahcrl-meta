@@ -475,7 +475,10 @@ def _policy_distributions(
 
 
 def _source_distribution(logits: torch.Tensor, mask: torch.Tensor) -> Categorical:
-    source_mask = mask.reshape(-1, MAX_BOARD_SIZE * MAX_BOARD_SIZE, ACTIONS_PER_SOURCE).any(-1)
+    # torch.any preserves uint8 for byte inputs; masked_fill requires bool.
+    source_mask = (
+        mask.reshape(-1, MAX_BOARD_SIZE * MAX_BOARD_SIZE, ACTIONS_PER_SOURCE).any(-1).bool()
+    )
     return Categorical(logits=logits.float().masked_fill(~source_mask, -1e9), validate_args=False)
 
 
@@ -601,7 +604,7 @@ def evaluate_policy(
         obs: dict[str, np.ndarray], active: np.ndarray, seeds: np.ndarray
     ) -> np.ndarray:
         encoded = _observation_tensors(obs, device)
-        mask = encoded[-1] if isinstance(model, _PPOInferenceMethods) else encoded[-1].bool()
+        mask = encoded[-1].bool()
         history = None
         history_length = getattr(args, "model_history_length", 0)
         if history_length:

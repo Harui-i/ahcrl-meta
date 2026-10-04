@@ -495,17 +495,22 @@ def test_initial_checkpoint_only_allows_new_history_parameters(tmp_path: Path) -
         raise AssertionError("unrelated missing parameters were accepted")
 
 
-def test_evaluation_passes_previous_actions_to_policy(monkeypatch) -> None:
-    class SimplePolicy(nn.Module):
+@pytest.mark.parametrize("inference_wrapper", [False, True])
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_evaluation_passes_previous_actions_to_policy(
+    monkeypatch, inference_wrapper: bool, temperature: float
+) -> None:
+    class SimplePolicy(PPOModel):
         def __init__(self) -> None:
-            super().__init__()
+            super().__init__(channels=8, spatial_blocks=1)
             self.seen: list[torch.Tensor] = []
 
-        def actor_context(self, floor, nests, stacks, mask, history):
+        def actor_context(self, floor, nests, stacks, action_mask, history=None):
+            assert history is not None
             self.seen.append(history.clone())
             return (torch.zeros(2, 400),)
 
-        def policy_logits_from_context(self, floor, source, context):
+        def policy_logits_from_context(self, floor, source_ids, context):
             return context[0], torch.zeros(2, ACTIONS_PER_SOURCE)
 
     model = SimplePolicy()
@@ -527,10 +532,27 @@ def test_evaluation_passes_previous_actions_to_policy(monkeypatch) -> None:
     monkeypatch.setattr(train_ppo, "evaluate_fixed_seeds", fake_evaluation)
     args = parse_args(["--model-architecture", GRID_TOWER_ATTENTION_ARCHITECTURE])
     args.model_history_length = 3
-    args.eval_temperature = 0.0
-    train_ppo.evaluate_policy(model, args, torch.device("cpu"))
+    args.eval_temperature = temperature
+    evaluation_model = (
+        _PPOInferenceMethods(model, compile_model=False) if inference_wrapper else model
+    )
+    train_ppo.evaluate_policy(evaluation_model, args, torch.device("cpu"))
     assert model.seen[0].tolist() == [[-1, -1, -1], [-1, -1, -1]]
     assert model.seen[1].tolist() == [[0, -1, -1], [0, -1, -1]]
+
+
+@pytest.mark.parametrize("dtype", [torch.bool, torch.uint8])
+def test_source_distribution_accepts_byte_and_boolean_masks(dtype: torch.dtype) -> None:
+    mask = torch.zeros(2, ACTION_COUNT, dtype=dtype)
+    mask[0, 3 * ACTIONS_PER_SOURCE + 2] = 1
+    mask[1, 100 * ACTIONS_PER_SOURCE + 18] = 1
+    logits = torch.zeros(2, 400)
+    logits[:, 0] = 100.0
+    distribution = train_ppo._source_distribution(logits, mask)
+    expected = torch.zeros_like(logits)
+    expected[0, 3] = 1.0
+    expected[1, 100] = 1.0
+    torch.testing.assert_close(distribution.probs, expected, atol=0, rtol=0)
 
 
 def test_resume_forks_without_changing_source_and_restores_training_state(
