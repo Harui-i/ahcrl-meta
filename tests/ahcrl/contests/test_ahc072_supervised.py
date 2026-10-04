@@ -1,3 +1,5 @@
+import argparse
+import copy
 import json
 import struct
 import sys
@@ -22,6 +24,7 @@ from ahcrl.contests.ahc072.train_supervised import (
     _action_mask,
     _build_auxiliary_targets,
     _loss_and_accuracy,
+    _run_batch,
     _split_episodes,
     load_policy_checkpoint,
     parse_args,
@@ -524,6 +527,8 @@ def test_bc_and_ppo_experiment_configs_match(label, channels, blocks, attention)
         assert args.eval_max_operations == 4096 and args.eval_temperature == 1.0
         assert args.eval_seed_num == 100 and args.eval_seed_start == 0
     assert bc.batch_size == 1024 and bc.max_steps == 10000
+    assert bc.gradient_accumulation_steps == (1 if label == "b0" else 4)
+    assert bc.precision == ("fp32" if label == "b0" else "bf16")
     assert bc.split_seed == bc.data_seed == 0 and bc.exclude_eval_seeds
     assert ppo.critic_warmup_updates == 8 and ppo.total_steps == 50_000_000
 
@@ -621,3 +626,111 @@ def test_initialization_seed_does_not_change_split_or_data_order(
     assert orders[0] == orders[1] and len(orders[0]) == 6
     assert split_ids[0] == split_ids[1]
     assert not torch.equal(*initial_weights)
+
+
+@pytest.mark.parametrize("size", [2, 5])
+def test_accumulation_matches_full_batch_gradients(tmp_path: Path, size: int) -> None:
+    path = tmp_path / "teacher.bin"
+    _write_dataset(path)
+    data = TeacherDataset(path)
+    try:
+        sample = PolicyDataset(data)[0]
+        batch = tuple(torch.stack([value] * size) for value in sample)
+        # Unequal board sizes, color counts and occupied cells exercise aux denominators.
+        batch[4][-1] = 13
+        batch[5][-1] = 5
+        batch[2][-1, 0, 2, 2] = 2
+        model = PolicyNetwork(8, 1)
+        accumulated = copy.deepcopy(model)
+        loss, *accuracies, metrics = _loss_and_accuracy(model, batch, torch.device("cpu"))
+        loss.backward()
+        args = argparse.Namespace(
+            gradient_accumulation_steps=4, precision="fp32", auxiliary_loss_weight=1.0
+        )
+        actual_loss, *actual_accuracies, actual_metrics = _run_batch(
+            accumulated, batch, torch.device("cpu"), args, backward=True
+        )
+        torch.testing.assert_close(actual_loss, loss)
+        for actual, expected in zip(actual_accuracies, accuracies, strict=True):
+            torch.testing.assert_close(actual, expected)
+        for key, expected in metrics.items():
+            torch.testing.assert_close(actual_metrics[key], expected)
+        for expected, actual in zip(model.parameters(), accumulated.parameters(), strict=True):
+            if expected.grad is None:
+                assert actual.grad is None
+            else:
+                torch.testing.assert_close(actual.grad, expected.grad, atol=2e-6, rtol=2e-4)
+    finally:
+        data.close()
+
+
+def test_bf16_accumulation_keeps_fp32_gradients(tmp_path: Path) -> None:
+    path = tmp_path / "teacher.bin"
+    _write_dataset(path)
+    data = TeacherDataset(path)
+    try:
+        sample = PolicyDataset(data)[0]
+        batch = tuple(torch.stack([value] * 2) for value in sample)
+        model = PolicyNetwork(
+            8,
+            1,
+            architecture=GRID_TOWER_ATTENTION_ARCHITECTURE,
+            attention_blocks=1,
+            attention_heads=2,
+        )
+        args = argparse.Namespace(
+            gradient_accumulation_steps=4, precision="bf16", auxiliary_loss_weight=1.0
+        )
+        result = _run_batch(model, batch, torch.device("cpu"), args, backward=True)
+        assert torch.isfinite(result[0])
+        gradients = [p.grad for p in model.parameters() if p.grad is not None]
+        assert gradients
+        assert all(g.dtype == torch.float32 and torch.isfinite(g).all() for g in gradients)
+    finally:
+        data.close()
+
+
+@pytest.mark.parametrize(
+    "options", [["--gradient-accumulation-steps", "0"], ["--precision", "fp16"]]
+)
+def test_invalid_accumulation_precision(options) -> None:
+    with pytest.raises(ValueError):
+        parse_args(options)
+
+
+def test_accumulated_training_counts_optimizer_updates(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "teacher.bin"
+    _write_dataset(path, actions=(3,) * 5)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_supervised",
+            "--dataset",
+            str(path),
+            "--artifact-dir",
+            str(tmp_path / "runs"),
+            "--epochs",
+            "1",
+            "--batch-size",
+            "3",
+            "--gradient-accumulation-steps",
+            "4",
+            "--model-channels",
+            "8",
+            "--model-blocks",
+            "1",
+            "--optimizer",
+            "adamw",
+            "--device",
+            "cpu",
+            "--no-eval-enabled",
+            "--no-wandb",
+        ],
+    )
+    supervised_main()
+    checkpoint = next((tmp_path / "runs").glob("*/checkpoints/policy_best.pt"))
+    saved = torch.load(checkpoint, weights_only=False)
+    # Five training examples form effective batches of 3 and 2, not 5 updates.
+    assert saved["optimizer_step"] == 2
+    assert all(torch.isfinite(value).all() for value in saved["policy"].values())

@@ -162,6 +162,19 @@ heads=4、評価seed 0〜99、温度1、上限4096手に揃えている。
 BCはbatch=1024、最大10,000更新（epochs=5も上限）、1,000更新ごとに検証・環境評価する。
 Modula lr=0.5、aux5タスク・係数1.0を共通にする。
 
+W1/W2/C1/A1は `gradient_accumulation_steps=4` により、実効batch=1024を
+256例ずつ処理してから1回更新する。`batch_size` は実効batchであり、
+step・評価間隔・最大更新数はoptimizer更新を数える。端数batchも全例を使用し、
+模倣lossは例数、aux lossは各タスクの有効ラベル数で分割前と同じ重みにする。
+検証も同じ分割数で処理する。
+
+同4構成は `precision="bf16"` のautocastを使う。モデル重み・蓄積勾配・
+optimizerのmaster weightsと更新・分類lossはFP32を維持し、環境評価も
+BF16 autocastで実行する。既定値は `gradient_accumulation_steps=1`・
+`precision="fp32"`。既存B0設定はこの既定値を維持する。
+数値精度を揃えて比較したい場合はB0も `--gradient-accumulation-steps 4 --precision bf16`
+で新しく実行する。BF16を使わずメモリだけ減らす場合は `--precision fp32` を指定する。
+
 ```bash
 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 PYTHONPATH=src uv run python3 \
   -m ahcrl.contests.ahc072.train_supervised \

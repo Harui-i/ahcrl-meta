@@ -57,6 +57,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "initial_step": 0,
     "max_steps": 0,
     "batch_size": 64,
+    "gradient_accumulation_steps": 1,
+    "precision": "fp32",
     "log_interval_steps": 100,
     "validation_interval_steps": 1000,
     "validation_fraction": 0.1,
@@ -264,19 +266,20 @@ def _build_auxiliary_targets(batch) -> dict[str, torch.Tensor]:
     }
 
 
-def _auxiliary_task_losses(outputs, targets) -> dict[str, torch.Tensor]:
+def _auxiliary_task_losses(outputs, targets, normalizers=None) -> dict[str, torch.Tensor]:
     losses = {}
     for task, logits in outputs.items():
         labels = targets[task]
         loss = nn.functional.cross_entropy(
-            logits.reshape(-1, TASK_CLASSES[task]),
+            logits.float().reshape(-1, TASK_CLASSES[task]),
             labels.reshape(-1),
             ignore_index=IGNORE,
             reduction="none",
         ).reshape_as(labels)
         valid = labels.ne(IGNORE)
-        if bool(valid.any().item()):
-            losses[task] = loss.sum() / valid.sum()
+        denominator = valid.sum() if normalizers is None else normalizers[task]
+        if int(denominator) > 0:
+            losses[task] = loss.sum() / denominator
     return losses
 
 
@@ -285,6 +288,7 @@ def _loss_and_accuracy(
     batch,
     device: torch.device,
     auxiliary_loss_weight: float = 1.0,
+    normalization: tuple[int, dict[str, int]] | None = None,
 ):
     floor, nests, stacks, actions, n, k = (value.to(device) for value in batch[:6])
     history = batch[6].to(device) if len(batch) > 6 and batch[6].shape[1] else None
@@ -312,9 +316,12 @@ def _loss_and_accuracy(
         .mean()
     )
     imitation_loss = source_loss + local_loss
+    if normalization is not None:
+        imitation_loss = imitation_loss * (actions.numel() / normalization[0])
     task_losses = _auxiliary_task_losses(
         auxiliary_outputs,
         _build_auxiliary_targets((floor, nests, stacks, actions, n, k)),
+        None if normalization is None else normalization[1],
     )
     auxiliary_loss = (
         torch.stack(tuple(task_losses.values())).mean()
@@ -329,6 +336,49 @@ def _loss_and_accuracy(
         joint_correct,
         metrics,
     )
+
+
+def _batch_normalization(batch) -> tuple[int, dict[str, int]]:
+    """Count full-batch auxiliary labels without allocating color-count targets."""
+    floor, _nests, stacks, actions, n, k = batch[:6]
+    coords = torch.arange(MAX_BOARD_SIZE, device=floor.device)
+    inside = (coords[None, :, None] < n[:, None, None]) & (coords[None, None, :] < n[:, None, None])
+    valid = inside & floor.bool()
+    occupied = valid & stacks.ne(0).any(dim=1)
+    return actions.numel(), {
+        "terrain": int(inside.sum()),
+        "height": int(valid.sum()),
+        "top": int(occupied.sum()),
+        "bottom": int(occupied.sum()),
+        "color_count": int((valid.sum(dim=(1, 2)) * k).sum()),
+    }
+
+
+def _run_batch(
+    model, batch, device, args, *, backward: bool
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+    """Split one effective batch; accumulate FP32 gradients and detached metrics."""
+    size = batch[3].numel()
+    chunks = min(args.gradient_accumulation_steps, size)
+    normalization = _batch_normalization(batch) if chunks > 1 else None
+    parts = [torch.tensor_split(value, chunks) for value in batch]
+    totals = [torch.zeros((), device=device) for _ in range(4)]
+    metrics: dict[str, torch.Tensor] = {}
+    for index in range(chunks):
+        microbatch = tuple(part[index] for part in parts)
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=args.precision == "bf16"):
+            kwargs = {} if normalization is None else {"normalization": normalization}
+            loss, source, local, joint, losses = _loss_and_accuracy(
+                model, microbatch, device, args.auxiliary_loss_weight, **kwargs
+            )
+        if backward:
+            loss.backward()
+        weight = microbatch[3].numel() / size
+        for position, value in enumerate((loss, source, local, joint)):
+            totals[position] += value.detach().float() * (1.0 if position == 0 else weight)
+        for key, value in losses.items():
+            metrics[key] = metrics.get(key, totals[0].new_zeros(())) + value.detach().float()
+    return totals[0], totals[1], totals[2], totals[3], metrics
 
 
 SUPERVISED_CHECKPOINT_FORMATS = {
@@ -479,6 +529,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     for key in (
         "epochs",
         "batch_size",
+        "gradient_accumulation_steps",
         "log_interval_steps",
         "validation_interval_steps",
         "model_channels",
@@ -490,8 +541,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "eval_max_operations",
         "eval_num_envs",
     ):
-        if not isinstance(config[key], int) or config[key] <= 0:
+        if type(config[key]) is not int or config[key] <= 0:
             raise ValueError(f"{key} must be positive")
+    if config["precision"] not in {"fp32", "bf16"}:
+        raise ValueError("precision must be fp32 or bf16")
     if not isinstance(config["initial_step"], int) or config["initial_step"] < 0:
         raise ValueError("initial_step must be a nonnegative integer")
     if not isinstance(config["max_steps"], int) or config["max_steps"] < 0:
@@ -684,9 +737,8 @@ def main() -> None:
                             local_accuracy,
                             joint_accuracy,
                             loss_metrics,
-                        ) = _loss_and_accuracy(model, batch, device, args.auxiliary_loss_weight)
+                        ) = _run_batch(model, batch, device, args, backward=True)
                         optimizer.zero_grad(set_to_none=True)
-                        loss.backward()
                         master.copy_gradients_from_model()
                         if isinstance(optimizer, HybridModularOptimizer):
                             grad_norm = optimizer.validate_gradients()
@@ -710,6 +762,7 @@ def main() -> None:
                             "train/action_accuracy": float(local_accuracy.item()),
                             "train/joint_accuracy": float(joint_accuracy.item()),
                             "train/grad_norm": grad_norm,
+                            "train/effective_batch_size": batch[3].numel(),
                             "timing/elapsed_seconds": time.time() - started,
                         }
                         metrics.update(
@@ -736,9 +789,7 @@ def main() -> None:
                                         valid_local,
                                         valid_joint,
                                         valid_loss_metrics,
-                                    ) = _loss_and_accuracy(
-                                        model, valid_batch, device, args.auxiliary_loss_weight
-                                    )
+                                    ) = _run_batch(model, valid_batch, device, args, backward=False)
                                     size = valid_batch[3].numel()
                                     total += float(valid_loss.item()) * size
                                     source_total += float(valid_source.item()) * size
@@ -796,9 +847,14 @@ def main() -> None:
                                     eval_max_operations=args.eval_max_operations,
                                     model_history_length=args.model_history_length,
                                 )
-                                eval_metrics, eval_result = evaluate_policy(
-                                    model.policy, eval_args, device
-                                )
+                                with torch.autocast(
+                                    device.type,
+                                    dtype=torch.bfloat16,
+                                    enabled=args.precision == "bf16",
+                                ):
+                                    eval_metrics, eval_result = evaluate_policy(
+                                        model.policy, eval_args, device
+                                    )
                                 metrics.update(eval_metrics)
                                 eval_checkpoint = run_dir / "checkpoints" / f"policy_step_{step}.pt"
                                 evaluation_config = {
