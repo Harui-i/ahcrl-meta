@@ -527,7 +527,7 @@ def test_evaluation_passes_previous_actions_to_policy(
         seeds = np.array([100, 101], dtype=np.uint64)
         assert selector(obs, np.array([True, True]), seeds).tolist() == [0, 0]
         assert selector(obs, np.array([False, True]), seeds).tolist()[1] == 0
-        return FixedSeedEvaluation(((100, 0), (101, 0)), 0.0)
+        return FixedSeedEvaluation(((100, 0), (101, 0)), 0.0, ((100, "", ""), (101, "", "")))
 
     monkeypatch.setattr(train_ppo, "evaluate_fixed_seeds", fake_evaluation)
     args = parse_args(["--model-architecture", GRID_TOWER_ATTENTION_ARCHITECTURE])

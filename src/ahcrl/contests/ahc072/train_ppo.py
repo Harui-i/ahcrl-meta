@@ -47,6 +47,7 @@ from ahcrl.training.checkpoint import LoadedTrainingCheckpoint
 from ahcrl.training.ppo import policy_surrogate, tensor_range
 
 from .encoder import ACTIONS_PER_SOURCE, COMPACT_ACTION_MASK_SIZE, MAX_BOARD_SIZE
+from .evaluation_metrics import completion_metrics
 from .model import (
     CNN_ARCHITECTURE,
     GRID_TOWER_ATTENTION_ARCHITECTURE,
@@ -54,7 +55,7 @@ from .model import (
     PPOModel,
     compact_action_mask,
 )
-from .train_supervised import load_policy_checkpoint
+from .train_supervised import SUPERVISED_CHECKPOINT_FORMATS, load_policy_checkpoint
 
 ROOT = Path(__file__).resolve().parents[4]
 RL_TOOLS_MANIFEST = ROOT / "contests" / "ahc-072" / "rl-tools" / "Cargo.toml"
@@ -64,6 +65,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "env_workers": 0,
     "total_steps": 2_000_000,
     "rollout_steps": 128,
+    "critic_warmup_updates": 0,
     "seed_start": 0,
     "seed_stride": 1,
     "fixed_n": None,
@@ -681,7 +683,9 @@ def evaluate_policy(
         )
     finally:
         model.train(was_training)
-    return build_evaluation_metrics(result, temperature=args.eval_temperature), result
+    metrics = build_evaluation_metrics(result, temperature=args.eval_temperature)
+    metrics.update(completion_metrics(result))
+    return metrics, result
 
 
 def collect_rollout(
@@ -916,6 +920,121 @@ def collect_rollout(
     )
 
 
+def update_critic(
+    model: PPOModel,
+    optimizer: OptimizerLike,
+    rollout: dict[str, torch.Tensor],
+    args: argparse.Namespace,
+    device: torch.device,
+    master_weights: FP32MasterWeights | None,
+) -> dict[str, float]:
+    """Fit only the independent critic; leave actor gradients and state absent."""
+    started = time.perf_counter()
+    observations = _flatten_observations(rollout, keys=OBSERVATION_KEYS[:-1])
+    masks = rollout["masks"].flatten(0, 1)
+    returns = rollout["returns"].flatten()
+    batch_size = returns.numel()
+    timings = dict.fromkeys(
+        (
+            "forward_seconds",
+            "model_forward_seconds",
+            "loss_seconds",
+            "minibatch_prepare_seconds",
+            "backward_seconds",
+            "grad_prepare_seconds",
+            "optimizer_step_seconds",
+            "parameter_sync_seconds",
+            "proximal_forward_seconds",
+        ),
+        0.0,
+    )
+    losses = []
+    grad_norm = value_max_abs = 0.0
+    for _ in range(args.epochs):
+        permutation = torch.randperm(batch_size)
+        for start in range(0, batch_size, args.minibatch_size):
+            index = permutation[start : start + args.minibatch_size]
+            if args.timing_log_interval > 0:
+                _synchronize_device(device)
+            tick = time.perf_counter()
+            inputs = tuple(item[index].to(device) for item in observations) + (
+                masks[index].to(device=device, dtype=torch.uint8),
+            )
+            target = returns[index].to(device)
+            timings["minibatch_prepare_seconds"] += time.perf_counter() - tick
+            tick = time.perf_counter()
+            value = _model_value(model, inputs).float()
+            if not bool(torch.isfinite(value).all().item()):
+                raise FloatingPointError("non-finite critic output during warmup")
+            value_max_abs = max(value_max_abs, float(value.detach().abs().max().item()))
+            timings["model_forward_seconds"] += time.perf_counter() - tick
+            tick = time.perf_counter()
+            value_loss = 0.5 * (value - target).square().mean()
+            loss = args.value_coef * value_loss
+            if not bool(torch.isfinite(loss).item()):
+                raise FloatingPointError("non-finite critic warmup loss")
+            timings["loss_seconds"] += time.perf_counter() - tick
+            model.zero_grad(set_to_none=True)
+            tick = time.perf_counter()
+            loss.backward()
+            if args.timing_log_interval > 0:
+                _synchronize_device(device)
+            timings["backward_seconds"] += time.perf_counter() - tick
+            tick = time.perf_counter()
+            if master_weights is not None:
+                master_weights.copy_gradients_from_model()
+            if isinstance(optimizer, HybridModularOptimizer):
+                if master_weights is None:
+                    raise ValueError("Modula optimizer requires fp32 master weights")
+                grad_norm = optimizer.validate_gradients()
+            else:
+                parameters = (
+                    model.parameters() if master_weights is None else master_weights.parameters
+                )
+                grad_norm = float(
+                    nn.utils.clip_grad_norm_(
+                        parameters, args.max_grad_norm, error_if_nonfinite=True
+                    )
+                )
+            timings["grad_prepare_seconds"] += time.perf_counter() - tick
+            tick = time.perf_counter()
+            optimizer.step()
+            if args.timing_log_interval > 0:
+                _synchronize_device(device)
+            timings["optimizer_step_seconds"] += time.perf_counter() - tick
+            tick = time.perf_counter()
+            if master_weights is not None:
+                master_weights.copy_master_to_model()
+            timings["parameter_sync_seconds"] += time.perf_counter() - tick
+            losses.append(float(value_loss.detach().item()))
+    mean_loss = sum(losses) / max(len(losses), 1)
+    timings["forward_seconds"] = sum(
+        timings[key]
+        for key in ("minibatch_prepare_seconds", "model_forward_seconds", "loss_seconds")
+    )
+    return {
+        **timings,
+        "policy_loss": 0.0,
+        "entropy": 0.0,
+        "clip_frac": 0.0,
+        "weighted_policy_loss": 0.0,
+        "entropy_loss": 0.0,
+        "value_loss": mean_loss,
+        "weighted_value_loss": args.value_coef * mean_loss,
+        "total_loss": args.value_coef * mean_loss,
+        "grad_norm": grad_norm,
+        "update_total_seconds": time.perf_counter() - started,
+        "current_behavior_approx_kl": 0.0,
+        "max_abs_log_ratio": 0.0,
+        "trust_region_stop_count": 0.0,
+        "logits_max_abs": 0.0,
+        "value_max_abs": value_max_abs,
+        "minibatch_count": float(len(losses)),
+        "training_epochs": float(args.epochs),
+        **optimizer_metrics(optimizer),
+    }
+
+
 def update_model(
     model: nn.Module,
     raw_model: PPOModel,
@@ -926,7 +1045,11 @@ def update_model(
     master_weights: FP32MasterWeights | None = None,
     proximal_ewma: ProximalPolicyEWMA | None = None,
     proximal_model: nn.Module | None = None,
+    *,
+    critic_only: bool = False,
 ) -> dict[str, float]:
+    if critic_only:
+        return update_critic(raw_model, optimizer, rollout, args, device, master_weights)
     update_started = time.perf_counter()
     profile_timing = args.timing_log_interval > 0
     if (proximal_ewma is None) != (proximal_model is None):
@@ -1320,6 +1443,81 @@ def _prepare_training_run(
     return run_dir
 
 
+def initialize_parameters(
+    args: argparse.Namespace,
+    model: PPOModel,
+    master: FP32MasterWeights,
+    optimizer: OptimizerLike,
+    device: torch.device,
+) -> None:
+    """Initialize a fresh critic before loading a BC actor; never reset PPO state."""
+    if args.resume_dir is not None:
+        return
+    supervised = False
+    if args.init_checkpoint is not None:
+        payload = torch.load(args.init_checkpoint, map_location="cpu", weights_only=False)
+        supervised = (
+            isinstance(payload, dict) and payload.get("format") in SUPERVISED_CHECKPOINT_FORMATS
+        )
+    if args.critic_warmup_updates and not supervised:
+        raise ValueError("critic warmup requires a supervised policy checkpoint")
+    if (
+        isinstance(optimizer, HybridModularOptimizer)
+        and args.modula_initialize
+        and (args.init_checkpoint is None or supervised)
+    ):
+        optimizer.initialize_modular_parameters()
+        master.copy_master_to_model()
+    if args.init_checkpoint is None:
+        return
+    if supervised:
+        load_policy_checkpoint(
+            args.init_checkpoint,
+            model=model,
+            device=device,
+            model_channels=args.model_channels,
+            model_blocks=args.model_blocks,
+            model_architecture=args.model_architecture,
+            model_attention_blocks=args.model_attention_blocks,
+            model_attention_heads=args.model_attention_heads,
+            model_history_length=args.model_history_length,
+        )
+    else:
+        load_initial_model(
+            args.init_checkpoint,
+            model=model,
+            device=device,
+            new_parameter_prefixes=("policy.history_attention.",)
+            if args.model_history_length
+            else (),
+        )
+    if supervised:
+        # Retain the critic's initialized FP32 weights rather than round-tripping
+        # them through the BF16 model while synchronizing the loaded actor.
+        with torch.no_grad():
+            for (name, target), source in zip(
+                master.named_parameters(), master.model_parameters, strict=True
+            ):
+                if name.startswith("policy."):
+                    target.copy_(source.float())
+    else:
+        master.copy_model_to_master()
+
+
+def restored_warmup_updates(args: argparse.Namespace, checkpoint: LoadedTrainingCheckpoint) -> int:
+    completed = checkpoint.extras.get("critic_warmup_completed_updates", 0)
+    if (
+        type(completed) is not int
+        or not 0 <= completed <= args.critic_warmup_updates
+        or (
+            args.critic_warmup_updates
+            and "critic_warmup_completed_updates" not in checkpoint.extras
+        )
+    ):
+        raise ValueError("checkpoint critic warmup progress is missing or invalid")
+    return completed
+
+
 def main() -> None:
     process_started = time.perf_counter()
     args = parse_args()
@@ -1334,28 +1532,6 @@ def main() -> None:
     print(f"model parameters: {sum(p.numel() for p in raw_model.parameters()):,}")
     if args.optimizer == "modula":
         print(f"modula input sensitivity: {validate_modula_graph(raw_model.modula_graph()):g}")
-    if args.init_checkpoint is not None:
-        if args.init_checkpoint.name == "policy_best.pt":
-            load_policy_checkpoint(
-                args.init_checkpoint,
-                model=raw_model,
-                device=device,
-                model_channels=args.model_channels,
-                model_blocks=args.model_blocks,
-                model_architecture=args.model_architecture,
-                model_attention_blocks=args.model_attention_blocks,
-                model_attention_heads=args.model_attention_heads,
-                model_history_length=args.model_history_length,
-            )
-        else:
-            load_initial_model(
-                args.init_checkpoint,
-                model=raw_model,
-                device=device,
-                new_parameter_prefixes=("policy.history_attention.",)
-                if args.model_history_length
-                else (),
-            )
     master_weights = FP32MasterWeights(raw_model)
     target_norm_overrides = (
         raw_model.modula_graph_without_history().allocate()
@@ -1368,16 +1544,7 @@ def main() -> None:
         config=vars(args),
         target_norm_overrides=target_norm_overrides,
     )
-    if isinstance(optimizer, HybridModularOptimizer) and device.type == "cuda":
-        optimizer.enable_cuda_graph()
-    if (
-        isinstance(optimizer, HybridModularOptimizer)
-        and args.modula_initialize
-        and args.resume_dir is None
-        and args.init_checkpoint is None
-    ):
-        optimizer.initialize_modular_parameters()
-        master_weights.copy_master_to_model()
+    initialize_parameters(args, raw_model, master_weights, optimizer, device)
     proximal_ewma = (
         ProximalPolicyEWMA(raw_model, master_weights.parameters, args.proximal_ewma_com)
         if args.proximal_ewma
@@ -1385,6 +1552,7 @@ def main() -> None:
     )
     scaler = RunningRewardScaler() if args.reward_scale else None
     global_step = update = 0
+    warmup_completed = 0
     checkpoint = None
     if args.resume_dir is not None:
         checkpoint = load_latest_training_checkpoint(
@@ -1393,6 +1561,7 @@ def main() -> None:
             optimizer=optimizer,
             device=device,
         )
+        warmup_completed = restored_warmup_updates(args, checkpoint)
         global_step = checkpoint.progress.global_step
         update = checkpoint.progress.update
         seed_cursor = TrainingSeedCursor.from_checkpoint(
@@ -1418,6 +1587,12 @@ def main() -> None:
                 f"total_steps ({args.total_steps}) must be greater than resumed "
                 f"global_step ({global_step})"
             )
+    if (
+        isinstance(optimizer, HybridModularOptimizer)
+        and device.type == "cuda"
+        and warmup_completed >= args.critic_warmup_updates
+    ):
+        optimizer.enable_cuda_graph()
     args.run_dir = _prepare_training_run(args, saved_config, checkpoint)
     env = RustVecEnv(
         cargo_server_command(RL_TOOLS_MANIFEST),
@@ -1537,6 +1712,7 @@ def main() -> None:
             wandb_run_id=None if wandb_run is None else wandb_run.id,
         )
         while global_step < args.total_steps:
+            warming_up = warmup_completed < args.critic_warmup_updates
             iteration_started = time.perf_counter()
             rollout, obs, rollout_timing = collect_rollout(
                 inference_model,
@@ -1557,9 +1733,19 @@ def main() -> None:
                 args,
                 device,
                 master_weights,
-                proximal_ewma,
-                proximal_model,
+                None if warming_up else proximal_ewma,
+                None if warming_up else proximal_model,
+                critic_only=warming_up,
             )
+            if warming_up:
+                warmup_completed += 1
+            warmup_finished = warming_up and warmup_completed == args.critic_warmup_updates
+            if (
+                warmup_finished
+                and isinstance(optimizer, HybridModularOptimizer)
+                and device.type == "cuda"
+            ):
+                optimizer.enable_cuda_graph()
             timing_totals["forward_seconds"] += (
                 rollout_timing["forward_seconds"] + stats["forward_seconds"]
             )
@@ -1591,7 +1777,11 @@ def main() -> None:
             steps_wall_seconds = time.perf_counter() - process_started
             checkpoint = None
             evaluation_metrics: dict[str, float | int] = {}
-            if update % args.checkpoint_interval_updates == 0 or global_step >= args.total_steps:
+            if (
+                update % args.checkpoint_interval_updates == 0
+                or global_step >= args.total_steps
+                or warmup_finished
+            ):
                 checkpoint = save_training_checkpoint(
                     args.run_dir,
                     model=raw_model,
@@ -1599,6 +1789,7 @@ def main() -> None:
                     config=saved_config,
                     progress=TrainingProgress(global_step=global_step, update=update),
                     extras={
+                        "critic_warmup_completed_updates": warmup_completed,
                         "seed_cursor": seed_cursor.state_dict(),
                         "reward_scaler": None if scaler is None else scaler.state_dict(),
                         "master_weights": master_weights.state_dict(),
@@ -1679,6 +1870,8 @@ def main() -> None:
                 if stat_name in stats
             }
             metrics |= evaluation_metrics
+            metrics["train/critic_warmup_active"] = int(warming_up)
+            metrics["train/critic_warmup_completed_updates"] = warmup_completed
             metrics["train/next_seed_start"] = seed_cursor.next_seed_start
             with (args.run_dir / "metrics.jsonl").open("a") as metrics_file:
                 metrics_file.write(json.dumps(metrics) + "\n")
@@ -1711,6 +1904,7 @@ def main() -> None:
                     f" trust_stop={int(stats['trust_region_stop_count'])}"
                 )
             print(
+                f"phase={'critic_warmup' if warming_up else 'ppo'} "
                 f"update={update} step={global_step} fps={metrics['summary/fps']:.1f} "
                 f"iter_fps={metrics['timing/iteration_fps']:.1f} "
                 f"wall={steps_wall_seconds:.1f}s mb={int(stats['minibatch_count'])} "
@@ -1808,6 +2002,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     config["resume_dir"] = resume_dir
     config["init_checkpoint"] = init_checkpoint
+    if type(config["critic_warmup_updates"]) is not int or config["critic_warmup_updates"] < 0:
+        raise ValueError("critic_warmup_updates must be a nonnegative integer")
+    if config["critic_warmup_updates"] and init_checkpoint is None and resume_dir is None:
+        raise ValueError("critic warmup requires a BC init checkpoint or a resumed warmup run")
     if not isinstance(config["env_workers"], int) or config["env_workers"] < 0:
         raise ValueError("env_workers must be a non-negative integer")
     if config["model_architecture"] not in {

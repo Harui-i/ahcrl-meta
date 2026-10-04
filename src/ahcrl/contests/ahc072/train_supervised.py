@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import time
 from pathlib import Path
@@ -39,6 +40,7 @@ from .model import (
     TOWER_ATTENTION_ARCHITECTURE,
     PPOModel,
 )
+from .supervised_split import prepare_split
 from .teacher_data import MAGIC as MAGIC
 from .teacher_data import TeacherDataset as TeacherDataset
 from .teacher_data import _split_episodes as _split_episodes
@@ -71,6 +73,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "eval_num_envs": 64,
     "eval_env_workers": 0,
     "seed": 0,
+    "split_seed": 0,
+    "data_seed": 0,
+    "split_manifest": None,
+    "exclude_eval_seeds": True,
     "device": "auto",
     "num_workers": 0,
     "optimizer": "modula",
@@ -97,7 +103,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "wandb_mode": "online",
     "wandb_tags": ["ahc072", "supervised", "imitation"],
 }
-RUNTIME_KEYS = {"run_dir"}
+RUNTIME_KEYS = {"run_dir", "init_checkpoint"}
 WANDB_KEYS = {
     "wandb_enabled",
     "wandb_project",
@@ -325,6 +331,58 @@ def _loss_and_accuracy(
     )
 
 
+SUPERVISED_CHECKPOINT_FORMATS = {
+    "ahc072_supervised_policy_v1",
+    "ahc072_supervised_policy_v2",
+    "ahc072_supervised_policy_v3",
+}
+
+
+def save_policy_checkpoint(
+    path: Path,
+    model: PolicyNetwork,
+    args: argparse.Namespace,
+    *,
+    epoch: int,
+    step: int,
+    split_id: str,
+    selection_metric: str,
+    selection_value: float,
+    evaluation: dict[str, Any] | None = None,
+) -> None:
+    if evaluation is None and args.eval_enabled:
+        evaluation = {key: value for key, value in vars(args).items() if key.startswith("eval_")}
+    payload = {
+        "format": "ahc072_supervised_policy_v3",
+        **{
+            key: getattr(args, key)
+            for key in (
+                "model_channels",
+                "model_blocks",
+                "model_architecture",
+                "model_attention_blocks",
+                "model_attention_heads",
+                "model_history_length",
+            )
+        },
+        "policy": {
+            key: value
+            for key, value in model.policy.state_dict().items()
+            if not key.startswith("auxiliary_heads.")
+        },
+        "auxiliary_heads": model.policy.auxiliary_heads.state_dict(),
+        "epoch": epoch,
+        "optimizer_step": step,
+        "split_id": split_id,
+        "selection_metric": selection_metric,
+        "selection_value": selection_value,
+        "evaluation": evaluation,
+    }
+    if selection_metric == "validation/loss":
+        payload["best_validation_loss"] = selection_value
+    torch.save(payload, path)
+
+
 def load_policy_checkpoint(
     path: Path,
     *,
@@ -338,11 +396,7 @@ def load_policy_checkpoint(
     model_history_length: int = 0,
 ) -> None:
     payload = torch.load(path, map_location=device, weights_only=False)
-    if not isinstance(payload, dict) or payload.get("format") not in {
-        "ahc072_supervised_policy_v1",
-        "ahc072_supervised_policy_v2",
-        "ahc072_supervised_policy_v3",
-    }:
+    if not isinstance(payload, dict) or payload.get("format") not in SUPERVISED_CHECKPOINT_FORMATS:
         raise ValueError(f"unsupported supervised policy checkpoint: {path}")
     if (
         payload.get("model_channels") != model_channels
@@ -394,6 +448,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 action="store_false",
                 default=argparse.SUPPRESS,
             )
+        elif key == "split_manifest":
+            parser.add_argument(option, type=Path, default=argparse.SUPPRESS)
         elif key == "optimizer":
             parser.add_argument(option, choices=("modula", "adamw"), default=argparse.SUPPRESS)
         else:
@@ -417,7 +473,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         config_path=cli.pop("config", None),
         resume_dir=None,
         allowed_resume_override_keys=(),
-        path_keys=("dataset", "artifact_dir"),
+        path_keys=("dataset", "artifact_dir", "split_manifest"),
     )
     config["init_checkpoint"] = init_checkpoint
     for key in (
@@ -442,6 +498,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError("max_steps must be a nonnegative integer")
     if config["max_steps"] and config["max_steps"] <= config["initial_step"]:
         raise ValueError("max_steps must be greater than initial_step")
+    for key in ("seed", "split_seed", "data_seed"):
+        if type(config[key]) is not int or not 0 <= config[key] < 2**64:
+            raise ValueError(f"{key} must be a uint64 integer")
+    if type(config["exclude_eval_seeds"]) is not bool:
+        raise ValueError("exclude_eval_seeds must be a boolean")
+    if type(config["eval_seed_start"]) is not int or not 0 <= config["eval_seed_start"] < 2**64:
+        raise ValueError("eval_seed_start must be a uint64 integer")
+    if (
+        config["eval_seed_start"] + (config["eval_seed_num"] - 1) * config["eval_seed_stride"]
+        >= 2**64
+    ):
+        raise ValueError("evaluation seed range overflows uint64")
     tasks = config["auxiliary_tasks"]
     if (
         not isinstance(tasks, list)
@@ -494,9 +562,26 @@ def main() -> None:
         raise FileNotFoundError(args.dataset)
     dataset = TeacherDataset(args.dataset)
     try:
-        train_ids, valid_ids = _split_episodes(
-            len(dataset.episodes), args.validation_fraction, args.seed
+        excluded_seeds = (
+            set(
+                range(
+                    args.eval_seed_start,
+                    args.eval_seed_start + args.eval_seed_num * args.eval_seed_stride,
+                    args.eval_seed_stride,
+                )
+            )
+            if args.eval_enabled and args.exclude_eval_seeds
+            else set()
         )
+        split = prepare_split(
+            dataset,
+            args.dataset,
+            fraction=args.validation_fraction,
+            seed=args.split_seed,
+            excluded_seeds=excluded_seeds,
+            manifest_path=args.split_manifest,
+        )
+        train_ids, valid_ids = split["train"], split["validation"]
         train_data = TeacherDataset(args.dataset, train_ids)
         valid_data = TeacherDataset(args.dataset, valid_ids)
         try:
@@ -506,10 +591,12 @@ def main() -> None:
                 PolicyDataset(train_data, args.model_history_length),
                 batch_size=args.batch_size,
                 shuffle=True,
+                generator=torch.Generator().manual_seed(args.data_seed),
                 num_workers=args.num_workers,
             )
             valid_loader = DataLoader(
                 PolicyDataset(valid_data, args.model_history_length),
+                generator=torch.Generator().manual_seed(args.data_seed),
                 batch_size=args.batch_size,
                 num_workers=args.num_workers,
             )
@@ -554,6 +641,16 @@ def main() -> None:
                 optimizer.initialize_modular_parameters()
                 master.copy_master_to_model()
             run_dir = prepare_run_dir(artifact_dir=args.artifact_dir, resume_dir=None)
+            (run_dir / "split.json").write_text(json.dumps(split, indent=2) + "\n")
+            print(
+                f"split: {split['id']} "
+                + str(
+                    {
+                        key: {field: value for field, value in summary.items() if field != "seeds"}
+                        for key, summary in split["summary"].items()
+                    }
+                )
+            )
             args.run_dir = run_dir
             saved_config = config_for_save(vars(args), runtime_keys=RUNTIME_KEYS)
             write_config(run_dir, saved_config)
@@ -571,6 +668,7 @@ def main() -> None:
                 step_metric="optimizer_step",
             )
             best_loss = float("inf")
+            best_score = float("inf")
             step = args.initial_step
             stop_training = False
             started = time.time()
@@ -669,27 +767,15 @@ def main() -> None:
                             )
                             if validation_loss < best_loss:
                                 best_loss = validation_loss
-                                auxiliary_heads_state = model.policy.auxiliary_heads.state_dict()
-                                torch.save(
-                                    {
-                                        "format": "ahc072_supervised_policy_v3",
-                                        "model_channels": args.model_channels,
-                                        "model_blocks": args.model_blocks,
-                                        "model_architecture": args.model_architecture,
-                                        "model_attention_blocks": args.model_attention_blocks,
-                                        "model_attention_heads": args.model_attention_heads,
-                                        "model_history_length": args.model_history_length,
-                                        "policy": {
-                                            key: value
-                                            for key, value in model.policy.state_dict().items()
-                                            if not key.startswith("auxiliary_heads.")
-                                        },
-                                        "auxiliary_heads": auxiliary_heads_state,
-                                        "best_validation_loss": best_loss,
-                                        "epoch": epoch,
-                                        "optimizer_step": step,
-                                    },
+                                save_policy_checkpoint(
                                     run_dir / "checkpoints" / "policy_best.pt",
+                                    model,
+                                    args,
+                                    epoch=epoch,
+                                    step=step,
+                                    split_id=split["id"],
+                                    selection_metric="validation/loss",
+                                    selection_value=best_loss,
                                 )
                             if args.eval_enabled:
                                 from ahcrl.training import append_evaluation_record
@@ -715,27 +801,36 @@ def main() -> None:
                                 )
                                 metrics.update(eval_metrics)
                                 eval_checkpoint = run_dir / "checkpoints" / f"policy_step_{step}.pt"
-                                auxiliary_heads_state = model.policy.auxiliary_heads.state_dict()
-                                torch.save(
-                                    {
-                                        "format": "ahc072_supervised_policy_v3",
-                                        "model_channels": args.model_channels,
-                                        "model_blocks": args.model_blocks,
-                                        "model_architecture": args.model_architecture,
-                                        "model_attention_blocks": args.model_attention_blocks,
-                                        "model_attention_heads": args.model_attention_heads,
-                                        "model_history_length": args.model_history_length,
-                                        "policy": {
-                                            key: value
-                                            for key, value in model.policy.state_dict().items()
-                                            if not key.startswith("auxiliary_heads.")
-                                        },
-                                        "auxiliary_heads": auxiliary_heads_state,
-                                        "epoch": epoch,
-                                        "optimizer_step": step,
-                                    },
+                                evaluation_config = {
+                                    key: value
+                                    for key, value in vars(eval_args).items()
+                                    if key.startswith("eval_")
+                                }
+                                score = float(eval_metrics["eval/score_mean"])
+                                save_policy_checkpoint(
                                     eval_checkpoint,
+                                    model,
+                                    args,
+                                    epoch=epoch,
+                                    step=step,
+                                    split_id=split["id"],
+                                    selection_metric="eval/score_mean",
+                                    selection_value=score,
+                                    evaluation=evaluation_config,
                                 )
+                                if score < best_score:
+                                    best_score = score
+                                    save_policy_checkpoint(
+                                        run_dir / "checkpoints" / "policy_best_score.pt",
+                                        model,
+                                        args,
+                                        epoch=epoch,
+                                        step=step,
+                                        split_id=split["id"],
+                                        selection_metric="eval/score_mean",
+                                        selection_value=score,
+                                        evaluation=evaluation_config,
+                                    )
                                 append_evaluation_record(
                                     run_dir,
                                     global_step=step,

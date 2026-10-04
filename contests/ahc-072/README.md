@@ -90,7 +90,10 @@ uv run python3 -m ahcrl.contests.ahc072.train_supervised \
 
 模倣学習には盤面補助分類も既定で加わる。`terrain`・`height`・`top`・`bottom`・`color_count` を共有Encoderの特徴から予測し、各タスクの有効セル平均をタスク間で等重みに平均する。総損失は模倣損失 + 1.0 × 補助損失で、`[training] auxiliary_tasks` と `auxiliary_loss_weight` で変更できる。padding、塔がないセル、盤面にない色は対象から除外される。
 
-合算検証損失が最小の方策は `artifacts/supervised/<run>/checkpoints/policy_best.pt` に保存される。補助分類headは学習中にEncoderへ勾配を返すが、保存checkpointの `policy` 部分は従来の形式を保つため、PPO初期方策としてそのまま読み込める。
+合算検証損失が最小の方策は `artifacts/supervised/<run>/checkpoints/policy_best.pt`、
+環境評価の平均スコアが最小の方策は `policy_best_score.pt` に保存される。
+同点なら先のcheckpointを維持する。評価無効時はscore版を保存しない。
+補助分類headは学習中にEncoderへ勾配を返すが、保存checkpointの `policy` 部分は従来の形式を保つため、PPO初期方策としてそのまま読み込める。
 validation と同じタイミングで PPO と同じ固定 seed の環境評価を行い、`eval/score_*` を
 W&B に記録する。評価結果と可視化用入出力は run の `evaluations.jsonl` と
 `evaluations/step_<step>/` に保存される。[evaluation] セクションで seed 数や操作上限を変更できる。
@@ -142,6 +145,79 @@ uv run python3 -m ahcrl.contests.ahc072.train_ppo \
 壁・paddingマスも床フラグと座標を持つtokenとして残すので、マス間の通路配置を直接扱える。
 attention計算量は塔tokenだけの構成より大きい。PPOで使う場合は
 `--model-architecture cell_stack_sequence_v6_grid_tower_attention` を指定する。
+
+## PPO教師によるBC比較とcritic warmup
+
+job 550の500万行動データを使う比較設定は次の5組。BC/PPOとも履歴8手、
+heads=4、評価seed 0〜99、温度1、上限4096手に揃えている。
+
+| 構成 | channels | CNN blocks | Attention blocks | BC / PPO設定名 |
+|---|---:|---:|---:|---|
+| B0 | 64 | 2 | 2 | `supervised_bc_b0_4096.toml` / `ppo_bc_b0_4096.toml` |
+| W1 | 96 | 2 | 2 | `supervised_bc_w1_4096.toml` / `ppo_bc_w1_4096.toml` |
+| W2 | 128 | 2 | 2 | `supervised_bc_w2_4096.toml` / `ppo_bc_w2_4096.toml` |
+| C1 | 64 | 4 | 2 | `supervised_bc_c1_4096.toml` / `ppo_bc_c1_4096.toml` |
+| A1 | 64 | 2 | 4 | `supervised_bc_a1_4096.toml` / `ppo_bc_a1_4096.toml` |
+
+BCはbatch=1024、最大10,000更新（epochs=5も上限）、1,000更新ごとに検証・環境評価する。
+Modula lr=0.5、aux5タスク・係数1.0を共通にする。
+
+```bash
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 PYTHONPATH=src uv run python3 \
+  -m ahcrl.contests.ahc072.train_supervised \
+  --config contests/ahc-072/configs/supervised_bc_b0_4096.toml
+```
+
+`seed` はモデル初期化、`split_seed` は分割、`data_seed` はDataLoaderの順序とworkerの乱数を制御する。
+分割は入力seed単位で行い、同じseedの複数episodeは同じ側に置く。
+`exclude_eval_seeds=true`（既定値）は、評価有効時にそのseedの全episodeを
+train/validation双方から除く。各runの `split.json` に分割、seed・行動数、
+データのファイルサイズとepisode metadataのdigestを保存する。
+この識別情報は全サンプル内容のchecksumではないため、生成済みデータは変更せずに使う。
+
+初期化seedだけ変え、B0で保存した分割をそのまま再利用する例：
+
+```bash
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 PYTHONPATH=src uv run python3 \
+  -m ahcrl.contests.ahc072.train_supervised \
+  --config contests/ahc-072/configs/supervised_bc_w1_4096.toml \
+  --split-manifest contests/ahc-072/artifacts/supervised/<b0-run>/split.json \
+  --seed 1
+```
+
+PPOには同じ構成のscore版checkpointを渡す。checkpointの読み込みは保存形式で判定し、
+ファイル名には依存しない。既存のloss版・各評価時checkpoint・PPO checkpointも使える。
+
+```bash
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 PYTHONPATH=src uv run python3 \
+  -m ahcrl.contests.ahc072.train_ppo \
+  --config contests/ahc-072/configs/ppo_bc_b0_4096.toml \
+  --init-checkpoint contests/ahc-072/artifacts/supervised/<b0-run>/checkpoints/policy_best_score.pt
+```
+
+BCから開始するときは新規criticをModula初期化し、保存済みactorをその後に読み込む。
+`[training] critic_warmup_updates=8` の期間は固定actorでrolloutし、criticだけを
+通常PPOと同じreturns・value loss・optimizerで学習する。512環境×512手なので
+8 updatesは2,097,152 stepsで、終了目標50M stepsに含まれる。
+warmup後はoptimizer・報酬正規化・環境・履歴を保って通常PPOへ移行する。
+warmupの既定値は0。新規開始で正値を指定する場合はBC checkpointが必要。
+
+ログの `phase=critic_warmup` / `phase=ppo`、W&Bの
+`train/critic_warmup_active`・`train/critic_warmup_completed_updates` と
+value loss・explained varianceで進行を確認できる。
+通常周期に加えてwarmup終了時にもcheckpointを保存する。
+途中からのresumeでは保存された完了warmup数を継承し、残りだけ実行する。
+
+```bash
+PYTHONPATH=src uv run python3 -m ahcrl.contests.ahc072.train_ppo \
+  --resume-dir contests/ahc-072/artifacts/ppo/<bc-init-run> \
+  --total-steps 50000000
+```
+
+BC/PPO共通の環境評価には `eval/unfinished_count`、`eval/completion_rate`、
+`eval/remaining_mean`、`eval/completed_operations_mean` も記録する。
+完了ケースがないときは `eval/completed_operations_mean` を省略する。
+残存数は公式スコアと可視化出力の操作数から計算する。
 
 ## 公式toolsとの境界
 

@@ -1,6 +1,8 @@
+import json
 import struct
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -27,7 +29,9 @@ from ahcrl.contests.ahc072.train_supervised import (
 from ahcrl.contests.ahc072.train_supervised import main as supervised_main
 
 
-def _write_dataset(path: Path, actions: tuple[int, ...] = (3,)) -> None:
+def _write_dataset(
+    path: Path, actions: tuple[int, ...] = (3,), seeds: tuple[int, ...] = (11, 12)
+) -> None:
     floor = np.zeros((20, 20), dtype=np.uint8)
     floor[:12, :12] = 1
     nests = np.zeros((20, 20), dtype=np.uint8)
@@ -38,8 +42,8 @@ def _write_dataset(path: Path, actions: tuple[int, ...] = (3,)) -> None:
     stacks = np.zeros((8, 20, 20), dtype=np.uint8)
     stacks[0, 0, 0] = 1
     with path.open("wb") as file:
-        file.write(MAGIC + struct.pack("<Q", 2))
-        for seed in (11, 12):
+        file.write(MAGIC + struct.pack("<Q", len(seeds)))
+        for seed in seeds:
             file.write(struct.pack("<QBB", seed, 12, 4))
             file.write(floor.tobytes() + nests.tobytes())
             file.write(struct.pack("<I", len(actions)))
@@ -335,6 +339,7 @@ def test_short_tower_attention_supervised_training(tmp_path: Path, monkeypatch) 
         "[model]\n"
         f'architecture = "{TOWER_ATTENTION_ARCHITECTURE}"\n'
         "channels = 8\nblocks = 1\nattention_blocks = 1\nattention_heads = 2\n"
+        "[evaluation]\nenabled = false\n"
         "[wandb]\nenabled = false\n"
     )
     monkeypatch.setattr(sys, "argv", ["train_supervised", "--config", str(config_path)])
@@ -354,6 +359,7 @@ def test_short_grid_tower_attention_supervised_training(tmp_path: Path, monkeypa
         "[model]\n"
         f'architecture = "{GRID_TOWER_ATTENTION_ARCHITECTURE}"\n'
         "channels = 8\nblocks = 1\nattention_blocks = 1\nattention_heads = 2\n"
+        "[evaluation]\nenabled = false\n"
         "[wandb]\nenabled = false\n"
     )
     monkeypatch.setattr(sys, "argv", ["train_supervised", "--config", str(config_path)])
@@ -371,6 +377,7 @@ def test_short_supervised_training_saves_policy(tmp_path: Path, monkeypatch) -> 
         f'artifact_dir = "{tmp_path / "runs"}"\n'
         'epochs = 1\nbatch_size = 1\noptimizer = "adamw"\nlr = 0.001\n'
         "[model]\nchannels = 8\nblocks = 1\n"
+        "[evaluation]\nenabled = false\n"
         "[wandb]\nenabled = false\n"
     )
     monkeypatch.setattr(sys, "argv", ["train_supervised", "--config", str(config_path)])
@@ -387,3 +394,230 @@ def test_history_1024_config_and_default_evaluation_limit() -> None:
     assert args.max_steps == 10000
     assert args.auxiliary_tasks == ["terrain", "height", "top", "bottom", "color_count"]
     assert parse_args([]).eval_max_operations == 1024
+
+
+def test_grouped_split_reuse_and_eval_exclusion(tmp_path: Path) -> None:
+    from ahcrl.contests.ahc072.supervised_split import prepare_split
+
+    path = tmp_path / "teacher.bin"
+    _write_dataset(path, seeds=(0, 11, 11, 12, 13))
+    data = TeacherDataset(path)
+    options: dict[str, Any] = dict(fraction=0.3, seed=72, excluded_seeds={0})
+    try:
+        split = prepare_split(data, path, **options)
+        assert split["excluded"] == [0]
+        assert set(split["summary"]["train"]["seeds"]).isdisjoint(
+            split["summary"]["validation"]["seeds"]
+        )
+        assert prepare_split(data, path, **options) == split
+        manifest = tmp_path / "split.json"
+        manifest.write_text(json.dumps(split))
+        assert prepare_split(data, path, manifest_path=manifest, **options) == split
+        with pytest.raises(ValueError, match="mismatch"):
+            prepare_split(
+                data, path, fraction=0.3, seed=73, excluded_seeds={0}, manifest_path=manifest
+            )
+        split["train"].append(split["validation"][0])
+        manifest.write_text(json.dumps(split))
+        with pytest.raises(ValueError, match="exactly once"):
+            prepare_split(data, path, manifest_path=manifest, **options)
+        split = prepare_split(data, path, **options)
+        split["dataset"]["bytes"] += 1
+        manifest.write_text(json.dumps(split))
+        with pytest.raises(ValueError, match="mismatch"):
+            prepare_split(data, path, manifest_path=manifest, **options)
+        with pytest.raises(ValueError, match="two non-excluded"):
+            prepare_split(data, path, fraction=0.3, seed=72, excluded_seeds={0, 11, 12})
+    finally:
+        data.close()
+
+
+def test_loss_best_and_score_best_are_selected_independently(tmp_path: Path, monkeypatch) -> None:
+    from ahcrl.contests.ahc072 import train_ppo, train_supervised
+    from ahcrl.training import FixedSeedEvaluation
+
+    path = tmp_path / "teacher.bin"
+    _write_dataset(path, seeds=(111, 112))
+    validation_losses = iter((3.0, 2.0, 1.0))
+    evaluation_scores = iter((20.0, 10.0, 10.0))
+
+    def fake_loss(model, batch, device, auxiliary_loss_weight):
+        loss = next(model.parameters()).sum() * 0
+        loss = loss + (1.0 if model.training else next(validation_losses))
+        zero = loss.detach() * 0
+        return loss, zero, zero, zero, {"imitation_loss": loss, "auxiliary_loss": zero}
+
+    def fake_eval(model, args, device):
+        score = next(evaluation_scores)
+        return {"eval/score_mean": score}, FixedSeedEvaluation(((0, int(score)),), 0.0)
+
+    monkeypatch.setattr(train_supervised, "_loss_and_accuracy", fake_loss)
+    monkeypatch.setattr(train_ppo, "evaluate_policy", fake_eval)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_supervised",
+            "--dataset",
+            str(path),
+            "--artifact-dir",
+            str(tmp_path / "runs"),
+            "--epochs",
+            "3",
+            "--batch-size",
+            "1",
+            "--validation-interval-steps",
+            "1",
+            "--model-channels",
+            "8",
+            "--model-blocks",
+            "1",
+            "--optimizer",
+            "adamw",
+            "--device",
+            "cpu",
+            "--no-wandb",
+        ],
+    )
+    supervised_main()
+    run = next((tmp_path / "runs").iterdir())
+    loss_best = torch.load(run / "checkpoints/policy_best.pt", weights_only=False)
+    score_best = torch.load(run / "checkpoints/policy_best_score.pt", weights_only=False)
+    assert loss_best["optimizer_step"] == 3
+    assert score_best["optimizer_step"] == 2
+    assert loss_best["selection_metric"] == "validation/loss"
+    assert score_best["selection_value"] == 10.0
+    assert score_best["evaluation"]["eval_seed_num"] == 100
+    assert loss_best["split_id"] == json.loads((run / "split.json").read_text())["id"]
+    assert len(list((run / "checkpoints").glob("policy_step_*.pt"))) == 3
+
+
+@pytest.mark.parametrize(
+    "label,channels,blocks,attention",
+    [
+        ("b0", 64, 2, 2),
+        ("w1", 96, 2, 2),
+        ("w2", 128, 2, 2),
+        ("c1", 64, 4, 2),
+        ("a1", 64, 2, 4),
+    ],
+)
+def test_bc_and_ppo_experiment_configs_match(label, channels, blocks, attention) -> None:
+    from ahcrl.contests.ahc072.train_ppo import parse_args as ppo_args
+
+    bc = parse_args(["--config", f"contests/ahc-072/configs/supervised_bc_{label}_4096.toml"])
+    ppo = ppo_args(
+        [
+            "--config",
+            f"contests/ahc-072/configs/ppo_bc_{label}_4096.toml",
+            "--init-checkpoint",
+            "policy_best_score.pt",
+        ]
+    )
+    for args in (bc, ppo):
+        assert (args.model_channels, args.model_blocks, args.model_attention_blocks) == (
+            channels,
+            blocks,
+            attention,
+        )
+        assert args.model_attention_heads == 4 and args.model_history_length == 8
+        assert args.eval_max_operations == 4096 and args.eval_temperature == 1.0
+        assert args.eval_seed_num == 100 and args.eval_seed_start == 0
+    assert bc.batch_size == 1024 and bc.max_steps == 10000
+    assert bc.split_seed == bc.data_seed == 0 and bc.exclude_eval_seeds
+    assert ppo.critic_warmup_updates == 8 and ppo.total_steps == 50_000_000
+
+
+def test_eval_disabled_does_not_save_score_best(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "teacher.bin"
+    _write_dataset(path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_supervised",
+            "--dataset",
+            str(path),
+            "--artifact-dir",
+            str(tmp_path / "runs"),
+            "--epochs",
+            "1",
+            "--batch-size",
+            "1",
+            "--model-channels",
+            "8",
+            "--model-blocks",
+            "1",
+            "--optimizer",
+            "adamw",
+            "--device",
+            "cpu",
+            "--no-eval-enabled",
+            "--no-wandb",
+        ],
+    )
+    supervised_main()
+    run = next((tmp_path / "runs").iterdir())
+    assert (run / "checkpoints/policy_best.pt").is_file()
+    assert not (run / "checkpoints/policy_best_score.pt").exists()
+    assert json.loads((run / "split.json").read_text())["excluded"] == []
+
+
+def test_initialization_seed_does_not_change_split_or_data_order(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from ahcrl.contests.ahc072 import train_supervised
+
+    path = tmp_path / "teacher.bin"
+    _write_dataset(path, actions=(1, 3, 1, 3, 3, 1), seeds=(111, 112))
+    orders = [[], []]
+    initial_weights = []
+    current = 0
+
+    def capture_loss(model, batch, device, auxiliary_loss_weight):
+        parameter = next(model.parameters())
+        if model.training:
+            if not orders[current]:
+                initial_weights.append(parameter.detach().clone())
+            orders[current].append(batch[3].item())
+        loss = parameter.sum() * 0
+        zero = loss.detach()
+        return loss, zero, zero, zero, {"imitation_loss": loss, "auxiliary_loss": zero}
+
+    monkeypatch.setattr(train_supervised, "_loss_and_accuracy", capture_loss)
+    split_ids = []
+    for current in range(2):
+        artifact = tmp_path / f"runs{current}"
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "train_supervised",
+                "--dataset",
+                str(path),
+                "--artifact-dir",
+                str(artifact),
+                "--epochs",
+                "1",
+                "--batch-size",
+                "1",
+                "--model-channels",
+                "8",
+                "--model-blocks",
+                "1",
+                "--optimizer",
+                "adamw",
+                "--device",
+                "cpu",
+                "--no-eval-enabled",
+                "--no-wandb",
+                "--seed",
+                str(current),
+            ],
+        )
+        supervised_main()
+        run = next(artifact.iterdir())
+        split_ids.append(json.loads((run / "split.json").read_text())["id"])
+    assert orders[0] == orders[1] and len(orders[0]) == 6
+    assert split_ids[0] == split_ids[1]
+    assert not torch.equal(*initial_weights)
