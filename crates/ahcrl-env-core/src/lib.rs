@@ -138,6 +138,24 @@ pub trait ContestEnv: Send {
         Ok(())
     }
     fn write_observation(&self, name: &str, destination: &mut [u8]) -> Result<(), String>;
+    /// Pack a U8 boolean observation into little-endian bits for search IPC.
+    fn write_packed_observation(
+        &self,
+        name: &str,
+        elements: usize,
+        destination: &mut [u8],
+    ) -> Result<(), String> {
+        if destination.len() != elements.div_ceil(8) {
+            return Err("packed observation size mismatch".to_owned());
+        }
+        let mut mask = vec![0_u8; elements];
+        self.write_observation(name, &mut mask)?;
+        destination.fill(0);
+        for (index, &legal) in mask.iter().enumerate() {
+            destination[index / 8] |= u8::from(legal != 0) << (index % 8);
+        }
+        Ok(())
+    }
     fn write_metric(&self, name: &str, destination: &mut [u8]) -> Result<(), String>;
 
     fn visualizer_data(&self) -> Result<VisualizerData, String> {
@@ -651,7 +669,8 @@ where
                     .and_then(|()| writer.flush())
                     .map_err(|error| error.to_string())?;
             }
-            "SEARCH_EXPAND" => {
+            "SEARCH_EXPAND" | "SEARCH_EXPAND_PACKED" => {
+                let packed = command == "SEARCH_EXPAND_PACKED";
                 let Some(count) = parse_single_usize(parts).filter(|&count| count > 0) else {
                     send_error(&mut writer, "SEARCH_EXPAND requires a positive row count")?;
                     continue;
@@ -702,21 +721,57 @@ where
                         })
                         .collect::<Vec<Result<_, String>>>()
                 });
-                let expanded = match collect_ordered(results) {
+                let mut expanded = match collect_ordered(results) {
                     Ok(expanded) => expanded,
                     Err(error) => {
                         send_error(&mut writer, &error)?;
                         continue;
                     }
                 };
-                let mut bytes = vec![0_u8; server.spec.batch_bytes(count)?];
+                let packed_mask = |spec: &TensorSpec| {
+                    packed
+                        && spec.dtype == DType::U8
+                        && matches!(spec.name.as_str(), "action_mask" | "mask")
+                };
+                let mut batch_size = server.spec.batch_bytes(count)?;
+                for spec in &server.spec.observations {
+                    if packed_mask(spec) {
+                        let size = spec.bytes_per_env()?;
+                        batch_size -= (size - size.div_ceil(8)) * count;
+                    }
+                }
+                let mut bytes = vec![0_u8; batch_size];
                 let mut offset = 0;
                 for spec in &server.spec.observations {
                     let size = spec.bytes_per_env()?;
-                    for (env, _) in &expanded {
-                        env.write_observation(&spec.name, &mut bytes[offset..offset + size])?;
-                        offset += size;
+                    if packed_mask(spec) {
+                        let packed_size = size.div_ceil(8);
+                        let output = &mut bytes[offset..offset + packed_size * count];
+                        let results = server.pool.install(|| {
+                            expanded
+                                .par_iter_mut()
+                                .zip(output.par_chunks_mut(packed_size))
+                                .map(|((env, _), destination)| {
+                                    env.write_packed_observation(&spec.name, size, destination)
+                                })
+                                .collect::<Vec<_>>()
+                        });
+                        collect_ordered(results)?;
+                        offset += packed_size * count;
+                        continue;
                     }
+                    let output = &mut bytes[offset..offset + size * count];
+                    let results = server.pool.install(|| {
+                        expanded
+                            .par_iter_mut()
+                            .zip(output.par_chunks_mut(size))
+                            .map(|((env, _), destination)| {
+                                env.write_observation(&spec.name, destination)
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    collect_ordered(results)?;
+                    offset += size * count;
                 }
                 for (_, outcome) in &expanded {
                     bytes[offset..offset + 4].copy_from_slice(&outcome.reward.to_le_bytes());
@@ -739,7 +794,12 @@ where
                 }
                 writeln!(
                     writer,
-                    "OK_SEARCH_BATCH {} {}",
+                    "{} {} {}",
+                    if packed {
+                        "OK_SEARCH_PACKED"
+                    } else {
+                        "OK_SEARCH_BATCH"
+                    },
                     search_nodes.len(),
                     bytes.len()
                 )

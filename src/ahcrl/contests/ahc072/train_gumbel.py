@@ -36,7 +36,7 @@ from .encoder import ACTION_COUNT
 from .gumbel_search import OBSERVATION_KEYS, advance_history, gumbel_search
 from .model import GRID_TOWER_ATTENTION_ARCHITECTURE, TOWER_ATTENTION_ARCHITECTURE, PPOModel
 from .train_ppo import DEFAULT_CONFIG as PPO_DEFAULT_CONFIG
-from .train_ppo import RL_TOOLS_MANIFEST, ROOT, create_model
+from .train_ppo import RL_TOOLS_MANIFEST, ROOT, _PPOInferenceMethods, create_model
 
 INHERITED_KEYS = {
     key for key in PPO_DEFAULT_CONFIG if key.startswith("model_") or key.startswith("modula_")
@@ -61,7 +61,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "rollout_steps": 128,
     "num_simulations": 16,
     "max_num_considered_actions": 8,
-    "inference_batch_size": 128,
+    "inference_batch_size": 512,
+    "compile_inference": True,
+    "profile_search": False,
+    "collection_log_interval_steps": 32,
     "action_chunk_size": 65536,
     "value_scale": 0.1,
     "maxvisit_init": 50.0,
@@ -164,6 +167,7 @@ def collect_round(
     config: dict[str, Any],
     device: torch.device,
     reward_std: float,
+    inference: Any | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, float | int]]:
     model.eval()
     fields: dict[str, list[np.ndarray]] = {
@@ -171,7 +175,8 @@ def collect_round(
     }
     legal, policies, rewards, dones, scores = [], [], [], [], []
     metrics: dict[str, float | int] = {}
-    for _ in range(config["rollout_steps"]):
+    collection_started = time.perf_counter()
+    for collected_step in range(1, config["rollout_steps"] + 1):
         for key in ("floor", "nests", "stacks"):
             fields[key].append(env.obs[key].copy())
         fields["history"].append(histories.copy())
@@ -182,6 +187,8 @@ def collect_round(
             rng=rng,
             device=device,
             reward_std=reward_std,
+            profile_search=config["profile_search"],
+            inference=inference,
             **{
                 key: config[key]
                 for key in (
@@ -212,6 +219,16 @@ def collect_round(
         if result.done.any():
             env.reset_done(
                 result.done, seed_cursor.allocate_block(env.num_envs), config["seed_stride"]
+            )
+        interval = config["collection_log_interval_steps"]
+        if interval and collected_step % interval == 0:
+            print(
+                f"phase=collect progress={collected_step}/{config['rollout_steps']} "
+                f"wall={time.perf_counter() - collection_started:.2f}s "
+                f"infer={metrics.get('timing/search/inference_seconds', 0.0):.2f}s "
+                f"env={metrics.get('timing/search/env_expand_seconds', 0.0):.2f}s "
+                f"tree={metrics.get('timing/search/tree_seconds', 0.0):.2f}s",
+                flush=True,
             )
     tensors = tuple(torch.from_numpy(env.obs[key].copy()).to(device) for key in OBSERVATION_KEYS)
     bootstrap = model.value_predictions(*tensors).float().cpu().numpy()
@@ -417,6 +434,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 raise ValueError(f"checkpoint seed configuration cannot change: {key}")
     if type(config["env_workers"]) is not int or config["env_workers"] < 0:
         raise ValueError("env_workers must be a nonnegative integer")
+    if (
+        type(config["collection_log_interval_steps"]) is not int
+        or config["collection_log_interval_steps"] < 0
+    ):
+        raise ValueError("collection_log_interval_steps must be a nonnegative integer")
     if not math.isfinite(config["gamma"]) or not 0 < config["gamma"] <= 1:
         raise ValueError("gamma must be in (0, 1]")
     if not 1 <= config["max_operations"] <= 100_000:
@@ -435,6 +457,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "env_workers",
             "inference_batch_size",
             "action_chunk_size",
+            "compile_inference",
+            "profile_search",
+            "collection_log_interval_steps",
             "checkpoint_interval_rounds",
             "wandb_enabled",
             "wandb_name",
@@ -530,6 +555,13 @@ def train(args: argparse.Namespace) -> Path:
         run_id=None,
     )
     histories = np.full((config["num_envs"], config["model_history_length"]), -1, dtype=np.int64)
+    # Reuse the PPO's compiled actor context and critic; checkpoint weights
+    # remain owned by the raw model, which is also used for learning.
+    inference = (
+        _PPOInferenceMethods(model, compile_model=True)
+        if config["compile_inference"] and device.type == "cuda"
+        else None
+    )
     env_config = {
         key: config[key]
         for key in ("fixed_n", "fixed_k", "fixed_rho", "fixed_beta", "max_operations")
@@ -549,7 +581,15 @@ def train(args: argparse.Namespace) -> Path:
                 started = time.perf_counter()
                 print(f"phase=collect round={round_id} step={global_step}", flush=True)
                 shard, search_metrics = collect_round(
-                    model, env, histories, cursor, rng, config, device, reward_std
+                    model,
+                    env,
+                    histories,
+                    cursor,
+                    rng,
+                    config,
+                    device,
+                    reward_std,
+                    inference=inference,
                 )
                 collected = time.perf_counter()
                 buffer.append(shard)
@@ -594,7 +634,7 @@ def train(args: argparse.Namespace) -> Path:
                     "timing/collect_seconds": collected - started,
                     "timing/learn_seconds": learned - collected,
                     **{
-                        key if key.startswith("episode/") else f"search/{key}": value
+                        key if key.startswith(("episode/", "timing/")) else f"search/{key}": value
                         for key, value in search_metrics.items()
                     },
                     **{f"train/{key}": value for key, value in losses.items()},
@@ -620,6 +660,9 @@ def train(args: argparse.Namespace) -> Path:
                     f"collect={collected - started:.2f}s learn={learned - collected:.2f}s "
                     f"policy_loss={losses['policy_loss']:.5f} "
                     f"value_loss={losses['value_loss']:.5f} "
+                    f"infer={metrics.get('timing/search/inference_seconds', 0.0):.2f}s "
+                    f"env={metrics.get('timing/search/env_expand_seconds', 0.0):.2f}s "
+                    f"tree={metrics.get('timing/search/tree_seconds', 0.0):.2f}s "
                     f"{episode_suffix} "
                     f"replay={len(buffer)} checkpoint={checkpoint}",
                     flush=True,

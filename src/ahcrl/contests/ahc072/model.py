@@ -1621,6 +1621,8 @@ class PPOModel(nn.Module):
         history: torch.Tensor | None = None,
         *,
         action_chunk_size: int = 65536,
+        legal_indices: tuple[torch.Tensor, torch.Tensor] | None = None,
+        context_override: tuple[torch.Tensor, ...] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Packed legal joint probabilities for the tower/grid attention actor.
 
@@ -1630,9 +1632,24 @@ class PPOModel(nn.Module):
         if not isinstance(self.policy, _TowerActor):
             raise ValueError("joint action evaluation requires a tower attention actor")
         mask = action_mask.bool()
-        rows, actions = mask.nonzero(as_tuple=True)
-        context = self.actor_context(floor, nests, stacks, action_mask, history)
-        source_mask = mask.reshape(-1, BOARD_AREA, ACTIONS_PER_SOURCE).any(-1)
+        if legal_indices is None:
+            if mask.shape[-1] == COMPACT_ACTION_MASK_SIZE:
+                raise ValueError("compact joint evaluation requires legal_indices")
+            rows, actions = mask.nonzero(as_tuple=True)
+        else:
+            # Collection already has the legal IDs on CPU. Supplying them
+            # avoids CUDA nonzero's host synchronization and a round trip.
+            rows, actions = legal_indices
+        context = (
+            self.actor_context(floor, nests, stacks, action_mask, history)
+            if context_override is None
+            else context_override
+        )
+        source_mask = (
+            mask[:, :BOARD_AREA]
+            if mask.shape[-1] == COMPACT_ACTION_MASK_SIZE
+            else mask.reshape(-1, BOARD_AREA, ACTIONS_PER_SOURCE).any(-1)
+        )
         source_logp = F.log_softmax(context[0].float().masked_fill(~source_mask, -1e9), -1)
         logits = torch.cat(
             [

@@ -8,9 +8,17 @@ import numpy as np
 import pytest
 import torch
 
+from ahcrl.contests.ahc072 import gumbel_search as search_module
 from ahcrl.contests.ahc072 import train_gumbel
 from ahcrl.contests.ahc072.encoder import ACTIONS_PER_SOURCE
-from ahcrl.contests.ahc072.gumbel_search import SearchNode, SearchOutput, backup, gumbel_search
+from ahcrl.contests.ahc072.gumbel_search import (
+    SearchNode,
+    SearchOutput,
+    backup,
+    evaluate_nodes,
+    gumbel_search,
+    packed_policy_inputs,
+)
 from ahcrl.contests.ahc072.model import GRID_TOWER_ATTENTION_ARCHITECTURE, PPOModel
 from ahcrl.contests.ahc072.train_gumbel import (
     ReplayBuffer,
@@ -20,7 +28,12 @@ from ahcrl.contests.ahc072.train_gumbel import (
     train,
 )
 from ahcrl.contests.ahc072.train_ppo import DEFAULT_CONFIG as PPO_DEFAULT_CONFIG
-from ahcrl.contests.ahc072.train_ppo import RL_TOOLS_MANIFEST, ROOT, _policy_distributions
+from ahcrl.contests.ahc072.train_ppo import (
+    RL_TOOLS_MANIFEST,
+    ROOT,
+    _policy_distributions,
+    _PPOInferenceMethods,
+)
 from ahcrl.contests.ahc072.train_supervised import _action_mask
 from ahcrl.envs import RustVecEnv, cargo_server_command
 from ahcrl.training import FP32MasterWeights, TrainingSeedCursor
@@ -85,6 +98,68 @@ def test_packed_joint_probabilities_and_gradients_match_existing_heads():
         if parameter.grad is not None:
             assert other.grad is not None, name
             torch.testing.assert_close(parameter.grad, other.grad, rtol=2e-4, atol=2e-5)
+
+
+@pytest.mark.parametrize("use_inference_wrapper", [False, True])
+def test_compact_search_inference_matches_dense_joint_probabilities(use_inference_wrapper: bool):
+    model = small_model().eval()
+    obs = observations()
+    # Cached observations may have zero-valued top colors: preserve mask-derived heights.
+    obs[2][0, 1, 5, 5] = 0
+    history = np.array([[-1, 3], [3, 4]], dtype=np.int64)
+    with torch.inference_mode():
+        rows, actions, logp = model.joint_action_log_probs(*obs, torch.from_numpy(history))
+        values = model.value_predictions(*obs)
+        compact, cpu_rows, cpu_actions, offsets = packed_policy_inputs(obs[3].numpy())
+        np.testing.assert_array_equal(cpu_rows, rows.numpy())
+        np.testing.assert_array_equal(cpu_actions, actions.numpy())
+        assert offsets.tolist() == [0, int((rows == 0).sum()), len(rows)]
+        assert compact.shape[1] < obs[3].shape[1] / 50
+        timings: dict[str, float] = {}
+        nodes = evaluate_nodes(
+            model,
+            dict(zip(search_module.OBSERVATION_KEYS, (item.numpy() for item in obs), strict=True)),
+            history,
+            np.array([10, 20]),
+            np.array([False, False]),
+            device=torch.device("cpu"),
+            inference_batch_size=2,
+            action_chunk_size=7,
+            timings=timings,
+            profile_search=True,
+            inference=_PPOInferenceMethods(model, compile_model=False)
+            if use_inference_wrapper
+            else None,
+        )
+    for row, node in enumerate(nodes):
+        np.testing.assert_array_equal(node.actions, actions[rows == row].numpy())
+        np.testing.assert_allclose(node.logp, logp[rows == row].numpy(), atol=1e-6)
+        assert node.value == pytest.approx(float(values[row]))
+    assert timings["inference_batches"] == 1
+    assert all(value >= 0 for value in timings.values())
+
+
+def test_context_manager_cleanup_preserves_original_error(monkeypatch: pytest.MonkeyPatch):
+    env = RustVecEnv(
+        cargo_server_command(RL_TOOLS_MANIFEST),
+        1,
+        workers=1,
+        seed_start=1,
+        cwd=ROOT,
+    )
+    original_close = env.close
+
+    def failed_close():
+        raise RuntimeError("Rust env stdout closed")
+
+    monkeypatch.setattr(env, "close", failed_close)
+    try:
+        with pytest.raises(KeyboardInterrupt), env:
+            raise KeyboardInterrupt
+        with pytest.raises(RuntimeError, match="stdout closed"), env:
+            pass
+    finally:
+        original_close()
 
 
 def test_discounted_returns_stop_at_terminal_and_bootstrap_boundary():
@@ -218,6 +293,8 @@ def test_batched_search_does_not_modify_real_environment(max_operations: int):
         assert result.metrics["waves"] == 4
         assert result.metrics["max_leaf_batch"] == 16
         assert result.metrics["depth_max"] >= (1 if max_operations == 1 else 2)
+        assert result.metrics["timing/search/inference_seconds"] > 0
+        assert result.metrics["timing/search/env_expand_seconds"] > 0
         for key, value in before.items():
             np.testing.assert_array_equal(env.obs[key], value)
         for row, (action, legal, weights) in enumerate(
@@ -243,6 +320,15 @@ def test_fork_batch_matches_regular_step_and_preserves_history():
         roots = env.begin_search()
         handles, expanded = env.search_expand(np.repeat(roots, 2), np.array([action, action]))
         assert len(handles) == 2
+        _, unpacked = env.search_expand(
+            np.repeat(roots, 2),
+            np.array([action, action]),
+            packed=False,
+        )
+        for key, value in expanded.obs.items():
+            np.testing.assert_array_equal(value, unpacked.obs[key])
+        np.testing.assert_array_equal(expanded.reward, unpacked.reward)
+        np.testing.assert_array_equal(expanded.done, unpacked.done)
         assert env.visualizer_data() == before
         with pytest.raises(RuntimeError, match="invalid search parent"):
             env.search_expand(np.array([99999]), np.array([action]))
@@ -253,6 +339,32 @@ def test_fork_batch_matches_regular_step_and_preserves_history():
         assert real.reward[0] == expanded.reward[0]
         assert real.score[0] == expanded.score[0]
         assert env.visualizer_data()[0][1].count("\n") == 1
+
+
+def test_cleanup_error_does_not_hide_keyboard_interrupt(monkeypatch: pytest.MonkeyPatch):
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    def exited():
+        raise RuntimeError("Rust env stdout closed")
+
+    with RustVecEnv(
+        cargo_server_command(RL_TOOLS_MANIFEST),
+        1,
+        workers=1,
+        seed_start=1,
+        cwd=ROOT,
+    ) as env:
+        monkeypatch.setattr(search_module, "evaluate_nodes", interrupted)
+        monkeypatch.setattr(env, "end_search", exited)
+        with pytest.raises(KeyboardInterrupt):
+            gumbel_search(
+                small_model(),
+                env,
+                np.full((1, 2), -1, dtype=np.int64),
+                rng=np.random.default_rng(1),
+                device=torch.device("cpu"),
+            )
 
 
 @pytest.mark.parametrize("rollout_steps", [1, 2])

@@ -219,6 +219,10 @@ impl Ahc072Env {
 
     fn write_legal_action_mask(&self, mask: &mut [u8]) {
         mask.fill(0);
+        self.visit_legal_actions(|action| mask[action] = 1);
+    }
+
+    fn visit_legal_actions(&self, mut visit: impl FnMut(usize)) {
         if self.done {
             return;
         }
@@ -233,7 +237,7 @@ impl Ahc072Env {
                             if self.is_legal_operation(source, retained, direction, length) {
                                 let action =
                                     Self::encode_action(padded_source, retained, direction, length);
-                                mask[action as usize] = 1;
+                                visit(action as usize);
                             }
                         }
                     }
@@ -335,6 +339,20 @@ impl Ahc072Env {
 }
 
 impl ContestEnv for Ahc072Env {
+    fn write_packed_observation(
+        &self,
+        name: &str,
+        elements: usize,
+        destination: &mut [u8],
+    ) -> Result<(), String> {
+        if name != ACTION_MASK_OBSERVATION || elements != ACTION_COUNT {
+            return Err(format!("unsupported packed observation: {name}"));
+        }
+        require_len(name, destination, ACTION_COUNT.div_ceil(8))?;
+        destination.fill(0);
+        self.visit_legal_actions(|action| destination[action / 8] |= 1 << (action % 8));
+        Ok(())
+    }
     fn fork_for_search(&self) -> Result<Self, String> {
         Ok(Self {
             input: self.input.clone(),

@@ -268,6 +268,18 @@ PPOのstep/updateは継承元情報として保存し、Gumbelのカウンタは
 環境間でもまとめて展開し、通常は8→4→2→2のwaveでleafをバッチ推論する。
 `--inference-batch-size`で盤面数、`--action-chunk-size`で合法行動評価の分割数を
 調整できる。内部ノードも探索し、評価済みノードの結果を再利用する。
+既定の推論batchは512盤面。CUDAではPPOと同じ`torch.compile`によるactor context・
+criticの推論を使う。初回と新しいbatch shapeの初回はコンパイル時間がかかる。
+短い計測でコンパイルを外す場合は`--no-compile-inference`を指定する。
+探索のaction maskはRustからbit packingして送り、合法行動IDはCPUで列挙する。
+GPUへは出発点合法性・高さのcompact maskと合法行動IDだけを転送する。
+
+32収集stepごとに進捗と`infer`・`env`・`tree`の累積秒数を表示する。
+`--collection-log-interval-steps 0`で途中表示を無効にできる。
+JSONL・W&Bの`timing/search/`には推論全体、Rust展開＋通信、CPUの木探索、
+入力準備、forwardのhost処理、出力転送待ち、node構築、推論batch数を記録する。
+`--profile-search`を付けるとCUDA Eventによる`forward_gpu_seconds`も記録する。
+`download_wait_seconds`には未完了GPU演算の待ちも含むため、純粋な転送時間ではない。
 方策教師は合法行動全体の `softmax(log π + σ(completed Q))`で、
 Gumbelノイズは行動選択のみに使う。既存の出発点と条件付き行動の確率を
 掛け合わせ、合法な組だけを評価・保存する。
@@ -288,4 +300,4 @@ uv run python3 -m ahcrl.contests.ahc072.train_gumbel \
 再開は新しいrunへ分岐し、optimizer・FP32重み・replay・乱数・seed cursorを復元する。
 途中の実環境と履歴は保存せず、新しいエピソードから収集を再開する。
 再開時に変更できるのは終了ラウンド数、device、出力先、worker数、推論分割、
-checkpoint間隔とW&Bの有効化・名前・mode。
+checkpoint間隔、推論compile・profile・進捗表示とW&Bの有効化・名前・mode。
