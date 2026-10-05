@@ -243,3 +243,49 @@ AHC063 の実例では、公式toolsからのソース差分はこの bridge と
 git diff --no-index contests/ahc-063/eval/ahc063/tools/src/lib.rs contests/ahc-063/tools/src/lib.rs
 git diff --no-index /dev/null contests/ahc-063/tools/src/rl_bridge.rs
 ```
+
+## Gumbel AlphaZero訓練
+
+PPOのactor・criticとFP32 master weightsを引き継いで、探索による方策改善と
+value学習へ移行する。Modulaのmomentumは新規にし、モデルの再初期化・再投影はしない。
+モデル構成、gamma、操作上限、optimizerの設定と次の環境seedはPPOから継承する。
+PPOの報酬scalerの標準偏差を固定し、探索・return・criticで同じ単位を使う。
+塔attentionとgrid tower attentionのcheckpointに対応する。
+
+```bash
+uv run python3 -m ahcrl.contests.ahc072.train_gumbel \
+  --config contests/ahc-072/configs/gumbel_train.toml \
+  --init-checkpoint contests/ahc-072/artifacts/ppo/run_20261005_012647/checkpoints/step_697303040.pt
+```
+
+1ラウンドは収集→学習。既定では64環境×128手を収集し、直近10ラウンドの
+全データをシャッフルして1周学習する。途中エピソードは次ラウンドへ継続し、
+収集区間末のvalueで割引returnをbootstrapする。終了したエピソードでは
+bootstrapを0にする。`--total-rounds`はGumbel開始からの累積終了ラウンド数。
+PPOのstep/updateは継承元情報として保存し、Gumbelのカウンタは0から数える。
+
+探索は1手16 simulations、root候補8行動。Sequential Halvingの別root行動を
+環境間でもまとめて展開し、通常は8→4→2→2のwaveでleafをバッチ推論する。
+`--inference-batch-size`で盤面数、`--action-chunk-size`で合法行動評価の分割数を
+調整できる。内部ノードも探索し、評価済みノードの結果を再利用する。
+方策教師は合法行動全体の `softmax(log π + σ(completed Q))`で、
+Gumbelノイズは行動選択のみに使う。既存の出発点と条件付き行動の確率を
+掛け合わせ、合法な組だけを評価・保存する。
+
+成果物は`artifacts/gumbel/<run>/`。20ラウンドごとと終了時にcheckpointを保存し、
+`metrics.jsonl`に収集・学習時間、損失、探索数・深さ・leaf batch数を記録する。
+PPOと同じ`episode/completed_count`と`episode/score_mean/min/max/std`も、
+そのラウンド中に終了したエピソードだけを集計して標準出力・JSONL・W&Bへ記録する。
+終了エピソードがないラウンドは件数0だけを記録し、score統計は省略する。
+checkpointには直近10ラウンドのreplay全体も含むため、保存サイズはデータ量に比例する。
+
+```bash
+uv run python3 -m ahcrl.contests.ahc072.train_gumbel \
+  --resume-dir contests/ahc-072/artifacts/gumbel/<run> \
+  --total-rounds 2000
+```
+
+再開は新しいrunへ分岐し、optimizer・FP32重み・replay・乱数・seed cursorを復元する。
+途中の実環境と履歴は保存せず、新しいエピソードから収集を再開する。
+再開時に変更できるのは終了ラウンド数、device、出力先、worker数、推論分割、
+checkpoint間隔とW&Bの有効化・名前・mode。

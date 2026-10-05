@@ -335,6 +335,15 @@ impl Ahc072Env {
 }
 
 impl ContestEnv for Ahc072Env {
+    fn fork_for_search(&self) -> Result<Self, String> {
+        Ok(Self {
+            input: self.input.clone(),
+            state: self.state.clone(),
+            actions: Vec::new(),
+            max_operations: self.max_operations,
+            done: self.done,
+        })
+    }
     fn validate_action(&self, action: u32) -> Result<(), String> {
         if self.done {
             return Err("episode is already done".to_owned());

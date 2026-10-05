@@ -915,6 +915,49 @@ class _TowerActionHead(nn.Module):
             ),
         )
 
+    def legal_logits(
+        self, context: tuple[torch.Tensor, ...], rows: torch.Tensor, actions: torch.Tensor
+    ) -> torch.Tensor:
+        """Evaluate only legal (batch row, action) pairs with the existing weights."""
+        _, cells, nest_tokens, _, nest_ids, top_colors, heights = context
+        sources = actions // ACTIONS_PER_SOURCE
+        local = actions % ACTIONS_PER_SOURCE
+        source_rows = cast(torch.Tensor, self.rows)[sources]
+        source_cols = cast(torch.Tensor, self.cols)[sources]
+        dest_rows = source_rows + cast(torch.Tensor, self.delta_rows)[local]
+        dest_cols = source_cols + cast(torch.Tensor, self.delta_cols)[local]
+        destinations = dest_rows * MAX_BOARD_SIZE + dest_cols
+        colors = (top_colors[rows, sources] - 1).clamp(0, MAX_COLORS - 1)
+        goals = nest_ids[rows, colors]
+        dtype = cells.dtype
+        numeric = torch.cat(
+            (
+                F.one_hot(cast(torch.Tensor, self.direction)[local], 4).to(dtype),
+                (cast(torch.Tensor, self.retained)[local].to(dtype) / MAX_STACK_HEIGHT)[:, None],
+                (cast(torch.Tensor, self.length)[local].to(dtype) / MAX_STACK_HEIGHT)[:, None],
+                (heights[rows, sources].to(dtype) / MAX_STACK_HEIGHT)[:, None],
+                (heights[rows, destinations].to(dtype) / MAX_STACK_HEIGHT)[:, None],
+                ((cast(torch.Tensor, self.rows)[goals] - dest_rows).to(dtype) / MAX_BOARD_SIZE)[
+                    :, None
+                ],
+                ((cast(torch.Tensor, self.cols)[goals] - dest_cols).to(dtype) / MAX_BOARD_SIZE)[
+                    :, None
+                ],
+            ),
+            dim=-1,
+        )
+        return self.readout(
+            torch.cat(
+                (
+                    cells[rows, sources],
+                    cells[rows, destinations],
+                    nest_tokens[rows, colors],
+                    numeric,
+                ),
+                dim=-1,
+            )
+        ).squeeze(-1)
+
 
 class _GridCellTokenEmbedding(nn.Module):
     """Add learned embeddings for grid-cell type, position, and route relation."""
@@ -1568,6 +1611,47 @@ class PPOModel(nn.Module):
         action_mask: torch.Tensor,
     ) -> torch.Tensor:
         return self.value(floor, nests, stacks, action_mask)
+
+    def joint_action_log_probs(
+        self,
+        floor: torch.Tensor,
+        nests: torch.Tensor,
+        stacks: torch.Tensor,
+        action_mask: torch.Tensor,
+        history: torch.Tensor | None = None,
+        *,
+        action_chunk_size: int = 65536,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Packed legal joint probabilities for the tower/grid attention actor.
+
+        Return batch rows, raw action IDs and normalized joint log probabilities.
+        No parameters or checkpoint keys are added by this inference interface.
+        """
+        if not isinstance(self.policy, _TowerActor):
+            raise ValueError("joint action evaluation requires a tower attention actor")
+        mask = action_mask.bool()
+        rows, actions = mask.nonzero(as_tuple=True)
+        context = self.actor_context(floor, nests, stacks, action_mask, history)
+        source_mask = mask.reshape(-1, BOARD_AREA, ACTIONS_PER_SOURCE).any(-1)
+        source_logp = F.log_softmax(context[0].float().masked_fill(~source_mask, -1e9), -1)
+        logits = torch.cat(
+            [
+                self.policy.head.legal_logits(
+                    context,
+                    rows[start : start + action_chunk_size],
+                    actions[start : start + action_chunk_size],
+                ).float()
+                for start in range(0, actions.numel(), action_chunk_size)
+            ]
+        )
+        groups = rows * BOARD_AREA + actions // ACTIONS_PER_SOURCE
+        group_count = floor.shape[0] * BOARD_AREA
+        maximum = torch.full((group_count,), -torch.inf, device=logits.device)
+        maximum.scatter_reduce_(0, groups, logits.detach(), reduce="amax", include_self=True)
+        totals = torch.zeros_like(maximum).scatter_add(0, groups, (logits - maximum[groups]).exp())
+        logp = logits - maximum[groups] - totals[groups].log()
+        logp = logp + source_logp[rows, actions // ACTIONS_PER_SOURCE]
+        return rows, actions, logp
 
 
 __all__ = ["PPOModel"]

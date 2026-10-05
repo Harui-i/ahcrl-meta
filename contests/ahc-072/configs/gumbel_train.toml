@@ -1,0 +1,22 @@
+[training]
+total_rounds = 1000
+num_envs = 128
+num_simulations = 16
+max_num_considered_actions = 8
+inference_batch_size = 128
+action_chunk_size = 65536
+replay_rounds = 10
+train_epochs = 1
+minibatch_size = 512
+gradient_accumulation_steps = 4
+value_coef = 0.5
+checkpoint_interval_rounds = 20
+
+max_operations = 4096 # 1episodeの操作上限
+rollout_steps = 128   # 1roundで各環境を進める手数
+
+[wandb]
+enabled = true
+project = "ahcrl-meta-ahc072"
+name = "ahc072-gumbel-sim16-replay10"
+tags = ["ahc072", "gumbel-alphazero", "sim16", "replay10"]
