@@ -16,6 +16,7 @@ from ahcrl.contests.ahc072.model import (
     TOWER_ATTENTION_ARCHITECTURE,
     PPOModel,
     _BoardEncoder,
+    _GridCellTokenEmbedding,
 )
 from ahcrl.contests.ahc072.train_ppo import (
     _action_logprob,
@@ -373,3 +374,91 @@ def test_action_history_adapter_preserves_initial_logits_and_learns() -> None:
     changed_logits[0][0, 0].backward()
     assert policy.history_attention.source.weight.grad is not None
     assert policy.history_attention.source.weight.grad.abs().sum() > 0
+
+
+def test_suffix_encoder_reverses_groups_and_resets_levels() -> None:
+    encoder = _BoardEncoder(8, 1, sequence_channels=8, top_passthrough=False)
+    colors = torch.tensor([[1, 2, 3, 0, 0, 0, 0, 0], [4, 0, 0, 0, 0, 0, 0, 0]])
+    actual = encoder.reversed_suffixes(colors, torch.tensor([3, 1]))
+    reference = torch.tensor(
+        [
+            [3, 2, 1, 0, 0, 0, 0, 0],
+            [3, 2, 0, 0, 0, 0, 0, 0],
+            [3, 0, 0, 0, 0, 0, 0, 0],
+            [4, 0, 0, 0, 0, 0, 0, 0],
+        ]
+    )
+    expected = encoder.encode_sequence(reference, reference.ne(0))
+    torch.testing.assert_close(actual[0, :3], expected[:3])
+    torch.testing.assert_close(actual[1, 0], expected[3])
+    assert actual[0, 3:].eq(0).all() and actual[1, 1:].eq(0).all()
+
+
+def test_suffix_dot_context_joint_logits_and_shared_gradients() -> None:
+    from ahcrl.contests.ahc072.model import SUFFIX_DOT_ARCHITECTURE
+    from ahcrl.contests.ahc072.train_supervised import _action_mask
+
+    model = PPOModel(
+        architecture=SUFFIX_DOT_ARCHITECTURE,
+        channels=8,
+        blocks=1,
+        attention_blocks=1,
+        attention_heads=2,
+        history_length=8,
+    )
+    floor = torch.ones(2, 20, 20, dtype=torch.uint8)
+    nests = torch.zeros_like(floor)
+    nests[:, 5, 6] = 2
+    stacks = torch.zeros(2, 8, 20, 20, dtype=torch.uint8)
+    stacks[0, :3, 5, 5] = torch.tensor([1, 2, 3], dtype=torch.uint8)
+    stacks[1, 0, 5, 5] = 4
+    mask = _action_mask(floor, stacks)
+    sources = torch.tensor([105, 105])
+    history = torch.full((2, 8), -1, dtype=torch.long)
+    context = model.actor_context(floor, nests, stacks, mask, history)
+    direct = model.policy_logits(floor, nests, stacks, mask, sources, history)
+    cached = model.policy_logits_from_context(floor, sources, context)
+    for a, b in zip(direct, cached, strict=True):
+        torch.testing.assert_close(a, b)
+    rows, actions, joint = model.joint_action_log_probs(
+        floor, nests, stacks, mask, history, context_override=context, action_chunk_size=128
+    )
+    distributions = _policy_distributions(direct, mask.bool(), sources)
+    expected = (
+        distributions[0].log_prob(sources)[rows]
+        + distributions[1].logits[rows, actions % ACTIONS_PER_SOURCE]
+    )
+    torch.testing.assert_close(joint, expected)
+    (-joint.mean()).backward()
+    for name in (
+        "policy.encoder.slime_embedding.weight",
+        "policy.head.query.weight",
+        "policy.head.key.weight",
+        "policy.head.source_bias.weight",
+    ):
+        grad = dict(model.named_parameters())[name].grad
+        assert grad is not None and torch.isfinite(grad).all() and grad.abs().sum() > 0
+    encoder = model.policy.encoder
+    assert encoder.sequence_channels == 8 and not encoder.top_passthrough
+    cell_input = model.policy.cell_token_input
+    assert isinstance(cell_input, _GridCellTokenEmbedding) and not cell_input.top_context
+    specs = build_modula_parameter_specs(model)
+    assert len(specs) == len(list(model.parameters()))
+    assert len({spec.name for spec in specs}) == len(specs)
+
+
+def test_suffix_source_bias_survives_zero_destination_keys() -> None:
+    from ahcrl.contests.ahc072.model import _SuffixDotActionHead
+
+    head = _SuffixDotActionHead(8, 16)
+    cells = torch.randn(2, 400, 8)
+    suffix = torch.randn(2, 8, 16)
+    sources = torch.tensor([105, 210])
+    logits = head(cells, suffix, sources, torch.zeros_like(cells))
+    retained = cast(torch.Tensor, head.retained)
+    for k in range(8):
+        group = logits[:, retained.eq(k)]
+        torch.testing.assert_close(group, group[:, :1].expand_as(group))
+    logits.sum().backward()
+    assert head.source_bias.weight.grad is not None
+    assert head.source_bias.weight.grad.abs().sum() > 0

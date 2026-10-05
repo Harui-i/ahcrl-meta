@@ -37,6 +37,7 @@ from .encoder import ACTIONS_PER_SOURCE, MAX_BOARD_SIZE, MAX_COLORS, MAX_STACK_H
 from .model import (
     CNN_ARCHITECTURE,
     GRID_TOWER_ATTENTION_ARCHITECTURE,
+    SUFFIX_DOT_ARCHITECTURE,
     TOWER_ATTENTION_ARCHITECTURE,
     PPOModel,
 )
@@ -588,11 +589,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         CNN_ARCHITECTURE,
         TOWER_ATTENTION_ARCHITECTURE,
         GRID_TOWER_ATTENTION_ARCHITECTURE,
+        SUFFIX_DOT_ARCHITECTURE,
     }:
         raise ValueError("unsupported AHC072 model architecture")
     if config["model_architecture"] in {
         TOWER_ATTENTION_ARCHITECTURE,
         GRID_TOWER_ATTENTION_ARCHITECTURE,
+        SUFFIX_DOT_ARCHITECTURE,
     } and (config["model_channels"] % config["model_attention_heads"]):
         raise ValueError("attention heads must divide channels")
     if (
@@ -600,7 +603,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         or config["model_history_length"] < 0
         or (
             config["model_history_length"]
-            and config["model_architecture"] != GRID_TOWER_ATTENTION_ARCHITECTURE
+            and config["model_architecture"]
+            not in {GRID_TOWER_ATTENTION_ARCHITECTURE, SUFFIX_DOT_ARCHITECTURE}
         )
     ):
         raise ValueError("model history requires grid tower attention architecture")

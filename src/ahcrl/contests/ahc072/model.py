@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import cast
+from typing import Any, cast
 
 import torch
 import torch.nn.functional as F
@@ -33,6 +33,7 @@ DIRECTION_DELTAS = ((-1, 0), (1, 0), (0, -1), (0, 1))
 CNN_ARCHITECTURE = "cell_stack_sequence_v4_source_conditioned"
 TOWER_ATTENTION_ARCHITECTURE = "cell_stack_sequence_v5_tower_attention"
 GRID_TOWER_ATTENTION_ARCHITECTURE = "cell_stack_sequence_v6_grid_tower_attention"
+SUFFIX_DOT_ARCHITECTURE = "cell_stack_sequence_v7_suffix_dot"
 POOLING_MODES = ("mean", "sum", "max", "mean+max", "sum+max")
 FEATURE_STAGES = ("tower", "cell", "spatial")
 
@@ -82,6 +83,7 @@ class _BoardEncoder(nn.Module):
         height_input: bool = True,
         occupied_input: bool = True,
         sequence_blocks: int = 2,
+        sequence_channels: int = 16,
     ) -> None:
         super().__init__()
         if pooling not in POOLING_MODES:
@@ -92,14 +94,15 @@ class _BoardEncoder(nn.Module):
         self.bottom_passthrough = bottom_passthrough
         self.height_input = height_input
         self.occupied_input = occupied_input
-        self.tower_channels = 16 * (
+        self.sequence_channels = sequence_channels
+        self.tower_channels = sequence_channels * (
             len(pooling.split("+")) + int(top_passthrough) + int(bottom_passthrough)
         )
         self.floor_embedding = ModularEmbedding(2, 8)
         self.nest_embedding = ModularEmbedding(MAX_COLORS + 1, 16)
-        self.slime_embedding = ModularEmbedding(MAX_COLORS + 1, 16)
-        self.level_embedding = ModularEmbedding(MAX_STACK_HEIGHT, 16)
-        self.stack_sequence = SequenceStack(16, blocks=sequence_blocks)
+        self.slime_embedding = ModularEmbedding(MAX_COLORS + 1, sequence_channels)
+        self.level_embedding = ModularEmbedding(MAX_STACK_HEIGHT, sequence_channels)
+        self.stack_sequence = SequenceStack(sequence_channels, blocks=sequence_blocks)
         self.cell_encoder = ModularSequential(
             ModularLinear(
                 8 + 16 + self.tower_channels + 3 + int(height_input) + int(occupied_input),
@@ -120,6 +123,38 @@ class _BoardEncoder(nn.Module):
             "coordinates", torch.stack((row, col), dim=-1).reshape(1, BOARD_AREA, 2)
         )
         self.register_buffer("levels", torch.arange(MAX_STACK_HEIGHT, dtype=torch.long))
+
+    def encode_sequence(self, colors: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        """Encode bottom-to-top color sequences with local, reset level positions."""
+        levels = cast(torch.Tensor, self.levels)[None]
+        features = self.slime_embedding(colors.long()) + self.level_embedding(levels)
+        features = self.stack_sequence(features, valid)
+        masked = features * valid.unsqueeze(-1).to(features.dtype)
+        total = masked.sum(dim=1)
+        maximum = features.masked_fill(~valid.unsqueeze(-1), torch.finfo(features.dtype).min).amax(
+            dim=1
+        )
+        maximum = torch.where(valid.any(dim=1, keepdim=True), maximum, 0.0)
+        pooled = {
+            "mean": total / valid.sum(dim=1, keepdim=True).clamp_min(1),
+            "sum": total / MAX_STACK_HEIGHT,
+            "max": maximum,
+        }
+        return torch.cat([pooled[name] for name in self.pooling.split("+")], dim=-1)
+
+    def reversed_suffixes(self, colors: torch.Tensor, heights: torch.Tensor) -> torch.Tensor:
+        """Return one encoded reversed flying group for each retained count k."""
+        batch = colors.shape[0]
+        levels = cast(torch.Tensor, self.levels)
+        indices = heights[:, None] - 1 - levels[None]
+        reversed_colors = colors.gather(1, indices.clamp_min(0))
+        valid = indices[:, None, :] >= levels[None, :, None]
+        sequences = reversed_colors[:, None, :].expand(-1, MAX_STACK_HEIGHT, -1)
+        sequences = sequences.masked_fill(~valid, 0)
+        encoded = self.encode_sequence(
+            sequences.reshape(-1, MAX_STACK_HEIGHT), valid.reshape(-1, MAX_STACK_HEIGHT)
+        )
+        return encoded.reshape(batch, MAX_STACK_HEIGHT, -1)
 
     @staticmethod
     def _infer_height(stacks: torch.Tensor, action_mask: torch.Tensor) -> torch.Tensor:
@@ -195,31 +230,12 @@ class _BoardEncoder(nn.Module):
         level_ids = cast(torch.Tensor, self.levels).view(1, MAX_STACK_HEIGHT, 1)
         occupied = level_ids < heights[:, None, :]
         colors = stacks_flat.clamp(0, MAX_COLORS)
-        level_features = self.slime_embedding(colors)
-        level_features = level_features + self.level_embedding(level_ids)
-        sequence_input = level_features.permute(0, 2, 1, 3).reshape(
-            batch * floor_area, MAX_STACK_HEIGHT, 16
+        sequence_colors = colors.permute(0, 2, 1).reshape(-1, MAX_STACK_HEIGHT)
+        sequence_mask = occupied.permute(0, 2, 1).reshape(-1, MAX_STACK_HEIGHT)
+        stack_features = self.encode_sequence(sequence_colors, sequence_mask).reshape(
+            batch, floor_area, -1
         )
-        sequence_mask = occupied.permute(0, 2, 1).reshape(batch * floor_area, MAX_STACK_HEIGHT)
-        sequence_features = self.stack_sequence(sequence_input, sequence_mask)
-        sequence_masked = sequence_features * sequence_mask.unsqueeze(-1).to(
-            sequence_features.dtype
-        )
-        stack_mean = sequence_masked.sum(dim=1) / sequence_mask.sum(dim=1, keepdim=True).clamp_min(
-            1
-        )
-        stack_max = sequence_features.masked_fill(
-            ~sequence_mask.unsqueeze(-1), torch.finfo(sequence_features.dtype).min
-        ).amax(dim=1)
-        stack_max = torch.where(sequence_mask.any(dim=1, keepdim=True), stack_max, 0.0)
-        pooled = {
-            "mean": stack_mean,
-            "sum": sequence_masked.sum(dim=1) / MAX_STACK_HEIGHT,
-            "max": stack_max,
-        }
-        stack_features = torch.cat(
-            [pooled[name] for name in self.pooling.split("+")], dim=-1
-        ).reshape(batch, floor_area, -1)
+        feature_dtype = stack_features.dtype
 
         top_index = (heights - 1).clamp_min(0).unsqueeze(1)
         top_color = stacks_flat.gather(1, top_index).squeeze(1)
@@ -242,12 +258,12 @@ class _BoardEncoder(nn.Module):
             .reshape(1, MAX_BOARD_SIZE, MAX_BOARD_SIZE, 2)[:, :board_size, :board_size]
             .reshape(1, floor_area, 2)
         )
-        coords = coords.to(dtype=stack_mean.dtype).expand(batch, -1, -1)
-        numeric = [floor_flat.to(stack_mean.dtype)]
+        coords = coords.to(dtype=feature_dtype).expand(batch, -1, -1)
+        numeric = [floor_flat.to(feature_dtype)]
         if self.height_input:
-            numeric.append(heights.to(stack_mean.dtype) / MAX_STACK_HEIGHT)
+            numeric.append(heights.to(feature_dtype) / MAX_STACK_HEIGHT)
         if self.occupied_input:
-            numeric.append(heights.gt(0).to(stack_mean.dtype))
+            numeric.append(heights.gt(0).to(feature_dtype))
         cell_numeric = torch.stack(numeric, dim=-1)
         cell_input = torch.cat(
             (
@@ -291,7 +307,7 @@ class _BoardEncoder(nn.Module):
         for name in unused:
             delattr(self, name)
 
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+    def tower_modula_node(self, prefix: str = "") -> ModulaGraphNode:
         """Allocate along feature branches, counting shared embeddings once.
 
         Parallel nodes use additive sensitivities, conservatively covering both
@@ -321,6 +337,15 @@ class _BoardEncoder(nn.Module):
         tower = ModulaGraphNode(
             "sequence", (embeddings, ModulaGraphNode("parallel", tuple(tower_branches)))
         )
+        return tower
+
+    def modula_node(self, prefix: str = "", *, include_tower: bool = True) -> ModulaGraphNode:
+        def node(name: str) -> ModulaGraphNode:
+            return module_to_modula_graph(
+                getattr(self, name), f"{prefix}.{name}" if prefix else name
+            )
+
+        tower = self.tower_modula_node(prefix) if include_tower else ModulaGraphNode("bond")
         if not hasattr(self, "cell_encoder"):
             return tower
 
@@ -959,19 +984,94 @@ class _TowerActionHead(nn.Module):
         ).squeeze(-1)
 
 
+class _SuffixDotActionHead(nn.Module):
+    """Match k-dependent transported groups to destination cells, plus source bias."""
+
+    def __init__(self, channels: int, suffix_channels: int) -> None:
+        super().__init__()
+        self.scale = channels**-0.5
+        self.query_input = ModularSequential(
+            ModularLinear(channels + suffix_channels + 1, channels * 2),
+            UnitGELU(),
+            ModularLinear(channels * 2, channels),
+            UnitGELU(),
+        )
+        self.query = ModularLinear(channels, channels, bias=False)
+        self.key = ModularLinear(channels, channels, bias=False)
+        self.source_bias = ModularReadoutLinear(channels, 1, bias=False)
+        retained, direction, length = _action_parameter_layout()
+        self.register_buffer("retained", retained)
+        deltas = torch.tensor(DIRECTION_DELTAS, dtype=torch.long)[direction] * length[:, None]
+        self.register_buffer("delta_rows", deltas[:, 0])
+        self.register_buffer("delta_cols", deltas[:, 1])
+        self.register_buffer("keep", torch.arange(MAX_STACK_HEIGHT).float() / MAX_STACK_HEIGHT)
+
+    def forward(
+        self,
+        cells: torch.Tensor,
+        suffixes: torch.Tensor,
+        source_ids: torch.Tensor,
+        keys: torch.Tensor,
+    ) -> torch.Tensor:
+        batch, _, channels = cells.shape
+        source = cells.gather(1, source_ids[:, None, None].expand(-1, 1, channels))
+        keep = cast(torch.Tensor, self.keep).to(source.dtype)[None, :, None].expand(batch, -1, -1)
+        features = self.query_input(
+            torch.cat((source.expand(-1, MAX_STACK_HEIGHT, -1), suffixes, keep), -1)
+        )
+        query = self.query(features)
+        bias = self.source_bias(features).squeeze(-1)
+        retained = cast(torch.Tensor, self.retained)
+        rows = source_ids[:, None] // MAX_BOARD_SIZE + cast(torch.Tensor, self.delta_rows)[None]
+        cols = source_ids[:, None] % MAX_BOARD_SIZE + cast(torch.Tensor, self.delta_cols)[None]
+        destinations = rows.clamp(0, MAX_BOARD_SIZE - 1) * MAX_BOARD_SIZE + cols.clamp(
+            0, MAX_BOARD_SIZE - 1
+        )
+        landing = keys.gather(1, destinations[:, :, None].expand(-1, -1, channels))
+        return (query[:, retained] * landing).sum(-1).float() * self.scale + bias[
+            :, retained
+        ].float()
+
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        def node(name: str) -> ModulaGraphNode:
+            return module_to_modula_graph(
+                getattr(self, name), f"{prefix}.{name}" if prefix else name
+            )
+
+        queries = ModulaGraphNode(
+            "sequence",
+            (
+                node("query_input"),
+                ModulaGraphNode("parallel", (node("query"), node("source_bias"))),
+            ),
+        )
+        # The dot product is a parameter-free interaction, not a global Lipschitz bound.
+        return ModulaGraphNode(
+            "sequence",
+            (
+                ModulaGraphNode("parallel", (queries, node("key"))),
+                ModulaGraphNode("bond"),
+            ),
+        )
+
+
 class _GridCellTokenEmbedding(nn.Module):
     """Add learned embeddings for grid-cell type, position, and route relation."""
 
-    def __init__(self, channels: int) -> None:
+    def __init__(self, channels: int, *, top_context: bool = True) -> None:
         super().__init__()
+        self.top_context = top_context
+        self.embedding_names = ("floor", "row", "col", "nest_color", "height")
         self.floor = ModularEmbedding(2, channels)
         self.row = ModularEmbedding(MAX_BOARD_SIZE, channels)
         self.col = ModularEmbedding(MAX_BOARD_SIZE, channels)
         self.nest_color = ModularEmbedding(MAX_COLORS + 1, channels)
-        self.top_color = ModularEmbedding(MAX_COLORS + 1, channels)
         self.height = ModularEmbedding(MAX_STACK_HEIGHT + 1, channels)
-        self.goal_row = ModularEmbedding(2 * MAX_BOARD_SIZE, channels)
-        self.goal_col = ModularEmbedding(2 * MAX_BOARD_SIZE, channels)
+        if top_context:
+            self.top_color = ModularEmbedding(MAX_COLORS + 1, channels)
+            self.goal_row = ModularEmbedding(2 * MAX_BOARD_SIZE, channels)
+            self.goal_col = ModularEmbedding(2 * MAX_BOARD_SIZE, channels)
+            self.embedding_names += ("top_color", "goal_row", "goal_col")
 
     def forward(
         self,
@@ -984,6 +1084,15 @@ class _GridCellTokenEmbedding(nn.Module):
         coords: torch.Tensor,
     ) -> torch.Tensor:
         row, col = coords.unbind(dim=-1)
+        if not self.top_context:
+            return (
+                cells
+                + self.floor(floor.long())
+                + self.row(row[None].expand_as(floor))
+                + self.col(col[None].expand_as(floor))
+                + self.nest_color(nests.long().clamp(0, MAX_COLORS))
+                + self.height(heights.clamp(0, MAX_STACK_HEIGHT))
+            ) / (6.0**0.5)
         goal_row = torch.where(
             top_colors.gt(0), goal_delta[..., 0] + MAX_BOARD_SIZE - 1, 2 * MAX_BOARD_SIZE - 1
         )
@@ -1012,16 +1121,7 @@ class _GridCellTokenEmbedding(nn.Module):
                     module_to_modula_graph(
                         getattr(self, name), f"{prefix}.{name}" if prefix else name
                     )
-                    for name in (
-                        "floor",
-                        "row",
-                        "col",
-                        "nest_color",
-                        "top_color",
-                        "height",
-                        "goal_row",
-                        "goal_col",
-                    )
+                    for name in self.embedding_names
                 ),
             ),
         )
@@ -1102,12 +1202,21 @@ class _TowerActor(nn.Module):
         *,
         all_cells: bool = False,
         history_length: int = 0,
+        suffix_dot: bool = False,
     ) -> None:
         super().__init__()
         self.all_cells = all_cells
-        self.encoder = _BoardEncoder(channels, spatial_blocks)
+        self.suffix_dot = suffix_dot
+        self.encoder = _BoardEncoder(
+            channels,
+            spatial_blocks,
+            sequence_channels=channels if suffix_dot else 16,
+            top_passthrough=not suffix_dot,
+        )
         self.token_input = ModularSequential(ModularLinear(channels + 4, channels), UnitGELU())
-        self.cell_token_input = _GridCellTokenEmbedding(channels) if all_cells else None
+        self.cell_token_input = (
+            _GridCellTokenEmbedding(channels, top_context=not suffix_dot) if all_cells else None
+        )
         self.attention = _TowerAttentionStack(channels, attention_blocks, heads)
         self.history_attention = (
             _ActionHistoryAttention(channels, heads, history_length) if history_length else None
@@ -1117,7 +1226,11 @@ class _TowerActor(nn.Module):
             UnitGELU(),
             ModularReadoutLinear(channels, 1, bias=False),
         )
-        self.head = _TowerActionHead(channels)
+        self.head: Any = (
+            _SuffixDotActionHead(channels, self.encoder.tower_channels)
+            if suffix_dot
+            else _TowerActionHead(channels)
+        )
         self.auxiliary_heads = nn.ModuleDict()
         coords = torch.stack(
             torch.meshgrid(
@@ -1271,7 +1384,7 @@ class _TowerActor(nn.Module):
             floor, nests, stacks, action_mask, history
         )
         heights = stacks.reshape(stacks.shape[0], MAX_STACK_HEIGHT, BOARD_AREA).ne(0).sum(1)
-        return (
+        context = (
             self._source_logits(cells, global_token),
             cells,
             nest_tokens,
@@ -1280,6 +1393,13 @@ class _TowerActor(nn.Module):
             top_colors,
             heights,
         )
+        if self.suffix_dot:
+            return (
+                *context,
+                stacks.reshape(stacks.shape[0], MAX_STACK_HEIGHT, BOARD_AREA),
+                cast(_SuffixDotActionHead, self.head).key(cells),
+            )
+        return context
 
     def policy_logits_from_context(
         self,
@@ -1288,10 +1408,48 @@ class _TowerActor(nn.Module):
         context: tuple[torch.Tensor, ...],
     ) -> tuple[torch.Tensor, torch.Tensor]:
         del floor
+        if self.suffix_dot:
+            cells, heights, stacks, keys = context[1], context[6], context[7], context[8]
+            colors = stacks.gather(
+                2, source_ids[:, None, None].expand(-1, MAX_STACK_HEIGHT, 1)
+            ).squeeze(-1)
+            suffixes = self.encoder.reversed_suffixes(
+                colors, heights.gather(1, source_ids[:, None]).squeeze(1)
+            )
+            return context[0], cast(_SuffixDotActionHead, self.head)(
+                cells, suffixes, source_ids, keys
+            )
         source_logits, cells, nest_tokens, global_token, nest_ids, top_colors, heights = context
         return source_logits, self.head(
             cells, nest_tokens, nest_ids, top_colors, heights, source_ids
         )
+
+    def legal_logits(
+        self, context: tuple[torch.Tensor, ...], rows: torch.Tensor, actions: torch.Tensor
+    ) -> torch.Tensor:
+        if not self.suffix_dot:
+            return self.head.legal_logits(context, rows, actions)
+        head = cast(_SuffixDotActionHead, self.head)
+        sources = actions // ACTIONS_PER_SOURCE
+        local = actions % ACTIONS_PER_SOURCE
+        retained = cast(torch.Tensor, head.retained)[local]
+        heights = context[6][rows, sources]
+        colors = context[7][rows, :, sources]
+        indices = heights[:, None] - 1 - cast(torch.Tensor, self.encoder.levels)[None]
+        valid = indices >= retained[:, None]
+        suffix = self.encoder.encode_sequence(
+            colors.gather(1, indices.clamp_min(0)).masked_fill(~valid, 0), valid
+        )
+        source = context[1][rows, sources]
+        features = head.query_input(
+            torch.cat((source, suffix, (retained.to(source.dtype) / MAX_STACK_HEIGHT)[:, None]), -1)
+        )
+        dest_rows = sources // MAX_BOARD_SIZE + cast(torch.Tensor, head.delta_rows)[local]
+        dest_cols = sources % MAX_BOARD_SIZE + cast(torch.Tensor, head.delta_cols)[local]
+        keys = context[8][rows, dest_rows * MAX_BOARD_SIZE + dest_cols]
+        return (head.query(features) * keys).sum(-1).float() * head.scale + head.source_bias(
+            features
+        ).squeeze(-1).float()
 
     def forward(
         self,
@@ -1316,6 +1474,13 @@ class _TowerActor(nn.Module):
         source_ids: torch.Tensor,
         history: torch.Tensor | None = None,
     ) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
+        if self.suffix_dot:
+            context = self.actor_context(floor, nests, stacks, action_mask, history)
+            cells = context[1]
+            features = cells.transpose(1, 2).reshape(
+                cells.shape[0], cells.shape[-1], MAX_BOARD_SIZE, MAX_BOARD_SIZE
+            )
+            return self.policy_logits_from_context(floor, source_ids, context), features
         cells, nest_tokens, global_token, nest_ids, top_colors = self._context(
             floor, nests, stacks, action_mask, history
         )
@@ -1333,6 +1498,10 @@ class _TowerActor(nn.Module):
         """Share encoder/context parameters before the two parallel logit heads."""
 
         def node(name: str) -> ModulaGraphNode:
+            if name == "encoder" and self.suffix_dot:
+                return self.encoder.modula_node(
+                    f"{prefix}.encoder" if prefix else "encoder", include_tower=False
+                )
             return module_to_modula_graph(
                 getattr(self, name), f"{prefix}.{name}" if prefix else name
             )
@@ -1378,9 +1547,20 @@ class _TowerActor(nn.Module):
                 ),
             ),
         )
+        board_context = ModulaGraphNode("sequence", (node("encoder"), context))
+        if self.suffix_dot:
+            # Shared color/level embeddings and sequence encoder occur once, with
+            # a bypass carrying flying-group features alongside board context.
+            board_context = ModulaGraphNode(
+                "sequence",
+                (
+                    self.encoder.tower_modula_node(f"{prefix}.encoder" if prefix else "encoder"),
+                    ModulaGraphNode("parallel", (ModulaGraphNode("bond"), board_context)),
+                ),
+            )
         return ModulaGraphNode(
             "sequence",
-            (node("encoder"), context, heads),
+            (board_context, heads),
         )
 
 
@@ -1394,6 +1574,8 @@ class _Critic(nn.Module):
         context: str = "none",
         attention_blocks: int = 2,
         attention_heads: int = 4,
+        sequence_channels: int = 16,
+        top_passthrough: bool = True,
     ) -> None:
         super().__init__()
         self.encoder = (
@@ -1404,9 +1586,17 @@ class _Critic(nn.Module):
                 attention_blocks=attention_blocks,
                 attention_heads=attention_heads,
                 attention_scaling="inverse_dim",
+                sequence_channels=sequence_channels,
+                top_passthrough=top_passthrough,
             )
             if context == "attention"
-            else _BoardEncoder(channels, spatial_blocks, board_size)
+            else _BoardEncoder(
+                channels,
+                spatial_blocks,
+                board_size,
+                sequence_channels=sequence_channels,
+                top_passthrough=top_passthrough,
+            )
         )
         self.head = ModularSequential(
             ModularLinear(channels * 2 + 1, channels * 2),
@@ -1468,6 +1658,7 @@ class PPOModel(nn.Module):
             CNN_ARCHITECTURE,
             TOWER_ATTENTION_ARCHITECTURE,
             GRID_TOWER_ATTENTION_ARCHITECTURE,
+            SUFFIX_DOT_ARCHITECTURE,
         }:
             raise ValueError(f"unsupported AHC072 architecture: {architecture}")
         if context not in {"none", "attention"}:
@@ -1475,7 +1666,8 @@ class PPOModel(nn.Module):
         if context == "attention" and architecture != CNN_ARCHITECTURE:
             raise ValueError("cell attention context requires CNN architecture")
         if history_length < 0 or (
-            history_length and architecture != GRID_TOWER_ATTENTION_ARCHITECTURE
+            history_length
+            and architecture not in {GRID_TOWER_ATTENTION_ARCHITECTURE, SUFFIX_DOT_ARCHITECTURE}
         ):
             raise ValueError("action history requires grid tower attention architecture")
         if blocks is not None:
@@ -1495,7 +1687,7 @@ class PPOModel(nn.Module):
                 attention_blocks=attention_blocks,
                 attention_heads=attention_heads,
             )
-        elif architecture == GRID_TOWER_ATTENTION_ARCHITECTURE:
+        elif architecture in {GRID_TOWER_ATTENTION_ARCHITECTURE, SUFFIX_DOT_ARCHITECTURE}:
             self.policy = _TowerActor(
                 channels,
                 spatial_blocks,
@@ -1503,6 +1695,7 @@ class PPOModel(nn.Module):
                 attention_heads,
                 all_cells=True,
                 history_length=history_length,
+                suffix_dot=architecture == SUFFIX_DOT_ARCHITECTURE,
             )
         else:
             self.policy = _TowerActor(channels, spatial_blocks, attention_blocks, attention_heads)
@@ -1513,6 +1706,8 @@ class PPOModel(nn.Module):
             context=context,
             attention_blocks=attention_blocks,
             attention_heads=attention_heads,
+            sequence_channels=channels if architecture == SUFFIX_DOT_ARCHITECTURE else 16,
+            top_passthrough=architecture != SUFFIX_DOT_ARCHITECTURE,
         )
         validate_modula_graph(self.modula_graph())
 
@@ -1653,7 +1848,7 @@ class PPOModel(nn.Module):
         source_logp = F.log_softmax(context[0].float().masked_fill(~source_mask, -1e9), -1)
         logits = torch.cat(
             [
-                self.policy.head.legal_logits(
+                self.policy.legal_logits(
                     context,
                     rows[start : start + action_chunk_size],
                     actions[start : start + action_chunk_size],

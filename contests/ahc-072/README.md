@@ -154,6 +154,30 @@ uv run python3 -m ahcrl.contests.ahc072.train_ppo \
 attention計算量は塔tokenだけの構成より大きい。PPOで使う場合は
 `--model-architecture cell_stack_sequence_v6_grid_tower_attention` を指定する。
 
+## 反転suffixと内積による条件付き行動head
+
+`cell_stack_sequence_v7_suffix_dot` は、出発点を先に選ぶ自己回帰方策を維持し、
+各kで飛ぶ部分を反転して共有の塔系列Encoderに通す。位置embeddingは
+反転後の下端から0〜7に振り直し、空の段はmaskする。
+出発点セル特徴・反転suffixのmean/max特徴・kをMLPに通し、
+queryとsource biasを作る。着地点セル特徴の線形projectionをkeyとし、
+`logit = query_k · key_destination / sqrt(channels) + source_bias_k` とする。
+suffixは選択した出発点について最大8個だけEncodeし、着地点keyは盤面内で共有する。
+条件付きlogit数は従来の144個のまま。
+
+actor/criticの塔系列channelsを盤面channelsに揃える。actorは盤面表現と
+反転suffixで色・段embeddingと系列CNNを共有し、Modula graphでも一度だけ
+計上する。上端/下端の直接参照は使わず、新actorのセルtokenからも
+上端色とその巣への直接embeddingを除く。巣と色の関係は系列・盤面特徴から学習する。
+既存v4〜v6の形状と設定は維持する。v7は既存方策checkpointと互換ではない。
+
+BC設定 `configs/supervised_bc_suffix_dot_4096.toml` はjob 562の挿入教師と
+B0の `run_20261005_235718/split.json` を使用し、64ch・CNN2・Attention2・履歴8、
+BF16・実効batch1024（4回蓄積）・10,000更新で比較する。
+PPO継続には `configs/ppo_bc_suffix_dot_4096.toml` と、同構成の
+`--init-checkpoint <run>/checkpoints/policy_best_score.pt` を使う。
+このPPO設定はcritic warmup 8更新を含む50M steps。
+
 ## PPO教師によるBC比較とcritic warmup
 
 job 550の500万行動データを使う比較設定は次の5組。BC/PPOとも履歴8手、

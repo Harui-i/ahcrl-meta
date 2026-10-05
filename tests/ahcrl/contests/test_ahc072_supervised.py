@@ -350,7 +350,12 @@ def test_short_tower_attention_supervised_training(tmp_path: Path, monkeypatch) 
     assert len(list((tmp_path / "runs").glob("*/checkpoints/policy_best.pt"))) == 1
 
 
-def test_short_grid_tower_attention_supervised_training(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize(
+    "architecture", [GRID_TOWER_ATTENTION_ARCHITECTURE, "cell_stack_sequence_v7_suffix_dot"]
+)
+def test_short_grid_tower_attention_supervised_training(
+    tmp_path: Path, monkeypatch, architecture: str
+) -> None:
     dataset_path = tmp_path / "teacher.bin"
     _write_dataset(dataset_path)
     config_path = tmp_path / "supervised_grid_attention.toml"
@@ -360,7 +365,7 @@ def test_short_grid_tower_attention_supervised_training(tmp_path: Path, monkeypa
         f'artifact_dir = "{tmp_path / "runs"}"\n'
         'epochs = 1\nbatch_size = 1\noptimizer = "adamw"\nlr = 0.001\n'
         "[model]\n"
-        f'architecture = "{GRID_TOWER_ATTENTION_ARCHITECTURE}"\n'
+        f'architecture = "{architecture}"\n'
         "channels = 8\nblocks = 1\nattention_blocks = 1\nattention_heads = 2\n"
         "[evaluation]\nenabled = false\n"
         "[wandb]\nenabled = false\n"
@@ -734,3 +739,74 @@ def test_accumulated_training_counts_optimizer_updates(tmp_path: Path, monkeypat
     # Five training examples form effective batches of 3 and 2, not 5 updates.
     assert saved["optimizer_step"] == 2
     assert all(torch.isfinite(value).all() for value in saved["policy"].values())
+
+
+def test_suffix_bc_checkpoint_loads_into_ppo(tmp_path: Path) -> None:
+    from ahcrl.contests.ahc072.model import SUFFIX_DOT_ARCHITECTURE
+    from ahcrl.contests.ahc072.train_ppo import parse_args as ppo_args
+    from ahcrl.contests.ahc072.train_supervised import save_policy_checkpoint
+
+    args = parse_args(
+        [
+            "--config",
+            "contests/ahc-072/configs/supervised_bc_suffix_dot_4096.toml",
+            "--model-channels",
+            "8",
+            "--model-blocks",
+            "1",
+            "--model-attention-blocks",
+            "1",
+            "--model-attention-heads",
+            "2",
+        ]
+    )
+    ppo_config = ppo_args(
+        [
+            "--config",
+            "contests/ahc-072/configs/ppo_bc_suffix_dot_4096.toml",
+            "--init-checkpoint",
+            str(tmp_path / "policy_best_score.pt"),
+        ]
+    )
+    assert ppo_config.model_architecture == args.model_architecture == SUFFIX_DOT_ARCHITECTURE
+    model = PolicyNetwork(
+        8,
+        1,
+        architecture=SUFFIX_DOT_ARCHITECTURE,
+        attention_blocks=1,
+        attention_heads=2,
+        history_length=8,
+    )
+    path = tmp_path / "policy_best_score.pt"
+    save_policy_checkpoint(
+        path,
+        model,
+        args,
+        epoch=1,
+        step=1,
+        split_id="test",
+        selection_metric="eval/score_mean",
+        selection_value=1.0,
+    )
+    ppo = PPOModel(
+        channels=8,
+        blocks=1,
+        architecture=SUFFIX_DOT_ARCHITECTURE,
+        attention_blocks=1,
+        attention_heads=2,
+        history_length=8,
+    )
+    load_policy_checkpoint(
+        path,
+        model=ppo,
+        device=torch.device("cpu"),
+        model_channels=8,
+        model_blocks=1,
+        model_architecture=SUFFIX_DOT_ARCHITECTURE,
+        model_attention_blocks=1,
+        model_attention_heads=2,
+        model_history_length=8,
+    )
+    for key, value in ppo.policy.state_dict().items():
+        torch.testing.assert_close(value, model.policy.state_dict()[key])
+    assert ppo.value.encoder.sequence_channels == 8
