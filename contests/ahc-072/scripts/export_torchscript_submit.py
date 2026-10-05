@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import io
 import math
+import struct
 from pathlib import Path
 from typing import Any, cast
 
@@ -73,7 +75,7 @@ def load_policy(checkpoint: Path) -> tuple[ExportPolicy, dict[str, Any]]:
     return ExportPolicy(model.eval()).eval(), config
 
 
-def export_torchscript(policy: ExportPolicy) -> bytes:
+def trace_policy(policy: ExportPolicy) -> Any:
     # Fixed batch=1, padded board and compact mask match the C++ input layout.
     floor = torch.ones((1, MAX_BOARD_SIZE, MAX_BOARD_SIZE), dtype=torch.uint8)
     nests = torch.zeros_like(floor)
@@ -91,10 +93,69 @@ def export_torchscript(policy: ExportPolicy) -> bytes:
             {"forward": inputs, "conditional": (floor, source, context)},
             strict=False,
         )
-        frozen = torch.jit.freeze(traced, preserved_attrs=["conditional"])
+    return traced
+
+
+def export_torchscript(policy: ExportPolicy) -> bytes:
+    frozen = torch.jit.freeze(trace_policy(policy), preserved_attrs=["conditional"])
     buffer = io.BytesIO()
     torch.jit.save(frozen, buffer)
     return buffer.getvalue()
+
+
+Q4_MAGIC = b"AHC072Q4\x01"
+Q4_GROUP_SIZE = 128
+Q4_MIN_VALUES = 2048
+
+
+def pack_q4_tensor(tensor: torch.Tensor) -> bytes:
+    """Use the AHC061 grouped signed-int4 format, with small tensors in FP16."""
+    values = tensor.detach().cpu().float().contiguous().reshape(-1)
+    n = values.numel()
+    if not bool(torch.isfinite(values).all()):
+        raise ValueError("cannot quantize non-finite weights")
+    if n < Q4_MIN_VALUES:
+        half = values.to(torch.float16)
+        if not bool(torch.isfinite(half).all()):
+            raise ValueError("weights exceed FP16 range")
+        return b"\x01" + half.numpy().astype("<f2").tobytes()
+    codes = bytearray()
+    scales = bytearray()
+    for start in range(0, n, Q4_GROUP_SIZE):
+        group = values[start : start + Q4_GROUP_SIZE]
+        scale = float(group.abs().max()) / 7.0 or 1.0
+        scales += struct.pack("<e", scale)
+        quantized = torch.clamp(torch.round(group / scale), -8, 7).to(torch.int16) & 15
+        if quantized.numel() % 2:
+            quantized = torch.cat((quantized, torch.zeros(1, dtype=torch.int16)))
+        packed = (quantized[::2] | (quantized[1::2] << 4)).to(torch.uint8)
+        codes += packed.numpy().tobytes()
+    return b"\x00" + codes + scales
+
+
+def export_q4_torchscript(policy: ExportPolicy) -> bytes:
+    """Save a weightless traced graph and separately packed named actor weights.
+
+    Never freeze before extracting weights: freezing would embed FP32 constants
+    in the graph and defeat the size reduction. Work on a copy to preserve policy.
+    """
+    traced = trace_policy(copy.deepcopy(policy))
+    parameters = list(traced.named_parameters())
+    weights = bytearray(struct.pack("<I", len(parameters)))
+    for name, parameter in parameters:
+        encoded_name = name.encode("utf-8")
+        weights += struct.pack("<H", len(encoded_name)) + encoded_name
+        shape = tuple(parameter.shape)
+        weights += struct.pack("<B", len(shape))
+        for size in shape:
+            weights += struct.pack("<I", size)
+        weights += pack_q4_tensor(parameter)
+        # Tensor.data replacement discards storage without changing GetAttr names.
+        parameter.data = torch.empty(0, dtype=torch.float32)
+    graph = io.BytesIO()
+    torch.jit.save(traced, graph)
+    skeleton = graph.getvalue()
+    return Q4_MAGIC + struct.pack("<I", len(skeleton)) + skeleton + weights
 
 
 def base91_encode(data: bytes) -> str:
@@ -260,8 +321,79 @@ int main() {
 """
 
 
+Q4_CPP_LOADER = r"""struct Q4Reader {
+    const vector<unsigned char>& data;
+    size_t pos=0;
+    unsigned char byte() { return data.at(pos++); }
+    uint16_t u16() { uint16_t x=byte(); return x|(uint16_t(byte())<<8); }
+    uint32_t u32() {
+        uint32_t x=0;
+        for(int i=0;i<4;++i) x|=uint32_t(byte())<<(8*i);
+        return x;
+    }
+    string text(size_t n) {
+        if(pos>data.size()||n>data.size()-pos) throw runtime_error("truncated q4 payload");
+        string value(reinterpret_cast<const char*>(data.data()+pos),n);
+        pos+=n; return value;
+    }
+    float half() {
+        uint16_t bits=u16(); c10::Half value;
+        memcpy(&value,&bits,sizeof(bits)); return float(value);
+    }
+    torch::Tensor tensor() {
+        int dimensions=byte(); vector<int64_t> shape;
+        int64_t count=1;
+        for(int i=0;i<dimensions;++i) {
+            int64_t size=u32(); shape.push_back(size); count*=size;
+        }
+        int mode=byte(); vector<float> values(count);
+        if(mode==1) {
+            for(float& value:values) value=half();
+        } else if(mode==0) {
+            size_t codes=pos; text((count+1)/2);
+            vector<float> scales((count+127)/128);
+            for(float& scale:scales) scale=half();
+            for(int64_t i=0;i<count;++i) {
+                int code=(data.at(codes+i/2)>>(4*(i&1)))&15;
+                if(code>=8) code-=16;
+                values[i]=code*scales[i/128];
+            }
+        } else throw runtime_error("bad q4 tensor mode");
+        return torch::from_blob(values.data(),shape,torch::kFloat32).clone();
+    }
+};
+torch::jit::Module load_q4(const vector<unsigned char>& bytes) {
+    Q4Reader reader{bytes};
+    if(reader.text(9)!=string("AHC072Q4\x01",9)) throw runtime_error("bad q4 magic/version");
+    auto graph_size=reader.u32();
+    istringstream stream(reader.text(graph_size));
+    auto module=torch::jit::load(stream,torch::kCPU);
+    unordered_map<string,torch::Tensor> parameters;
+    for(const auto& item:module.named_parameters(true)) parameters.emplace(item.name,item.value);
+    uint32_t count=reader.u32();
+    if(count!=parameters.size()) throw runtime_error("q4 parameter count mismatch");
+    torch::NoGradGuard guard;
+    for(uint32_t i=0;i<count;++i) {
+        auto name_size=reader.u16(); auto name=reader.text(name_size);
+        auto item=parameters.find(name);
+        if(item==parameters.end()) throw runtime_error("unknown or duplicate q4 parameter: "+name);
+        item->second.set_data(reader.tensor()); parameters.erase(item);
+    }
+    if(reader.pos!=bytes.size()) throw runtime_error("q4 trailing data");
+    module.eval();
+    return torch::jit::freeze_module(module,{"conditional"});
+}
+"""
+
+
 def render_cpp(
-    model_bytes: bytes, *, history_length: int, temperature: float, max_operations: int, seed: int
+    model_bytes: bytes,
+    *,
+    history_length: int,
+    temperature: float,
+    max_operations: int,
+    seed: int,
+    quantized_q4: bool = False,
 ) -> str:
     if not math.isfinite(temperature) or temperature < 0:
         raise ValueError("temperature must be finite and non-negative")
@@ -277,6 +409,21 @@ def render_cpp(
         "SEED": f"{seed}u",
     }
     source = CPP_TEMPLATE
+    if quantized_q4:
+        source = source.replace(
+            "embedded CPU FP32 TorchScript.", "embedded grouped Q4 weights and TorchScript graph."
+        )
+        source = source.replace(
+            "#include <torch/script.h>",
+            "#include <torch/script.h>\n#include <torch/csrc/jit/passes/freeze_module.h>"
+            "\n#include <cstring>\n#include <stdexcept>\n#include <unordered_map>",
+        )
+        source = source.replace("struct Board {", Q4_CPP_LOADER + "\nstruct Board {")
+        source = source.replace(
+            "    string data((char*)bytes.data(),bytes.size()); istringstream stream(data);\n"
+            "    auto module=torch::jit::load(stream,torch::kCPU);",
+            "    auto module=load_q4(bytes);",
+        )
     # Replace metadata first: arbitrary model text can contain placeholder-like strings.
     for name in ("HISTORY", "TEMPERATURE", "MAX_OPERATIONS", "SEED", "MODEL"):
         source = source.replace(f"@{name}@", values[name])
@@ -290,6 +437,9 @@ def main() -> None:
     parser.add_argument("--temperature", type=float, help="default: checkpoint eval_temperature")
     parser.add_argument(
         "--max-operations", type=int, help="default: checkpoint eval_max_operations"
+    )
+    parser.add_argument(
+        "--quantized-q4", action="store_true", help="embed grouped 4-bit actor weights"
     )
     parser.add_argument("--seed", type=int, default=0, help="sampling RNG seed embedded in C++")
     args = parser.parse_args()
@@ -317,20 +467,23 @@ def main() -> None:
         max_operations=max_operations,
         seed=args.seed,
     )
-    model_bytes = export_torchscript(policy)
+    model_bytes = export_q4_torchscript(policy) if args.quantized_q4 else export_torchscript(policy)
     source = render_cpp(
         model_bytes,
+        quantized_q4=args.quantized_q4,
         history_length=policy.history_length,
         temperature=temperature,
         max_operations=max_operations,
         seed=args.seed,
     )
-    output = args.output or args.checkpoint.with_name(f"{args.checkpoint.stem}_submit.cpp")
+    suffix = "_submit_q4.cpp" if args.quantized_q4 else "_submit.cpp"
+    output = args.output or args.checkpoint.with_name(f"{args.checkpoint.stem}{suffix}")
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(source)
     print(f"checkpoint={args.checkpoint}")
     print(f"temperature={temperature} max_operations={max_operations} seed={args.seed}")
-    print(f"torchscript_bytes={len(model_bytes)} cpp_bytes={len(source.encode())}")
+    format_name = "q4_packed" if args.quantized_q4 else "torchscript"
+    print(f"{format_name}_bytes={len(model_bytes)} cpp_bytes={len(source.encode())}")
     print(f"output={output}")
 
 

@@ -100,3 +100,108 @@ def test_cpp_sampling_settings_and_embedding() -> None:
     assert "mt19937 rng(42u)" in source
     assert "@MODEL@" not in source
     assert exporter.c_string_chunks('"?') == '    "\\"\\?"'
+
+
+def _unpack_tensor(stream: io.BytesIO, shape: tuple[int, ...]) -> torch.Tensor:
+    import math
+    import struct
+
+    count = math.prod(shape)
+    mode = stream.read(1)
+    if mode == b"\x01":
+        data = stream.read(2 * count)
+        values = torch.tensor(struct.unpack(f"<{count}e", data))
+    else:
+        assert mode == b"\x00"
+        codes = stream.read((count + 1) // 2)
+        scale_count = (count + 127) // 128
+        scales = struct.unpack(f"<{scale_count}e", stream.read(2 * scale_count))
+        decoded = []
+        for i in range(count):
+            code = (codes[i // 2] >> (4 * (i % 2))) & 15
+            decoded.append((code if code < 8 else code - 16) * scales[i // 128])
+        values = torch.tensor(decoded)
+    return values.reshape(shape)
+
+
+@pytest.mark.parametrize("count", [7, 2048, 2177])
+def test_q4_tensor_signed_values_zero_groups_and_odd_tail(count: int) -> None:
+    exporter = _exporter()
+    values = torch.linspace(-1, 1, count)
+    if count >= 2048:
+        values[128:256] = 0
+    packed = exporter.pack_q4_tensor(values)
+    restored = _unpack_tensor(io.BytesIO(packed), (count,))
+    tolerance = 0.001 if count < 2048 else 1 / 14 + 0.001
+    assert float((restored - values).abs().max()) < tolerance
+    if count >= 2048:
+        assert bool(restored[128:256].eq(0).all())
+        assert len(packed) == 1 + (count + 1) // 2 + 2 * ((count + 127) // 128)
+    else:
+        assert len(packed) == 1 + 2 * count
+
+
+def test_q4_graph_restores_actor_weights_and_both_methods() -> None:
+    import copy
+    import struct
+
+    exporter = _exporter()
+    model = PPOModel(
+        architecture=GRID_TOWER_ATTENTION_ARCHITECTURE,
+        channels=16,
+        blocks=1,
+        attention_blocks=1,
+        attention_heads=2,
+        history_length=8,
+    ).eval()
+    policy = exporter.ExportPolicy(model)
+    original = {name: parameter.detach().clone() for name, parameter in policy.named_parameters()}
+    payload = exporter.export_q4_torchscript(policy)
+    stream = io.BytesIO(payload)
+    assert stream.read(9) == exporter.Q4_MAGIC
+    graph_size = struct.unpack("<I", stream.read(4))[0]
+    restored = torch.jit.load(io.BytesIO(stream.read(graph_size)))
+    assert all(parameter.numel() == 0 for parameter in restored.parameters())
+    reference = copy.deepcopy(policy)
+    parameters = dict(restored.named_parameters())
+    reference_parameters = dict(reference.named_parameters())
+    count = struct.unpack("<I", stream.read(4))[0]
+    assert count == len(parameters) == len(original)
+    for _ in range(count):
+        name_size = struct.unpack("<H", stream.read(2))[0]
+        name = stream.read(name_size).decode()
+        dimensions = stream.read(1)[0]
+        shape = struct.unpack(f"<{dimensions}I", stream.read(4 * dimensions))
+        tensor = _unpack_tensor(stream, shape)
+        parameters[name].data = tensor
+        reference_parameters[name].data = tensor.clone()
+    assert stream.read() == b""
+    for name, parameter in policy.named_parameters():
+        torch.testing.assert_close(parameter, original[name], rtol=0, atol=0)
+    restored = torch.jit.freeze(restored.eval(), preserved_attrs=["conditional"])
+    floor = torch.ones((1, 20, 20), dtype=torch.uint8)
+    nests = torch.zeros_like(floor)
+    nests[0, 1, 2] = 1
+    stacks = torch.zeros((1, 8, 20, 20), dtype=torch.uint8)
+    stacks[0, :2, 3, 4] = torch.tensor([1, 2])
+    full_mask = torch.zeros((1, ACTION_COUNT), dtype=torch.uint8)
+    full_mask[0, 64 * 144 : 64 * 144 + 4] = 1
+    source = torch.tensor([64])
+    mask = compact_action_mask(full_mask, source)
+    history = torch.tensor(
+        [[64 * 144 + 1, 21 * 144 + 2, -1, -1, -1, -1, -1, -1]], dtype=torch.int32
+    )
+    with torch.no_grad():
+        context = restored(floor, nests, stacks, mask, history)
+        expected = reference(floor, nests, stacks, mask, history)
+        for actual, target in zip(context, expected, strict=True):
+            torch.testing.assert_close(actual, target)
+        torch.testing.assert_close(
+            restored.conditional(floor, source, context),
+            reference.conditional(floor, source, expected),
+        )
+    source_cpp = exporter.render_cpp(
+        payload, history_length=8, temperature=1, max_operations=4096, seed=0, quantized_q4=True
+    )
+    assert "auto module=load_q4(bytes);" in source_cpp
+    assert 'freeze_module(module,{"conditional"})' in source_cpp
