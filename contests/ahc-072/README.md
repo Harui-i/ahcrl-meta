@@ -50,7 +50,7 @@ pooling・正規化・観測の前処理まで含む厳密なLipschitz保証で�
 - PPO: `configs/ppo_grid_attention_history_1024.toml`
 - 教師あり学習: `configs/supervised_grid_attention_history_1024.toml`
 
-教師あり学習は `--dataset` でPPO教師データを指定できる。貪欲教師生成は既に
+教師あり学習は `--dataset` でPPO教師データを指定できる。教師データ生成は既に
 公式上限100000手まで扱うため、512手からの延長は不要。
 
 `--resume-dir` はモデル、optimizer、FP32 master weights、PPO-EWMA、
@@ -72,11 +72,19 @@ uv run python3 -m ahcrl.contests.ahc072.train_ppo \
 分岐時の `--config` は変更を許可した項目だけを含むTOMLにするか、
 上のようにCLIで変更する。モデル構成や `rollout_steps` の変更は許可しない。
 
-## 貪欲教師と教師あり学習
+## 相乗り挿入教師と教師あり学習
 
-Rust教師は塔の一番上のスライムをランダムに選び、その1匹だけを合法ジャンプで
-巣へ運ぶ最短経路をBFSで探す。到達できない個体は飛ばし、操作直前の盤面と
-正解actionをエピソードごとに保存する。乱数は入力seedで固定される。
+Rust教師は `eval/rulebase2.cpp` と同じ相乗り挿入アルゴリズムを使う。
+空の操作列から始め、巣に近い個体から1匹ずつ追加する。既存ジャンプへの
+相乗りは0手、新しいジャンプは1手として0-1 BFSで追加手数を最小化する。
+塔が変わらない時間帯の区間圧縮、同色の連続部分の正規化、土台を使った
+長距離ジャンプを扱う。時間制限による打ち切りやフォールバックは行わない。
+完成した操作列を公式 `State::apply` で再生し、操作直前の盤面と正解actionを
+エピソードごとに保存する。入力seedが同じなら生成結果も同じになる。
+バイナリデータ形式（`A72TD001`）は従来どおり。
+`--steps 5000000` を指定すると、500万サンプル以上になるまで完全なエピソードを
+生成する（`--num-seeds` を併用した場合はseed数も上限になる）。総サンプル数と
+seed情報は出力ファイルに `.json` を付けたメタデータに保存する。
 
 ```bash
 cargo run --release --manifest-path contests/ahc-072/rl-tools/Cargo.toml \
@@ -100,7 +108,7 @@ W&B に記録する。評価結果と可視化用入出力は run の `evaluatio
 既存PPOの初期方策に使う場合は、`model.channels` と `model.blocks` を揃えて実行する。
 
 学習済みPPO方策の行動を模倣する場合は、チェックポイントで環境を実行して、各操作直前の盤面と選択 action を保存する。
-データ形式は貪欲教師と共通なので、生成後は既存の `train_supervised` を使える。
+データ形式は相乗り挿入教師と共通なので、生成後は既存の `train_supervised` を使える。
 既定の温度はcheckpointの `eval_temperature` を使い、温度0ならargmaxで行動する。
 収集のエピソード上限はcheckpointの `max_operations` を使う。
 `--max-operations 1024` で上書きでき、実際の上限はデータのJSON metadataにも保存する。

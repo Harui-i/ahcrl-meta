@@ -1,3 +1,5 @@
+pub mod insertion_teacher;
+
 use ahcrl_env_core::{
     write_f32_slice, ContestEnv, DType, EnvFactory, EnvSpec, StepOutcome, TensorSpec,
     VisualizerData, PROTOCOL_VERSION,
