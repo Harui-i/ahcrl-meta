@@ -337,6 +337,7 @@ def test_suffix_encoder_reverses_groups_and_resets_levels() -> None:
         "cell_stack_sequence_v12_candidate_motion_nest",
         "cell_stack_sequence_v13_candidate_motion_distance",
         "cell_stack_sequence_v14_candidate_motion_distance_nest",
+        "cell_stack_sequence_v15_candidate_motion_distance_returns",
     ],
 )
 def test_suffix_dot_context_joint_logits_and_shared_gradients(architecture: str) -> None:
@@ -396,6 +397,7 @@ def test_suffix_dot_context_joint_logits_and_shared_gradients(architecture: str)
         "cell_stack_sequence_v12_candidate_motion_nest",
         "cell_stack_sequence_v13_candidate_motion_distance",
         "cell_stack_sequence_v14_candidate_motion_distance_nest",
+        "cell_stack_sequence_v15_candidate_motion_distance_returns",
     }:
         assert model.value.encoder.goal_relative is not None
         assert encoder.goal_relative is not None
@@ -520,7 +522,7 @@ def test_candidate_features_ablation_sign_and_nest_endpoints() -> None:
     nests[0, 105] = 1
     nests[0, 106] = 2
     modules = []
-    for mode in CANDIDATE_ARCHITECTURES:
+    for mode in CANDIDATE_ARCHITECTURES[:4]:
         torch.manual_seed(123)
         module = _CandidateActionBias(8, 16, mode)
         modules.append(module)
@@ -547,3 +549,71 @@ def test_candidate_features_ablation_sign_and_nest_endpoints() -> None:
     for module in modules[1:]:
         for key, value in modules[0].state_dict().items():
             torch.testing.assert_close(module.state_dict()[key], value)
+
+
+def test_candidate_return_counts_match_simulated_reversal_and_popping() -> None:
+    import random
+
+    from ahcrl.contests.ahc072.model import _CandidateActionBias
+
+    rng = random.Random(0)
+    cases = [
+        ([2, 2, 1, 1], [3, 1], 2, 2, 1),
+        ([1, 2], [], 0, 0, 1),
+        ([2, 1], [], 0, 0, 1),
+        ([1] * 8, [], 0, 0, 1),
+        ([2, 2, 3], [4], 2, 2, 0),
+    ]
+    for _ in range(200):
+        height = rng.randint(1, 8)
+        keep = rng.randrange(height)
+        destination_height = rng.randrange(9 - (height - keep))
+        cases.append(
+            (
+                [rng.randint(1, 4) for _ in range(height)],
+                [rng.randint(1, 4) for _ in range(destination_height)],
+                keep,
+                rng.randrange(5),
+                rng.randrange(5),
+            )
+        )
+    batch = len(cases)
+    stacks = torch.zeros(batch, 8, 400, dtype=torch.uint8)
+    nests = torch.zeros(batch, 400, dtype=torch.uint8)
+    expected = []
+    for row, (source, landing, keep, source_goal, destination_goal) in enumerate(cases):
+        stacks[row, : len(source), 105] = torch.tensor(source, dtype=torch.uint8)
+        stacks[row, : len(landing), 106] = torch.tensor(landing, dtype=torch.uint8)
+        nests[row, 105], nests[row, 106] = source_goal, destination_goal
+        post_source = source[:keep]
+        post_destination = landing + list(reversed(source[keep:]))
+        counts = []
+        for tower, goal in ((post_source, source_goal), (post_destination, destination_goal)):
+            before = len(tower)
+            while tower and tower[-1] == goal:
+                tower.pop()
+            counts.append(before - len(tower))
+        expected.append(counts)
+    sources = torch.full((batch, 1), 105)
+    retained = torch.tensor([c[2] for c in cases])[:, None]
+    destinations = torch.full((batch, 1), 106)
+    actual = _CandidateActionBias.return_counts(stacks, nests, sources, retained, destinations)
+    torch.testing.assert_close(actual[:, 0], torch.tensor(expected))
+    assert actual.dtype == torch.int64
+    assert actual[0, 0].tolist() == [2, 3]
+    assert actual[3, 0].tolist() == [0, 8]
+
+    bias = _CandidateActionBias(8, 16, "cell_stack_sequence_v15_candidate_motion_distance_returns")
+    distances = torch.zeros(batch, 12, 400, dtype=torch.int16)
+    numeric = bias.numeric_features(
+        sources,
+        retained,
+        torch.zeros_like(sources),
+        torch.ones_like(sources),
+        distances,
+        nests,
+        stacks,
+    )
+    torch.testing.assert_close(numeric[..., 15:17], actual.float() / 8)
+    assert numeric[..., 17:].eq(0).all()
+    assert bias.use_distance and not bias.use_nest

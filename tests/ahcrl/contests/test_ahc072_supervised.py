@@ -362,6 +362,7 @@ def test_short_tower_attention_supervised_training(tmp_path: Path, monkeypatch) 
         "cell_stack_sequence_v12_candidate_motion_nest",
         "cell_stack_sequence_v13_candidate_motion_distance",
         "cell_stack_sequence_v14_candidate_motion_distance_nest",
+        "cell_stack_sequence_v15_candidate_motion_distance_returns",
     ],
 )
 def test_short_grid_tower_attention_supervised_training(
@@ -765,6 +766,10 @@ def test_accumulated_training_counts_optimizer_updates(tmp_path: Path, monkeypat
         (
             "cell_stack_sequence_v14_candidate_motion_distance_nest",
             "candidate_motion_distance_nest",
+        ),
+        (
+            "cell_stack_sequence_v15_candidate_motion_distance_returns",
+            "candidate_motion_distance_returns",
         ),
     ],
 )

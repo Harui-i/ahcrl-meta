@@ -35,6 +35,7 @@ CANDIDATE_ARCHITECTURES = (
     "cell_stack_sequence_v12_candidate_motion_nest",
     "cell_stack_sequence_v13_candidate_motion_distance",
     "cell_stack_sequence_v14_candidate_motion_distance_nest",
+    "cell_stack_sequence_v15_candidate_motion_distance_returns",
 )
 POOLING_MODES = ("mean", "sum", "max", "mean+max", "sum+max")
 FEATURE_STAGES = ("tower", "cell", "spatial")
@@ -1004,6 +1005,7 @@ class _CandidateActionBias(nn.Module):
         super().__init__()
         self.use_distance = mode in CANDIDATE_ARCHITECTURES[2:]
         self.use_nest = mode in (CANDIDATE_ARCHITECTURES[1], CANDIDATE_ARCHITECTURES[3])
+        self.use_returns = mode == CANDIDATE_ARCHITECTURES[4]
         self.context_input = ModularLinear(channels + suffix_channels, channels, bias=False)
         self.numeric_input = ModularLinear(3 + MAX_COLORS * 3, channels)
         self.readout = nn.Sequential(
@@ -1013,6 +1015,52 @@ class _CandidateActionBias(nn.Module):
             ModularReadoutLinear(channels, 1, bias=False),
         )
 
+    @staticmethod
+    def return_counts(
+        stacks: torch.Tensor,
+        nests: torch.Tensor,
+        sources: torch.Tensor,
+        retained: torch.Tensor,
+        destinations: torch.Tensor,
+    ) -> torch.Tensor:
+        """Exact post-action home counts at source and landing, before applying masks."""
+        sources = sources.expand_as(destinations)
+        retained = retained.expand_as(destinations)
+        source_stack = (
+            stacks.gather(2, sources[:, None].expand(-1, MAX_STACK_HEIGHT, -1))
+            .transpose(1, 2)
+            .long()
+        )
+        destination_stack = (
+            stacks.gather(2, destinations[:, None].expand(-1, MAX_STACK_HEIGHT, -1))
+            .transpose(1, 2)
+            .long()
+        )
+        source_height = source_stack.ne(0).sum(-1)
+        destination_height = destination_stack.ne(0).sum(-1)
+        levels = torch.arange(MAX_STACK_HEIGHT, device=stacks.device)
+        source_indices = retained[..., None] - 1 - levels
+        source_top = source_stack.gather(-1, source_indices.clamp(0, MAX_STACK_HEIGHT - 1))
+        source_goal = nests.gather(1, sources).long()[..., None]
+        source_matches = source_indices.ge(0) & source_top.eq(source_goal) & source_goal.gt(0)
+        source_count = source_matches.long().cumprod(-1).sum(-1)
+
+        flying = source_height - retained
+        # Reversal makes source[k] the new top at the destination.
+        flying_indices = retained[..., None] + levels
+        flying_top = source_stack.gather(-1, flying_indices.clamp(0, MAX_STACK_HEIGHT - 1))
+        landing_indices = destination_height[..., None] - 1 - (levels - flying[..., None])
+        landing_top = destination_stack.gather(-1, landing_indices.clamp(0, MAX_STACK_HEIGHT - 1))
+        destination_top = torch.where(levels < flying[..., None], flying_top, landing_top)
+        destination_goal = nests.gather(1, destinations).long()[..., None]
+        destination_matches = (
+            (levels < (destination_height + flying)[..., None])
+            & destination_top.eq(destination_goal)
+            & destination_goal.gt(0)
+        )
+        destination_count = destination_matches.long().cumprod(-1).sum(-1)
+        return torch.stack((source_count, destination_count), -1)
+
     def numeric_features(
         self,
         sources: torch.Tensor,
@@ -1021,6 +1069,7 @@ class _CandidateActionBias(nn.Module):
         delta_cols: torch.Tensor,
         distances: torch.Tensor,
         nests: torch.Tensor,
+        stacks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # Shapes broadcast to (batch, candidate). Out-of-board candidates are masked later.
         rows = sources // MAX_BOARD_SIZE + delta_rows
@@ -1053,6 +1102,12 @@ class _CandidateActionBias(nn.Module):
             source_nest = nests.gather(1, sources)[..., None].eq(colors)
             destination_nest = nests.gather(1, destinations)[..., None].eq(colors)
             flags = torch.cat((source_nest, destination_nest), -1).float()
+        if self.use_returns:
+            if stacks is None:
+                raise ValueError("return-count features require board stacks")
+            counts = self.return_counts(stacks, nests, sources, retained, destinations)
+            # Keep v11-v14 parameter shapes and initialization; replace flags with two counts.
+            flags = F.pad(counts.float() / MAX_STACK_HEIGHT, (0, MAX_COLORS * 2 - 2))
         return torch.cat((motion, difference, flags), -1)
 
     def forward(self, hidden: torch.Tensor, numeric: torch.Tensor) -> torch.Tensor:
@@ -1461,6 +1516,7 @@ class _TowerActor(nn.Module):
                     cast(torch.Tensor, head.delta_cols)[None],
                     context[10],
                     context[11],
+                    context[7],
                 )
                 logits = logits + self.candidate_bias(hidden, numeric)
             return context[0], logits
@@ -1512,6 +1568,7 @@ class _TowerActor(nn.Module):
                 cast(torch.Tensor, head.delta_cols)[local, None],
                 context[10][rows],
                 context[11][rows],
+                context[7][rows],
             )
             logits = logits + self.candidate_bias(hidden, numeric).squeeze(-1)
         return logits

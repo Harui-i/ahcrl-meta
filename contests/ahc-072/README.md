@@ -417,3 +417,17 @@ Criticはv10のまま。BC・PPO双方の通常推論・cached推論・joint log
 BC設定は `supervised_bc_<config suffix>_4096.toml`、PPO設定は
 `ppo_bc_<config suffix>_4096.toml`。BCはv10と同じデータ・split・aux loss・
 BF16・4回accum・学習率・seed 0–99評価で、各5000 optimizer steps。
+
+### v15: 候補の帰巣匹数
+
+`cell_stack_sequence_v15_candidate_motion_distance_returns` はv14の巣フラグを、
+候補実行後の出発点・行き先それぞれで帰巣する匹数に置き換える。
+出発点は残した系列の上端、行き先は移動集団の反転と既存の塔を含めて計算し、
+巣と同色の上端連続部分を数える。整数で計算した0〜8匹を8で割ってNNへ渡す。
+移動量・全12色のBFS距離差・dot積head・source biasは維持する。
+39個の候補数値入力のうち旧巣フラグ24枠を帰巣数2枠＋ゼロ22枠に置き換えるため、
+v11〜v14と候補MLPのパラメータ数・初期値は同じ。
+BC・PPOの通常推論・cached推論・joint logitsで同じ計算を使う。
+
+設定は `supervised_bc_candidate_motion_distance_returns_4096.toml` と
+`ppo_bc_candidate_motion_distance_returns_4096.toml`。BCはv14と同条件で5000 optimizer steps。
