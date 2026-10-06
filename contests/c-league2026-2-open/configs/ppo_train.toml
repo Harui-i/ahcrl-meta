@@ -13,7 +13,7 @@ checkpoint_interval_updates = 80
 optimizer = "modula"
 
 [ppo]
-lr = 0.3
+lr = 0.0010254984
 gamma = 0.99
 gae_lambda = 0.95
 clip = 0.2

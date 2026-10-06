@@ -9,7 +9,7 @@ from typing import cast
 import torch
 from torch import nn
 
-from ahcrl.nn.modula import ModulaGraphNode, ModularEmbedding, module_to_modula_graph
+from ahcrl.nn.modula import ModularEmbedding
 
 __all__ = [
     "CategoricalPlaneAdapter",
@@ -108,28 +108,6 @@ class CategoricalPlaneAdapter(nn.Module):
         if cursor < self.in_channels:
             outputs.append(x[:, cursor:])
         return torch.cat(outputs, dim=1)
-
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        # Concatenation has one parameter-free pass-through branch and one
-        # semantic atom per field.  A parallel node gives each embedding its
-        # own natural geometry while retaining the adapter's input sensitivity.
-        if not self.groups:
-            return ModulaGraphNode("bond", own_sensitivity=1.0)
-        children: list[ModulaGraphNode] = []
-        has_passthrough = (
-            self.groups[0].start > 0
-            or any(
-                left.end < right.start
-                for left, right in zip(self.groups, self.groups[1:], strict=True)
-            )
-            or self.groups[-1].end < self.in_channels
-        )
-        if has_passthrough:
-            children.append(ModulaGraphNode("bond", own_sensitivity=1.0))
-        for index, embedding in enumerate(self.embeddings):
-            embedding_prefix = f"{prefix}.embeddings.{index}" if prefix else f"embeddings.{index}"
-            children.append(module_to_modula_graph(embedding, embedding_prefix))
-        return ModulaGraphNode("parallel", tuple(children))
 
 
 class RunningObservationNormalizer(nn.Module):

@@ -13,7 +13,6 @@ from torch import nn
 from torch.distributions import Categorical, kl_divergence
 
 from ahcrl.envs import RustVecEnv, cargo_server_command
-from ahcrl.nn.modula import validate_modula_graph
 from ahcrl.training import (
     FP32MasterWeights,
     HybridModularOptimizer,
@@ -60,7 +59,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "compile": True,
     "lr": 3e-4,
     "optimizer": "adamw",
-    "weight_decay": 0.01,
+    "weight_decay": 0.0,
     "modula_momentum": 0.95,
     "modula_nesterov": False,
     "modula_diagnostics_interval": 100,
@@ -708,8 +707,6 @@ def main() -> None:
     device = torch.device(args.device)
     raw_model = create_model(args, device)
     print(f"model parameters: {sum(p.numel() for p in raw_model.parameters()):,}")
-    if args.optimizer == "modula":
-        print(f"modula input sensitivity: {validate_modula_graph(raw_model.modula_graph()):g}")
     if args.init_checkpoint is not None:
         load_initial_model(args.init_checkpoint, model=raw_model, device=device)
     master_weights = FP32MasterWeights(raw_model)

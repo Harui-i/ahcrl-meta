@@ -12,9 +12,9 @@ checkpoint_interval_updates = 20
 max_operations = 256
 
 [ppo]
-lr = 0.3
+lr = 0.00044714023
 optimizer = "modula"
-weight_decay = 0.000001
+weight_decay = 0.0
 modula_momentum = 0.95
 modula_nesterov = false
 modula_diagnostics_interval = 100

@@ -14,16 +14,7 @@ from ahcrl.contests.ahc061.encoder import (
     TYPED_NUM_PLANES,
 )
 from ahcrl.nn.components import make_group_norm
-from ahcrl.nn.modula import (
-    ModulaGraphNode,
-    ModularConv2d,
-    ModularLinear,
-    ModularReadoutConv2d,
-    ModularReadoutLinear,
-    ModularSequential,
-    module_to_modula_graph,
-    validate_modula_graph,
-)
+from ahcrl.nn.modula import ModularConv2d, ModularLinear, ModularReadoutConv2d, ModularReadoutLinear
 from ahcrl.nn.observation import (
     CategoricalPlaneAdapter,
     CategoricalPlaneGroup,
@@ -68,7 +59,7 @@ class _FeatureNetwork(nn.Module):
         self.input_adapter = CategoricalPlaneAdapter(in_channels, AHC061_CATEGORICAL_GROUPS)
         if self.input_adapter.output_channels != TYPED_NUM_PLANES:
             raise AssertionError("AHC061 categorical adapter width is inconsistent")
-        self.cell_encoder = ModularSequential(
+        self.cell_encoder = nn.Sequential(
             ModularLinear(TYPED_NUM_PLANES, channels * 4),
             nn.GELU(),
             ModularLinear(channels * 4, channels),
@@ -96,16 +87,6 @@ class _FeatureNetwork(nn.Module):
             "trunk_feature_norm_max": float(feature_norm.max().item()),
         }
 
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        """Declare the existing sequential allocation policy explicitly."""
-        return ModulaGraphNode(
-            "sequence",
-            tuple(
-                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
-                for name in ("input_adapter", "cell_encoder", "trunk")
-            ),
-        )
-
 
 class PolicyNetwork(_FeatureNetwork):
     def __init__(
@@ -115,7 +96,7 @@ class PolicyNetwork(_FeatureNetwork):
         blocks: int = 4,
     ) -> None:
         super().__init__(in_channels=in_channels, channels=channels, blocks=blocks)
-        self.policy = ModularSequential(
+        self.policy = nn.Sequential(
             ModularConv2d(channels, channels, kernel_size=1, bias=False),
             make_group_norm(channels),
             nn.ReLU(inplace=True),
@@ -125,16 +106,6 @@ class PolicyNetwork(_FeatureNetwork):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.policy(self._trunk_features(x))
-
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        """Declare the existing sequential allocation policy explicitly."""
-        return ModulaGraphNode(
-            "sequence",
-            tuple(
-                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
-                for name in ("input_adapter", "cell_encoder", "trunk", "policy")
-            ),
-        )
 
 
 class ValueNetwork(_FeatureNetwork):
@@ -151,15 +122,15 @@ class ValueNetwork(_FeatureNetwork):
         pooled_channels = channels * 2
         hidden_channels = channels * 2
         player_embedding_channels = max(8, channels // MAX_PLAYERS)
-        self.critic_player_encoder = ModularSequential(
+        self.critic_player_encoder = nn.Sequential(
             ModularLinear(CRITIC_FEATURE_SHAPE[1], player_embedding_channels),
             nn.ReLU(inplace=True),
         )
-        self.critic_encoder = ModularSequential(
+        self.critic_encoder = nn.Sequential(
             ModularLinear(MAX_PLAYERS * player_embedding_channels, channels),
             nn.ReLU(inplace=True),
         )
-        self.mlp = ModularSequential(
+        self.mlp = nn.Sequential(
             ModularLinear(pooled_channels + stats_channels + channels, hidden_channels),
             nn.ReLU(inplace=True),
             ModularLinear(hidden_channels, hidden_channels),
@@ -189,25 +160,6 @@ class ValueNetwork(_FeatureNetwork):
         features = torch.cat(features, dim=1)
         return self.mlp(features)
 
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        """Declare the existing sequential allocation policy explicitly."""
-        return ModulaGraphNode(
-            "sequence",
-            tuple(
-                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
-                for name in (
-                    "input_adapter",
-                    "cell_encoder",
-                    "trunk",
-                    "avg_pool",
-                    "max_pool",
-                    "critic_player_encoder",
-                    "critic_encoder",
-                    "mlp",
-                )
-            ),
-        )
-
 
 class PPOModel(nn.Module):
     """独立した policy/value network を PPO 学習用に束ねるコンテナ。"""
@@ -224,16 +176,6 @@ class PPOModel(nn.Module):
         # このコンテナが共有するのは前処理状態と PPO 用の補助 API だけである。
         self.policy = PolicyNetwork(in_channels=in_channels, channels=channels, blocks=blocks)
         self.value = ValueNetwork(in_channels=in_channels, channels=channels, blocks=blocks)
-        validate_modula_graph(self.modula_graph())
-
-    def modula_graph(self) -> ModulaGraphNode:
-        return ModulaGraphNode(
-            "parallel",
-            (
-                module_to_modula_graph(self.policy, "policy"),
-                module_to_modula_graph(self.value, "value"),
-            ),
-        )
 
     def forward(
         self,

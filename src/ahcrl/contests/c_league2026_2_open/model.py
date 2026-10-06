@@ -8,15 +8,7 @@ import torch
 from torch import nn
 
 from ahcrl.nn.fusion_blocks import SequenceStack, UnitGELU
-from ahcrl.nn.modula import (
-    ModulaGraphNode,
-    ModularEmbedding,
-    ModularLinear,
-    ModularReadoutLinear,
-    ModularSequential,
-    module_to_modula_graph,
-    validate_modula_graph,
-)
+from ahcrl.nn.modula import ModularEmbedding, ModularLinear, ModularReadoutLinear
 from ahcrl.nn.trunk import make_trunk
 
 from .encoder import ACTION_COUNT, BOARD_SIZE
@@ -53,16 +45,6 @@ class _BoardEncoder(nn.Module):
         )
         return self.trunk(torch.cat((target_features, occupied_features, coordinates), dim=1))
 
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        """Declare the existing sequential allocation policy explicitly."""
-        return ModulaGraphNode(
-            "sequence",
-            tuple(
-                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
-                for name in ("target_embedding", "occupied_embedding", "trunk")
-            ),
-        )
-
 
 class PolicyNetwork(nn.Module):
     def __init__(self, channels: int, blocks: int) -> None:
@@ -75,7 +57,7 @@ class PolicyNetwork(nn.Module):
         self.action_type_embedding = ModularEmbedding(
             TERMINATE_ACTION_TYPE + 1, ACTION_EMBEDDING_DIM
         )
-        self.head = ModularSequential(
+        self.head = nn.Sequential(
             ModularLinear(channels * 3 + ACTION_EMBEDDING_DIM, channels * 2),
             UnitGELU(),
             ModularReadoutLinear(channels * 2, 1, bias=False),
@@ -139,22 +121,6 @@ class PolicyNetwork(nn.Module):
         )
         return self.head(inputs).squeeze(-1)
 
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        """Declare the existing sequential allocation policy explicitly."""
-        return ModulaGraphNode(
-            "sequence",
-            tuple(
-                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
-                for name in (
-                    "encoder",
-                    "line_position_embedding",
-                    "line_encoder",
-                    "action_type_embedding",
-                    "head",
-                )
-            ),
-        )
-
 
 class ValueNetwork(nn.Module):
     def __init__(self, channels: int, blocks: int) -> None:
@@ -162,7 +128,7 @@ class ValueNetwork(nn.Module):
         if blocks < 1:
             raise ValueError("model_blocks must be positive")
         self.encoder = _BoardEncoder(channels, blocks)
-        self.head = ModularSequential(
+        self.head = nn.Sequential(
             ModularLinear(channels, channels * 2),
             UnitGELU(),
             ModularReadoutLinear(channels * 2, 1, bias=False),
@@ -172,32 +138,12 @@ class ValueNetwork(nn.Module):
         features = self.encoder(target, occupied).mean(dim=(-2, -1))
         return self.head(features).squeeze(-1)
 
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        """Declare the existing sequential allocation policy explicitly."""
-        return ModulaGraphNode(
-            "sequence",
-            tuple(
-                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
-                for name in ("encoder", "head")
-            ),
-        )
-
 
 class PPOModel(nn.Module):
     def __init__(self, channels: int = 32, blocks: int = 2) -> None:
         super().__init__()
         self.policy = PolicyNetwork(channels, blocks)
         self.value = ValueNetwork(channels, blocks)
-        validate_modula_graph(self.modula_graph())
-
-    def modula_graph(self) -> ModulaGraphNode:
-        return ModulaGraphNode(
-            "parallel",
-            (
-                module_to_modula_graph(self.policy, "policy"),
-                module_to_modula_graph(self.value, "value"),
-            ),
-        )
 
     def forward(
         self, target: torch.Tensor, occupied: torch.Tensor

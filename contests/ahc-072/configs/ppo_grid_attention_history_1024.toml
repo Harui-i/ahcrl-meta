@@ -12,9 +12,9 @@ checkpoint_interval_updates = 20
 max_operations = 1024
 
 [ppo]
-lr = 0.3
+lr = 0.00019193213
 optimizer = "modula"
-weight_decay = 0.000001
+weight_decay = 0.0
 modula_momentum = 0.95
 modula_nesterov = false
 modula_diagnostics_interval = 100
@@ -33,7 +33,6 @@ proximal_ewma = true
 proximal_ewma_com = 256.0
 reward_scale = true
 
-modula_history_separate_allocation = true
 
 [wandb]
 enabled = true

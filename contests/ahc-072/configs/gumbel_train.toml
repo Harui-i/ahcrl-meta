@@ -1,4 +1,6 @@
 [training]
+lr = 0.00019193213
+weight_decay = 0.0
 total_rounds = 1000
 num_envs = 128
 num_simulations = 16

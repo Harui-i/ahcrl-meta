@@ -1,6 +1,6 @@
 [training]
 optimizer = "adamw"
-weight_decay = 0.01
+weight_decay = 0.0
 modula_momentum = 0.95
 modula_nesterov = false
 modula_diagnostics_interval = 100

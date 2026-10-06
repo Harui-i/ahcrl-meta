@@ -13,11 +13,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
-from ahcrl.nn.modula import (
-    ModularReadoutLinear,
-    module_to_modula_graph,
-    validate_modula_graph,
-)
+from ahcrl.nn.modula import ModularReadoutLinear
 from ahcrl.training import (
     FP32MasterWeights,
     HybridModularOptimizer,
@@ -84,14 +80,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "device": "auto",
     "num_workers": 0,
     "optimizer": "modula",
-    "lr": 0.3,
+    "lr": 0.0017234895,
     "weight_decay": 0.0,
     "modula_momentum": 0.95,
     "modula_nesterov": False,
     "modula_diagnostics_interval": 10,
     "modula_initialize": True,
     "modula_project": False,
-    "modula_mass_allocation": True,
     "max_grad_norm": 0.5,
     "auxiliary_tasks": list(CLASSIFICATION_TASKS),
     "auxiliary_loss_weight": 1.0,
@@ -203,10 +198,6 @@ class PolicyNetwork(nn.Module):
                 for task in auxiliary_tasks
             }
         )
-        validate_modula_graph(self.modula_graph())
-
-    def modula_graph(self):
-        return module_to_modula_graph(self.policy, "policy")
 
     def forward(self, floor, nests, stacks, mask, sources, history=None):
         if history is None or history.shape[1] == 0:

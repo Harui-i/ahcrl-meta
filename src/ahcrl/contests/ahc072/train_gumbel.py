@@ -42,8 +42,6 @@ INHERITED_KEYS = {
     key for key in PPO_DEFAULT_CONFIG if key.startswith("model_") or key.startswith("modula_")
 } | {
     "optimizer",
-    "lr",
-    "weight_decay",
     "gamma",
     "max_operations",
     "seed_start",
@@ -54,6 +52,8 @@ INHERITED_KEYS = {
     "fixed_beta",
 }
 DEFAULT_CONFIG: dict[str, Any] = {
+    "lr": PPO_DEFAULT_CONFIG["lr"],
+    "weight_decay": 0.0,
     **{key: PPO_DEFAULT_CONFIG[key] for key in INHERITED_KEYS},
     "total_rounds": 1000,
     "num_envs": 64,
@@ -391,8 +391,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         config.update(
             {key: payload["config"][key] for key in INHERITED_KEYS if key in payload["config"]}
         )
-    if cli["config"] is not None:
-        config.update(load_toml_config(cli["config"], defaults=DEFAULT_CONFIG))
+    file_config = (
+        load_toml_config(cli["config"], defaults=DEFAULT_CONFIG)
+        if cli["config"] is not None
+        else {}
+    )
+    if cli["init_checkpoint"] is not None and "lr" not in cli and "lr" not in file_config:
+        raise ValueError("Gumbel initialization requires an explicit lr in config or --lr")
+    config.update(file_config)
     config.update({key: value for key, value in cli.items() if key in DEFAULT_CONFIG})
     config["artifact_dir"] = Path(config["artifact_dir"])
     if config["device"] == "auto":
@@ -487,14 +493,7 @@ def train(args: argparse.Namespace) -> Path:
     if "master_weights" in payload.get("extras", {}):
         master.load_state_dict(payload["extras"]["master_weights"])
         master.copy_master_to_model()
-    target_norms = (
-        model.modula_graph_without_history().allocate()
-        if config["optimizer"] == "modula" and config["modula_history_separate_allocation"]
-        else None
-    )
-    optimizer = build_optimizer(
-        model=model, master_weights=master, config=config, target_norm_overrides=target_norms
-    )
+    optimizer = build_optimizer(model=model, master_weights=master, config=config)
     reward_std = frozen_reward_std(payload)
     buffer = ReplayBuffer(config["replay_rounds"])
     cursor = TrainingSeedCursor(config["seed_start"], config["seed_stride"])

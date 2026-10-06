@@ -9,15 +9,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from ahcrl.nn.fusion_blocks import SequenceStack, SpatialStack, UnitGELU
-from ahcrl.nn.modula import (
-    ModulaGraphNode,
-    ModularEmbedding,
-    ModularLinear,
-    ModularReadoutLinear,
-    ModularSequential,
-    module_to_modula_graph,
-    validate_modula_graph,
-)
+from ahcrl.nn.modula import ModularEmbedding, ModularLinear, ModularReadoutLinear
 
 from .encoder import (
     ACTION_COUNT,
@@ -104,7 +96,7 @@ class _BoardEncoder(nn.Module):
         self.slime_embedding = ModularEmbedding(MAX_COLORS + 1, sequence_channels)
         self.level_embedding = ModularEmbedding(MAX_STACK_HEIGHT, sequence_channels)
         self.stack_sequence = SequenceStack(sequence_channels, blocks=sequence_blocks)
-        self.cell_encoder = ModularSequential(
+        self.cell_encoder = nn.Sequential(
             ModularLinear(
                 8 + 16 + self.tower_channels + 3 + int(height_input) + int(occupied_input),
                 channels * 4,
@@ -112,7 +104,7 @@ class _BoardEncoder(nn.Module):
             UnitGELU(),
             ModularLinear(channels * 4, channels),
         )
-        self.global_encoder = ModularSequential(
+        self.global_encoder = nn.Sequential(
             ModularLinear(MAX_COLORS + 1, channels * 2),
             UnitGELU(),
             ModularLinear(channels * 2, channels),
@@ -308,75 +300,18 @@ class _BoardEncoder(nn.Module):
         for name in unused:
             delattr(self, name)
 
-    def tower_modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        """Allocate along feature branches, counting shared embeddings once.
-
-        Parallel nodes use additive sensitivities, conservatively covering both
-        sums and concatenations. The shared color/level input also covers direct
-        color lookups; the level contribution on that bypass is an overestimate.
-        These are structural allocation sensitivities, not Lipschitz certificates
-        for the pooling, normalization, or observation preprocessing.
-        """
-
-        def node(name: str) -> ModulaGraphNode:
-            return module_to_modula_graph(
-                getattr(self, name), f"{prefix}.{name}" if prefix else name
-            )
-
-        embeddings = ModulaGraphNode("parallel", (node("slime_embedding"), node("level_embedding")))
-        sequence_features = ModulaGraphNode(
-            "sequence",
-            (
-                node("stack_sequence"),
-                ModulaGraphNode("bond", own_sensitivity=float(len(self.pooling.split("+")))),
-            ),
-        )
-        tower_branches = [sequence_features]
-        direct_lookups = int(self.top_passthrough) + int(self.bottom_passthrough)
-        if direct_lookups:
-            tower_branches.append(ModulaGraphNode("bond", own_sensitivity=float(direct_lookups)))
-        tower = ModulaGraphNode(
-            "sequence", (embeddings, ModulaGraphNode("parallel", tuple(tower_branches)))
-        )
-        return tower
-
-    def modula_node(self, prefix: str = "", *, include_tower: bool = True) -> ModulaGraphNode:
-        def node(name: str) -> ModulaGraphNode:
-            return module_to_modula_graph(
-                getattr(self, name), f"{prefix}.{name}" if prefix else name
-            )
-
-        tower = self.tower_modula_node(prefix) if include_tower else ModulaGraphNode("bond")
-        if not hasattr(self, "cell_encoder"):
-            return tower
-
-        cell_inputs = ModulaGraphNode(
-            "parallel",
-            (
-                node("floor_embedding"),
-                node("nest_embedding"),
-                tower,
-                ModulaGraphNode("bond"),  # Numeric fields and coordinates.
-            ),
-        )
-        cells = ModulaGraphNode("sequence", (cell_inputs, node("cell_encoder")))
-        fused = ModulaGraphNode("parallel", (cells, node("global_encoder")))
-        if not hasattr(self, "spatial"):
-            return fused
-        return ModulaGraphNode("sequence", (fused, node("spatial")))
-
 
 class _ActionHead(nn.Module):
     """Score (destination cell, retained height) after conditioning on the source."""
 
     def __init__(self, channels: int, spatial_blocks: int) -> None:
         super().__init__()
-        self.condition_input = ModularSequential(
+        self.condition_input = nn.Sequential(
             ModularLinear(channels * 2 + 3, channels),
             UnitGELU(),
         )
         self.condition_spatial = SpatialStack(channels, spatial_blocks)
-        self.readout = ModularSequential(
+        self.readout = nn.Sequential(
             UnitGELU(),
             ModularReadoutLinear(channels, MAX_STACK_HEIGHT, bias=False),
         )
@@ -463,16 +398,6 @@ class _ActionHead(nn.Module):
             cast(torch.Tensor, self.retained).view(1, ACTIONS_PER_SOURCE, 1).expand(batch, -1, -1),
         ).squeeze(-1)
 
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        """Declare the existing sequential allocation policy explicitly."""
-        return ModulaGraphNode(
-            "sequence",
-            tuple(
-                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
-                for name in ("condition_input", "condition_spatial", "readout")
-            ),
-        )
-
 
 class _Actor(nn.Module):
     def __init__(
@@ -499,7 +424,7 @@ class _Actor(nn.Module):
             if context == "attention"
             else _BoardEncoder(channels, spatial_blocks, board_size)
         )
-        self.source_head = ModularSequential(
+        self.source_head = nn.Sequential(
             ModularLinear(channels * 2, channels),
             UnitGELU(),
             ModularReadoutLinear(channels, 1, bias=False),
@@ -598,39 +523,6 @@ class _Actor(nn.Module):
         )
         return (self._source_logits(spatial, valid), conditional_logits), spatial
 
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        """Both logit heads consume the shared encoder, with source IDs fixed."""
-        heads = ModulaGraphNode(
-            "parallel",
-            tuple(
-                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
-                for name in ("source_head", "head")
-            ),
-        )
-        if self.auxiliary_heads:
-            heads = ModulaGraphNode(
-                "parallel",
-                (
-                    *heads.children,
-                    *(
-                        module_to_modula_graph(
-                            head,
-                            f"{prefix}.auxiliary_heads.{name}"
-                            if prefix
-                            else f"auxiliary_heads.{name}",
-                        )
-                        for name, head in self.auxiliary_heads.items()
-                    ),
-                ),
-            )
-        return ModulaGraphNode(
-            "sequence",
-            (
-                module_to_modula_graph(self.encoder, f"{prefix}.encoder" if prefix else "encoder"),
-                heads,
-            ),
-        )
-
 
 def _masked_attention(
     query: torch.Tensor,
@@ -719,24 +611,6 @@ class _TowerAttention(nn.Module):
         merged = attended.transpose(1, 2).reshape_as(tokens)
         return self.output(merged / 3.0) * valid.unsqueeze(-1)
 
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        branches = ModulaGraphNode(
-            "parallel",
-            tuple(
-                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
-                for name in ("query", "key", "value")
-            ),
-        )
-        output_name = f"{prefix}.output" if prefix else "output"
-        return ModulaGraphNode(
-            "sequence",
-            (
-                branches,
-                ModulaGraphNode("bond", own_sensitivity=1.0 / 3.0),
-                module_to_modula_graph(self.output, output_name),
-            ),
-        )
-
 
 class _TowerAttentionBlock(nn.Module):
     def __init__(
@@ -747,7 +621,7 @@ class _TowerAttentionBlock(nn.Module):
         self.attention_norm = nn.LayerNorm(channels)
         self.attention = _TowerAttention(channels, heads, scaling)
         self.feedforward_norm = nn.LayerNorm(channels)
-        self.feedforward = ModularSequential(
+        self.feedforward = nn.Sequential(
             ModularLinear(channels, channels * 4, bias=False),
             UnitGELU(),
             ModularLinear(channels * 4, channels, bias=False),
@@ -759,30 +633,6 @@ class _TowerAttentionBlock(nn.Module):
         tokens = tokens * valid.unsqueeze(-1)
         tokens = (1.0 - scale) * tokens + scale * self.feedforward(self.feedforward_norm(tokens))
         return tokens * valid.unsqueeze(-1)
-
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        def branch(norm_name: str, layer_name: str) -> ModulaGraphNode:
-            norm = module_to_modula_graph(
-                getattr(self, norm_name), f"{prefix}.{norm_name}" if prefix else norm_name
-            )
-            layer = module_to_modula_graph(
-                getattr(self, layer_name), f"{prefix}.{layer_name}" if prefix else layer_name
-            )
-            return ModulaGraphNode(
-                "residual",
-                (
-                    ModulaGraphNode("bond", own_sensitivity=1.0 - self.branch_scale),
-                    ModulaGraphNode(
-                        "sequence",
-                        (norm, layer, ModulaGraphNode("bond", own_sensitivity=self.branch_scale)),
-                    ),
-                ),
-            )
-
-        return ModulaGraphNode(
-            "sequence",
-            (branch("attention_norm", "attention"), branch("feedforward_norm", "feedforward")),
-        )
 
 
 class _TowerAttentionStack(nn.Module):
@@ -801,15 +651,6 @@ class _TowerAttentionStack(nn.Module):
         for layer in self.layers:
             tokens = layer(tokens, valid)
         return tokens
-
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        children = tuple(
-            module_to_modula_graph(
-                layer, f"{prefix}.layers.{index}" if prefix else f"layers.{index}"
-            )
-            for index, layer in enumerate(self.layers)
-        )
-        return ModulaGraphNode("tare", (ModulaGraphNode("sequence", children),), own_mass=5.0)
 
 
 class _AttentionBoardEncoder(_BoardEncoder):
@@ -831,22 +672,13 @@ class _AttentionBoardEncoder(_BoardEncoder):
             features = self.context(features, valid.flatten(1).bool())
         return features, heights, valid
 
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        return ModulaGraphNode(
-            "sequence",
-            (
-                super().modula_node(prefix),
-                module_to_modula_graph(self.context, f"{prefix}.context" if prefix else "context"),
-            ),
-        )
-
 
 class _TowerActionHead(nn.Module):
     """Score all local actions from source, landing, and matching-nest tokens."""
 
     def __init__(self, channels: int) -> None:
         super().__init__()
-        self.readout = ModularSequential(
+        self.readout = nn.Sequential(
             ModularLinear(channels * 3 + 10, channels * 2),
             UnitGELU(),
             ModularLinear(channels * 2, channels),
@@ -931,16 +763,6 @@ class _TowerActionHead(nn.Module):
         )
         return self.readout(features).squeeze(-1)
 
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        """Declare the existing sequential allocation policy explicitly."""
-        return ModulaGraphNode(
-            "sequence",
-            tuple(
-                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
-                for name in ("readout",)
-            ),
-        )
-
     def legal_logits(
         self, context: tuple[torch.Tensor, ...], rows: torch.Tensor, actions: torch.Tensor
     ) -> torch.Tensor:
@@ -991,7 +813,7 @@ class _SuffixDotActionHead(nn.Module):
     def __init__(self, channels: int, suffix_channels: int) -> None:
         super().__init__()
         self.scale = channels**-0.5
-        self.query_input = ModularSequential(
+        self.query_input = nn.Sequential(
             ModularLinear(channels + suffix_channels + 1, channels * 2),
             UnitGELU(),
             ModularLinear(channels * 2, channels),
@@ -1032,28 +854,6 @@ class _SuffixDotActionHead(nn.Module):
         return (query[:, retained] * landing).sum(-1).float() * self.scale + bias[
             :, retained
         ].float()
-
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        def node(name: str) -> ModulaGraphNode:
-            return module_to_modula_graph(
-                getattr(self, name), f"{prefix}.{name}" if prefix else name
-            )
-
-        queries = ModulaGraphNode(
-            "sequence",
-            (
-                node("query_input"),
-                ModulaGraphNode("parallel", (node("query"), node("source_bias"))),
-            ),
-        )
-        # The dot product is a parameter-free interaction, not a global Lipschitz bound.
-        return ModulaGraphNode(
-            "sequence",
-            (
-                ModulaGraphNode("parallel", (queries, node("key"))),
-                ModulaGraphNode("bond"),
-            ),
-        )
 
 
 class _GridCellTokenEmbedding(nn.Module):
@@ -1113,20 +913,6 @@ class _GridCellTokenEmbedding(nn.Module):
         )
         return features / 3.0
 
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        return ModulaGraphNode(
-            "parallel",
-            (
-                ModulaGraphNode("bond"),
-                *(
-                    module_to_modula_graph(
-                        getattr(self, name), f"{prefix}.{name}" if prefix else name
-                    )
-                    for name in self.embedding_names
-                ),
-            ),
-        )
-
 
 class _ActionHistoryAttention(nn.Module):
     """Let board tokens read recent raw actions with a zero-initialized residual."""
@@ -1180,18 +966,6 @@ class _ActionHistoryAttention(nn.Module):
         merged = attended.transpose(1, 2).reshape(batch, token_count, channels)
         return self.output(merged)
 
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        def node(name: str) -> ModulaGraphNode:
-            return module_to_modula_graph(
-                getattr(self, name), f"{prefix}.{name}" if prefix else name
-            )
-
-        embeddings = ModulaGraphNode(
-            "parallel", (node("source"), node("parameter"), node("recency"))
-        )
-        projections = ModulaGraphNode("parallel", (node("query"), node("key"), node("value")))
-        return ModulaGraphNode("sequence", (embeddings, projections, node("output")))
-
 
 class _LocalContextFusion(nn.Module):
     """Preserve local cell information alongside the attended context."""
@@ -1204,20 +978,6 @@ class _LocalContextFusion(nn.Module):
 
     def forward(self, local: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
         return self.project(torch.cat((self.local_norm(local), self.context_norm(context)), -1))
-
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        def node(name: str) -> ModulaGraphNode:
-            return module_to_modula_graph(
-                getattr(self, name), f"{prefix}.{name}" if prefix else name
-            )
-
-        return ModulaGraphNode(
-            "sequence",
-            (
-                ModulaGraphNode("parallel", (node("local_norm"), node("context_norm"))),
-                node("project"),
-            ),
-        )
 
 
 class _TowerActor(nn.Module):
@@ -1243,7 +1003,7 @@ class _TowerActor(nn.Module):
             sequence_channels=channels if suffix_dot else 16,
             top_passthrough=not suffix_dot,
         )
-        self.token_input = ModularSequential(ModularLinear(channels + 4, channels), UnitGELU())
+        self.token_input = nn.Sequential(ModularLinear(channels + 4, channels), UnitGELU())
         self.cell_token_input = (
             _GridCellTokenEmbedding(channels, top_context=not suffix_dot) if all_cells else None
         )
@@ -1251,7 +1011,7 @@ class _TowerActor(nn.Module):
         self.history_attention = (
             _ActionHistoryAttention(channels, heads, history_length) if history_length else None
         )
-        self.source_head = ModularSequential(
+        self.source_head = nn.Sequential(
             ModularLinear(channels * 2, channels),
             UnitGELU(),
             ModularReadoutLinear(channels, 1, bias=False),
@@ -1527,83 +1287,6 @@ class _TowerActor(nn.Module):
         )
         return logits, features
 
-    def modula_node(self, prefix: str = "", *, include_history: bool = True) -> ModulaGraphNode:
-        """Share encoder/context parameters before the two parallel logit heads."""
-
-        def node(name: str) -> ModulaGraphNode:
-            if name == "encoder" and self.suffix_dot:
-                return self.encoder.modula_node(
-                    f"{prefix}.encoder" if prefix else "encoder", include_tower=False
-                )
-            return module_to_modula_graph(
-                getattr(self, name), f"{prefix}.{name}" if prefix else name
-            )
-
-        token_path = ModulaGraphNode("sequence", (node("token_input"), node("attention")))
-        # Context retains cells outside the towers and replaces tower cells with
-        # attended tokens. A bypass plus token path conservatively covers both
-        # the retained cells and the nest/global tokens, without duplicating the
-        # shared encoder or token parameters.
-        context = ModulaGraphNode("parallel", (ModulaGraphNode("bond"), token_path))
-        if self.all_cells:
-            if self.cell_token_input is None:
-                raise RuntimeError("all-cell attention is missing its cell token projection")
-            context = ModulaGraphNode(
-                "sequence",
-                (
-                    ModulaGraphNode(
-                        "parallel",
-                        (
-                            module_to_modula_graph(
-                                self.cell_token_input,
-                                f"{prefix}.cell_token_input" if prefix else "cell_token_input",
-                            ),
-                            node("token_input"),
-                        ),
-                    ),
-                    node("attention"),
-                ),
-            )
-        if include_history and self.history_attention is not None:
-            context = ModulaGraphNode("residual", (context, node("history_attention")))
-        if self.local_context_fusion is not None:
-            context = ModulaGraphNode(
-                "sequence",
-                (
-                    ModulaGraphNode("parallel", (ModulaGraphNode("bond"), context)),
-                    node("local_context_fusion"),
-                ),
-            )
-        heads = ModulaGraphNode(
-            "parallel",
-            (
-                node("source_head"),
-                node("head"),
-                *(
-                    module_to_modula_graph(
-                        head,
-                        f"{prefix}.auxiliary_heads.{name}" if prefix else f"auxiliary_heads.{name}",
-                    )
-                    for name, head in self.auxiliary_heads.items()
-                ),
-            ),
-        )
-        board_context = ModulaGraphNode("sequence", (node("encoder"), context))
-        if self.suffix_dot:
-            # Shared color/level embeddings and sequence encoder occur once, with
-            # a bypass carrying flying-group features alongside board context.
-            board_context = ModulaGraphNode(
-                "sequence",
-                (
-                    self.encoder.tower_modula_node(f"{prefix}.encoder" if prefix else "encoder"),
-                    ModulaGraphNode("parallel", (ModulaGraphNode("bond"), board_context)),
-                ),
-            )
-        return ModulaGraphNode(
-            "sequence",
-            (board_context, heads),
-        )
-
 
 class _Critic(nn.Module):
     def __init__(
@@ -1639,7 +1322,7 @@ class _Critic(nn.Module):
                 top_passthrough=top_passthrough,
             )
         )
-        self.head = ModularSequential(
+        self.head = nn.Sequential(
             ModularLinear(channels * 2 + 1, channels * 2),
             UnitGELU(),
             ModularLinear(channels * 2, channels),
@@ -1664,16 +1347,6 @@ class _Critic(nn.Module):
         global_counts = heights.sum(dim=(1, 2), keepdim=False).to(spatial.dtype).unsqueeze(-1)
         global_counts = global_counts / BOARD_AREA
         return self.head(torch.cat((average, maximum, global_counts), dim=-1)).squeeze(-1)
-
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        """Declare the existing sequential allocation policy explicitly."""
-        return ModulaGraphNode(
-            "sequence",
-            tuple(
-                module_to_modula_graph(getattr(self, name), f"{prefix}.{name}" if prefix else name)
-                for name in ("encoder", "head")
-            ),
-        )
 
 
 class PPOModel(nn.Module):
@@ -1764,28 +1437,6 @@ class PPOModel(nn.Module):
             else 16,
             top_passthrough=architecture
             not in {SUFFIX_DOT_ARCHITECTURE, SUFFIX_DOT_FUSION_ARCHITECTURE},
-        )
-        validate_modula_graph(self.modula_graph())
-
-    def modula_graph(self) -> ModulaGraphNode:
-        return ModulaGraphNode(
-            "parallel",
-            (
-                module_to_modula_graph(self.policy, "policy"),
-                module_to_modula_graph(self.value, "value"),
-            ),
-        )
-
-    def modula_graph_without_history(self) -> ModulaGraphNode:
-        """Recover the original allocation for parameters shared with a history-free model."""
-        if not isinstance(self.policy, _TowerActor) or self.policy.history_attention is None:
-            raise ValueError("a history-equipped tower actor is required")
-        return ModulaGraphNode(
-            "parallel",
-            (
-                self.policy.modula_node("policy", include_history=False),
-                module_to_modula_graph(self.value, "value"),
-            ),
         )
 
     def forward(

@@ -13,16 +13,15 @@ checkpoint_interval_updates = 20
 critic_warmup_updates = 8
 
 [ppo]
-lr = 0.3
+lr = 0.0002026452
 optimizer = "modula"
-weight_decay = 1e-06
+weight_decay = 0.0
 modula_momentum = 0.95
 modula_nesterov = false
 modula_diagnostics_interval = 100
 modula_initialize = true
 modula_project = false
 modula_target_kl = 0.03
-modula_history_separate_allocation = true
 gamma = 0.99
 gae_lambda = 0.95
 clip = 0.2

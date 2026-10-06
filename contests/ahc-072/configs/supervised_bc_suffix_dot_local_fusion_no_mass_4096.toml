@@ -24,7 +24,6 @@ modula_nesterov = false
 modula_diagnostics_interval = 10
 modula_initialize = true
 modula_project = false
-modula_mass_allocation = false
 max_grad_norm = 0.5
 auxiliary_tasks = ["terrain", "height", "top", "bottom", "color_count"]
 auxiliary_loss_weight = 1.0

@@ -1,6 +1,6 @@
 [training]
 optimizer = "modula"
-weight_decay = 0.000001
+weight_decay = 0.0
 modula_momentum = 0.95
 modula_nesterov = false
 modula_diagnostics_interval = 100
@@ -20,7 +20,7 @@ checkpoint_interval_updates = 10
 
 [ppo]
 # Modula の自然ノルム 1 の更新方向に対する更新量。
-lr = 0.3
+lr = 0.00049260431
 gamma = 0.995
 gae_lambda = 0.95
 clip = 0.2

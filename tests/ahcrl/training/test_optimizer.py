@@ -4,12 +4,7 @@ import pytest
 import torch
 from torch import nn
 
-from ahcrl.nn.modula import (
-    BoundedDiagonalGeometry,
-    BoundedRMSVectorGeometry,
-    ModularLinear,
-    ModularSequential,
-)
+from ahcrl.nn.modula import BoundedDiagonalGeometry, BoundedRMSVectorGeometry, ModularLinear
 from ahcrl.training.checkpoint import (
     TrainingProgress,
     load_initial_model,
@@ -37,61 +32,26 @@ def _config(*, project: bool = False) -> dict[str, object]:
 
 
 def _model() -> nn.Module:
-    return ModularSequential(ModularLinear(3, 4), nn.LayerNorm(4), ModularLinear(4, 2))
+    return nn.Sequential(ModularLinear(3, 4), nn.LayerNorm(4), ModularLinear(4, 2))
 
 
-def test_disabled_mass_allocation_uses_unit_geometry_updates() -> None:
+def test_modula_uses_unit_geometry_updates() -> None:
     model = _model()
     master = FP32MasterWeights(model)
     config = _config() | {
-        "modula_mass_allocation": False,
         "modula_momentum": 0.0,
         "weight_decay": 0.0,
     }
     optimizer = build_optimizer(model=model, master_weights=master, config=config)
     assert isinstance(optimizer, HybridModularOptimizer)
-    assert all(spec.target_norm == 1.0 for spec in optimizer.specs)
     spec = next(spec for spec in optimizer.specs if spec.role == "modular")
     assert spec.geometry is not None
     parameter = dict(master.named_parameters())[spec.name]
     before = parameter.detach().clone()
     parameter.grad = torch.ones_like(parameter)
-    expected_update = spec.geometry.dualize(parameter.grad, target_norm=1.0)
+    expected_update = spec.geometry.dualize(parameter.grad)
     optimizer.step()
     torch.testing.assert_close(parameter, before - optimizer.lr * expected_update)
-
-
-def test_disabled_mass_allocation_preserves_zero_mass_freeze() -> None:
-    model = ModularSequential(ModularLinear(3, 4, mass=0.0), ModularLinear(4, 2))
-    master = FP32MasterWeights(model)
-    optimizer = build_optimizer(
-        model=model, master_weights=master, config=_config() | {"modula_mass_allocation": False}
-    )
-    assert isinstance(optimizer, HybridModularOptimizer)
-    targets = {spec.name: spec.target_norm for spec in optimizer.specs}
-    assert targets["0.weight"] == 0.0
-    assert targets["1.weight"] == 1.0
-
-
-def test_mass_allocation_flag_requires_boolean() -> None:
-    model = _model()
-    with pytest.raises(ValueError, match="modula_mass_allocation must be a boolean"):
-        build_optimizer(
-            model=model,
-            master_weights=FP32MasterWeights(model),
-            config=_config() | {"modula_mass_allocation": "false"},
-        )
-
-
-def test_disabled_mass_allocation_rejects_graph_overrides() -> None:
-    model = _model()
-    with pytest.raises(ValueError, match="overrides require enabled Modula mass allocation"):
-        build_optimizer(
-            model=model,
-            master_weights=FP32MasterWeights(model),
-            config=_config() | {"modula_mass_allocation": False},
-            target_norm_overrides={"0.weight": 0.1},
-        )
 
 
 def _take_step(
@@ -161,7 +121,7 @@ def test_hybrid_optimizer_updates_modular_and_bounded_parameters() -> None:
 @pytest.mark.parametrize("nesterov", [False, True])
 @pytest.mark.parametrize("project", [False, True])
 def test_modular_update_matches_ema_reference(nesterov: bool, project: bool) -> None:
-    model = ModularSequential(ModularLinear(3, 2, bias=False))
+    model = nn.Sequential(ModularLinear(3, 2, bias=False))
     master = FP32MasterWeights(model)
     config = _config(project=project)
     config["modula_nesterov"] = nesterov
@@ -180,7 +140,7 @@ def test_modular_update_matches_ema_reference(nesterov: bool, project: bool) -> 
     for gradient in gradients:
         momentum = 0.95 * momentum + 0.05 * gradient
         direction = 0.05 * gradient + 0.95 * momentum if nesterov else momentum
-        update = spec.geometry.dualize(direction, target_norm=spec.target_norm)
+        update = spec.geometry.dualize(direction)
         expected = (1.0 - 0.01 * 0.01) * expected - 0.01 * update
         if project:
             expected = spec.geometry.project(expected)
@@ -199,7 +159,7 @@ def test_modular_update_matches_ema_reference(nesterov: bool, project: bool) -> 
 
 @pytest.mark.parametrize("project", [False, True])
 def test_weight_projection_is_optional_after_zero_update(project: bool) -> None:
-    model = ModularSequential(ModularLinear(2, 2, bias=False))
+    model = nn.Sequential(ModularLinear(2, 2, bias=False))
     master = FP32MasterWeights(model)
     config = _config(project=project)
     config["weight_decay"] = 0.0
@@ -265,15 +225,14 @@ def test_cuda_graph_matches_eager_updates(nesterov: bool, project: bool) -> None
     assert graph._modular_cuda_graph is not None
 
 
-def test_bounded_parameter_uses_global_lr_and_allocated_rms_budget() -> None:
-    model = ModularSequential(ModularLinear(3, 2))
+def test_bounded_parameter_uses_global_lr_and_unit_rms() -> None:
+    model = nn.Sequential(ModularLinear(3, 2))
     master = FP32MasterWeights(model)
     config = _config()
     config["lr"] = 0.2
     config["weight_decay"] = 0.0
     optimizer = build_optimizer(model=model, master_weights=master, config=config)
     assert isinstance(optimizer, HybridModularOptimizer)
-    bias_spec = next(spec for spec in optimizer.specs if spec.name == "0.bias")
     bias = dict(master.named_parameters())["0.bias"]
     before = bias.detach().clone()
     for parameter in master.parameters:
@@ -282,7 +241,7 @@ def test_bounded_parameter_uses_global_lr_and_allocated_rms_budget() -> None:
     optimizer.step()
 
     update_rms = float((bias - before).square().mean().sqrt().item())
-    assert update_rms == pytest.approx(0.2 * bias_spec.target_norm, rel=1e-5)
+    assert update_rms == pytest.approx(0.2, rel=1e-5)
 
 
 def test_bounded_parameters_remain_within_constraints_under_repeated_gradients() -> None:
@@ -322,7 +281,7 @@ def test_modular_optimizer_checkpoint_resume_reproduces_next_step(
     optimizer = build_optimizer(model=model, master_weights=master, config=config)
     assert isinstance(optimizer, HybridModularOptimizer)
     _take_step(model, master, optimizer)
-    assert optimizer.state_dict()["format_version"] == 5
+    assert optimizer.state_dict()["format_version"] == 6
     path = save_training_checkpoint(
         tmp_path,
         model=model,
@@ -380,7 +339,7 @@ def test_checkpoint_rejects_optimizer_type_mismatch(tmp_path: Path) -> None:
         raise AssertionError("optimizer mismatch must be rejected")
 
 
-@pytest.mark.parametrize("format_version", [3, 4])
+@pytest.mark.parametrize("format_version", [3, 4, 5])
 def test_modular_optimizer_rejects_old_full_resume_but_allows_model_only(
     tmp_path: Path,
     format_version: int,

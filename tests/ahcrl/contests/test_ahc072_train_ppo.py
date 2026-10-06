@@ -285,27 +285,6 @@ def test_ppo_modula_config_enables_wandb_and_modula() -> None:
     assert isinstance(args.artifact_dir, Path)
 
 
-def test_separate_history_allocation_requires_modula_and_history() -> None:
-    options = [
-        "--model-architecture",
-        GRID_TOWER_ATTENTION_ARCHITECTURE,
-        "--model-history-length",
-        "8",
-        "--modula-history-separate-allocation",
-    ]
-    assert parse_args(options).modula_history_separate_allocation
-    for invalid in (
-        [*options, "--model-history-length", "0"],
-        [*options, "--optimizer", "adamw"],
-    ):
-        try:
-            parse_args(invalid)
-        except ValueError as error:
-            assert "separate history allocation" in str(error)
-        else:
-            raise AssertionError("invalid separate history allocation was accepted")
-
-
 def test_tower_attention_ppo_config_requires_eager_mode() -> None:
     args = parse_args(["--config", "contests/ahc-072/configs/ppo_transformer.toml"])
     assert args.model_architecture == TOWER_ATTENTION_ARCHITECTURE
@@ -668,7 +647,7 @@ def test_1024_training_configs_keep_rollout_length_and_discount() -> None:
     assert args.max_operations == args.eval_max_operations == 1024
     assert args.rollout_steps == 512
     assert args.gamma == 0.99 and args.gae_lambda == 0.95
-    assert args.model_history_length == 8 and args.modula_history_separate_allocation
+    assert args.model_history_length == 8
 
 
 @pytest.mark.parametrize("gamma", [0.0, -0.1, 1.1, float("nan"), float("inf")])

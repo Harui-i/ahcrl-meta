@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Mapping
-from dataclasses import replace
 from typing import Any, Protocol, runtime_checkable
 
 import torch
@@ -13,7 +12,7 @@ from torch import nn
 
 from ahcrl.nn.modula import ModulaParameterSpec, build_modula_parameter_specs
 
-MODULA_OPTIMIZER_FORMAT_VERSION = 5
+MODULA_OPTIMIZER_FORMAT_VERSION = 6
 _BOUNDED_BETA1 = 0.9
 _BOUNDED_BETA2 = 0.999
 _BOUNDED_EPSILON = 1e-8
@@ -181,7 +180,7 @@ class HybridModularOptimizer:
             if gradient is None or buffer is None:
                 continue
             direction = self._modular_direction(gradient, buffer)
-            dualized = spec.geometry.dualize(direction, target_norm=spec.target_norm)
+            dualized = spec.geometry.dualize(direction)
             parameter.mul_(1.0 - self.lr * self.weight_decay).add_(dualized, alpha=-self.lr)
             if self.project_enabled:
                 parameter.copy_(spec.geometry.project(parameter))
@@ -315,7 +314,7 @@ class HybridModularOptimizer:
                 self.momentum_buffers[spec.name] = buffer
             direction = self._modular_direction(gradient, buffer)
             dualize_started = time.perf_counter()
-            dualized = spec.geometry.dualize(direction, target_norm=spec.target_norm)
+            dualized = spec.geometry.dualize(direction)
             dualize_seconds += time.perf_counter() - dualize_started
             parameter.mul_(1.0 - self.lr * self.weight_decay).add_(dualized, alpha=-self.lr)
             projection_displacement_rms = 0.0
@@ -379,7 +378,7 @@ class HybridModularOptimizer:
             second_hat = second / (1.0 - _BOUNDED_BETA2**bounded_step)
             direction = first_hat / (second_hat.sqrt() + _BOUNDED_EPSILON)
             dualize_started = time.perf_counter()
-            dualized = spec.geometry.dualize(direction, target_norm=spec.target_norm)
+            dualized = spec.geometry.dualize(direction)
             dualize_seconds += time.perf_counter() - dualize_started
             parameter.add_(dualized, alpha=-self.lr)
             before_projection = parameter.clone() if collect_diagnostics else None
@@ -535,12 +534,9 @@ def build_optimizer(
     model: nn.Module,
     master_weights: FP32MasterWeights,
     config: Mapping[str, Any],
-    target_norm_overrides: Mapping[str, float] | None = None,
 ) -> torch.optim.Optimizer | HybridModularOptimizer:
     optimizer_name = str(config["optimizer"])
     if optimizer_name == "adamw":
-        if target_norm_overrides is not None:
-            raise ValueError("target norm overrides require Modula")
         return torch.optim.AdamW(
             master_weights.parameters,
             lr=float(config["lr"]),
@@ -548,30 +544,8 @@ def build_optimizer(
         )
     if optimizer_name != "modula":
         raise ValueError(f"unknown optimizer: {optimizer_name}")
-    specs = build_modula_parameter_specs(model)
-    mass_allocation = config.get("modula_mass_allocation", True)
-    if not isinstance(mass_allocation, bool):
-        raise ValueError("modula_mass_allocation must be a boolean")
-    if not mass_allocation and target_norm_overrides is not None:
-        raise ValueError("target norm overrides require enabled Modula mass allocation")
-    if not mass_allocation:
-        # Keep each layer's geometry and zero-mass freezes, but remove the
-        # graph's relative mass and downstream-sensitivity update scaling.
-        specs = tuple(
-            replace(spec, target_norm=1.0 if spec.target_norm > 0 else 0.0) for spec in specs
-        )
-    if target_norm_overrides is not None:
-        unknown = set(target_norm_overrides) - {spec.name for spec in specs}
-        if unknown:
-            raise ValueError(f"unknown target norm overrides: {sorted(unknown)}")
-        if any(not math.isfinite(value) or value <= 0 for value in target_norm_overrides.values()):
-            raise ValueError("target norm overrides must be finite and positive")
-        specs = tuple(
-            replace(spec, target_norm=target_norm_overrides.get(spec.name, spec.target_norm))
-            for spec in specs
-        )
     return HybridModularOptimizer(
-        specs,
+        build_modula_parameter_specs(model),
         dict(master_weights.named_parameters()),
         lr=float(config["lr"]),
         weight_decay=float(config["weight_decay"]),

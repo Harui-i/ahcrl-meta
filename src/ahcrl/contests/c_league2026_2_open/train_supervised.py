@@ -48,7 +48,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "log_interval_steps": 100,
     "validation_interval_steps": 1_000,
     "optimizer": "modula",
-    "lr": 0.3,
+    "lr": 0.0017157516,
     "weight_decay": 0.0,
     "modula_momentum": 0.95,
     "modula_nesterov": False,

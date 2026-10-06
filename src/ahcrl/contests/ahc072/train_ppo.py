@@ -14,7 +14,6 @@ from torch import nn
 from torch.distributions import Categorical, kl_divergence
 
 from ahcrl.envs import RustVecEnv, cargo_server_command
-from ahcrl.nn.modula import validate_modula_graph
 from ahcrl.training import (
     FixedSeedEvaluation,
     FP32MasterWeights,
@@ -77,15 +76,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_operations": 100_000,
     "device": "auto",
     "compile": True,
-    "lr": 3e-4,
+    "lr": 5.2644446e-07,
     "optimizer": "modula",
-    "weight_decay": 0.01,
+    "weight_decay": 0.0,
     "modula_momentum": 0.95,
     "modula_nesterov": False,
     "modula_diagnostics_interval": 100,
     "modula_initialize": True,
     "modula_project": False,
-    "modula_mass_allocation": True,
     "modula_target_kl": 0.03,
     "gamma": 0.995,
     "gae_lambda": 0.95,
@@ -121,7 +119,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "model_attention_blocks": 2,
     "model_attention_heads": 4,
     "model_history_length": 0,
-    "modula_history_separate_allocation": False,
     "wandb_enabled": False,
     "wandb_project": "ahcrl-meta",
     "wandb_entity": None,
@@ -1533,19 +1530,11 @@ def main() -> None:
         torch.backends.cudnn.benchmark = True
     raw_model = create_model(args, device)
     print(f"model parameters: {sum(p.numel() for p in raw_model.parameters()):,}")
-    if args.optimizer == "modula":
-        print(f"modula input sensitivity: {validate_modula_graph(raw_model.modula_graph()):g}")
     master_weights = FP32MasterWeights(raw_model)
-    target_norm_overrides = (
-        raw_model.modula_graph_without_history().allocate()
-        if args.modula_history_separate_allocation
-        else None
-    )
     optimizer = build_optimizer(
         model=raw_model,
         master_weights=master_weights,
         config=vars(args),
-        target_norm_overrides=target_norm_overrides,
     )
     initialize_parameters(args, raw_model, master_weights, optimizer, device)
     proximal_ewma = (
@@ -2033,10 +2022,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         }
     ):
         raise ValueError("model_history_length requires grid tower attention architecture")
-    if config["modula_history_separate_allocation"] and (
-        config["optimizer"] != "modula" or not config["model_history_length"]
-    ):
-        raise ValueError("separate history allocation requires Modula and action history")
     for key in (
         "model_channels",
         "model_blocks",

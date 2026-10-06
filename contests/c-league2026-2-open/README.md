@@ -35,7 +35,7 @@ git diff --no-index /dev/null contests/ahc-063/tools/src/rl_bridge.rs
 
 `src/ahcrl/contests/c_league2026_2_open/` に、公式simulatorへ接続した
 121-action（120個の投入操作＋終了）環境とModula対応Actor-Criticを実装している。smoke設定は
-`lr = 0.3`、`optimizer = "modula"`、`proximal_ewma = true` である。
+`lr = 0.0010254984`、`optimizer = "modula"`、`proximal_ewma = true` である。
 
 ```bash
 PYTHONPATH=src uv run python3 -m ahcrl.contests.c_league2026_2_open.train_ppo \
@@ -62,7 +62,9 @@ cargo run --release --manifest-path contests/c-league2026-2-open/rl-tools/Cargo.
 教師あり学習の設定は
 [`configs/supervised_train.toml`](configs/supervised_train.toml) にあり、runごとの
 設定・ベストpolicy checkpointは `artifacts/supervised/` に保存される。
-optimizerは `modula` / `adamw` を選択でき、デフォルトはPPOと同じ `modula`・`lr = 0.3`。
+optimizerは `modula` / `adamw` を選択でき、デフォルトは`modula`・`lr = 0.0017157516`（教師あり学習用の換算値）。
+Modulaのmass/sensitivity配分は廃止し、weight_decayの既定値は0。
+[lr移行記録](../../docs/modula_lr_migration.md)に算定方法と換算一覧を記載している。
 W&Bはoptimizer updateをstep軸にし、既定では100 updateごとにtrain指標、1,000 updateごとと
 各epochの終わりにvalidation指標を記録する。間隔はTOMLの
 `log_interval_steps` / `validation_interval_steps` で変更できる。

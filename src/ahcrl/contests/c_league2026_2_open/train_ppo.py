@@ -14,7 +14,6 @@ from torch.distributions import Categorical
 
 from ahcrl.contests.ahc063.train_ppo import ProximalPolicyEWMA, RunningRewardScaler
 from ahcrl.envs import RustVecEnv, cargo_server_command
-from ahcrl.nn.modula import validate_modula_graph
 from ahcrl.training import (
     FP32MasterWeights,
     HybridModularOptimizer,
@@ -56,7 +55,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "device": "cpu",
     "compile": False,
     "amp_bf16": True,
-    "lr": 0.3,
+    "lr": 0.0010254984,
     "optimizer": "modula",
     "weight_decay": 0.0,
     "modula_momentum": 0.95,
@@ -435,8 +434,6 @@ def main() -> None:
             model_channels=args.model_channels,
             model_blocks=args.model_blocks,
         )
-    if args.optimizer == "modula":
-        print(f"modula input sensitivity: {validate_modula_graph(raw_model.modula_graph()):g}")
     master = FP32MasterWeights(raw_model)
     optimizer = build_optimizer(model=raw_model, master_weights=master, config=vars(args))
     if (

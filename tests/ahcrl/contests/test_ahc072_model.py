@@ -10,7 +10,6 @@ from ahcrl.contests.ahc072.encoder import (
     MAX_STACK_HEIGHT,
 )
 from ahcrl.contests.ahc072.model import (
-    CNN_ARCHITECTURE,
     GRID_TOWER_ATTENTION_ARCHITECTURE,
     POOLING_MODES,
     TOWER_ATTENTION_ARCHITECTURE,
@@ -24,121 +23,21 @@ from ahcrl.contests.ahc072.train_ppo import (
     _policy_entropy,
     _source_distribution,
 )
-from ahcrl.nn.modula import (
-    ModularLinear,
-    ModularReadoutLinear,
-    build_modula_parameter_specs,
-    module_to_modula_graph,
-    validate_modula_graph,
-)
-from ahcrl.training.optimizer import FP32MasterWeights, HybridModularOptimizer, build_optimizer
-
-
-def test_history_separate_allocation_preserves_baseline_and_history_targets() -> None:
-    def make_model(history_length: int) -> PPOModel:
-        return PPOModel(
-            architecture=GRID_TOWER_ATTENTION_ARCHITECTURE,
-            channels=8,
-            blocks=1,
-            attention_blocks=1,
-            attention_heads=2,
-            history_length=history_length,
-        )
-
-    baseline = make_model(0)
-    history = make_model(8)
-    baseline_targets = {
-        spec.name: spec.target_norm for spec in build_modula_parameter_specs(baseline)
-    }
-    full_targets = {spec.name: spec.target_norm for spec in build_modula_parameter_specs(history)}
-    overrides = history.modula_graph_without_history().allocate()
-    assert overrides == baseline_targets
-
-    optimizer = build_optimizer(
-        model=history,
-        master_weights=FP32MasterWeights(history),
-        config={
-            "optimizer": "modula",
-            "lr": 0.3,
-            "weight_decay": 1e-6,
-            "modula_momentum": 0.95,
-            "modula_nesterov": False,
-            "modula_project": False,
-            "modula_diagnostics_interval": 100,
-        },
-        target_norm_overrides=overrides,
-    )
-    assert isinstance(optimizer, HybridModularOptimizer)
-    actual_targets = {spec.name: spec.target_norm for spec in optimizer.specs}
-    for name, target in baseline_targets.items():
-        assert actual_targets[name] == target
-    for name, target in full_targets.items():
-        if name.startswith("policy.history_attention."):
-            assert actual_targets[name] == target
-
-
-@pytest.mark.parametrize("architecture", (CNN_ARCHITECTURE, TOWER_ATTENTION_ARCHITECTURE))
-def test_logit_heads_allocate_independently(architecture: str) -> None:
-    model = PPOModel(channels=8, blocks=1, attention_heads=2, architecture=architecture)
-    before = {spec.name: spec.target_norm for spec in build_modula_parameter_specs(model)}
-    # A more sensitive conditional head must not act as a downstream layer of
-    # the source head. Their shared features and the conditional head's own
-    # upstream layers need a smaller step.
-    cast(ModularReadoutLinear, model.policy.head.readout[-1]).sensitivity = 16.0
-    after = {spec.name: spec.target_norm for spec in build_modula_parameter_specs(model)}
-    for name in before:
-        if name.startswith(("policy.source_head.", "value.")):
-            assert after[name] == pytest.approx(before[name])
-        elif not name.startswith("policy.head."):
-            assert after[name] == pytest.approx(before[name] * 2.0 / 3.0)
-
-
-def test_encoder_global_branch_does_not_suppress_cell_branch_updates() -> None:
-    encoder = _BoardEncoder(channels=8, blocks=1)
-    before = module_to_modula_graph(encoder).allocate()
-    cast(ModularLinear, encoder.global_encoder[0]).sensitivity = 2.0
-    after = module_to_modula_graph(encoder).allocate()
-    for name in before:
-        if not name.startswith("global_encoder."):
-            assert after[name] == pytest.approx(before[name])
+from ahcrl.nn.modula import build_modula_parameter_specs
 
 
 @pytest.mark.parametrize("stage", ("tower", "cell", "spatial"))
 @pytest.mark.parametrize("pooling", POOLING_MODES)
 @pytest.mark.parametrize("direct", (False, True))
-def test_encoder_graph_covers_shared_parameters_once(
-    stage: str, pooling: str, direct: bool
-) -> None:
+def test_encoder_specs_cover_shared_parameters_once(stage: str, pooling: str, direct: bool) -> None:
     encoder = _BoardEncoder(
         channels=8, blocks=1, pooling=pooling, top_passthrough=direct, bottom_passthrough=direct
     )
     encoder.retain_feature_stage(stage)
-    graph = module_to_modula_graph(encoder, "encoder")
-    # allocate() rejects duplicate atoms, including repeated color embeddings
-    # used for the sequence, top lookup, and bottom lookup.
-    allocations = graph.allocate()
-    expected = {f"encoder.{name}" for name, _ in encoder.named_parameters()}
-    assert set(allocations) == expected
-    assert all(value > 0 for value in allocations.values())
+    expected = {name for name, parameter in encoder.named_parameters() if parameter.requires_grad}
     specs = build_modula_parameter_specs(encoder)
+    assert {spec.name for spec in specs} == expected
     assert len(specs) == len(expected)
-    assert validate_modula_graph(graph) > 0
-
-
-def test_direct_color_lookups_share_embedding_mass_and_reduce_upstream_step() -> None:
-    encoder = _BoardEncoder(channels=8, blocks=1, top_passthrough=False)
-    encoder.retain_feature_stage("tower")
-    before = module_to_modula_graph(encoder)
-    encoder.top_passthrough = True
-    after = module_to_modula_graph(encoder)
-    assert after.mass == before.mass
-    before_allocations = before.allocate()
-    after_allocations = after.allocate()
-    for name in ("slime_embedding.weight", "level_embedding.weight"):
-        assert after_allocations[name] == pytest.approx(before_allocations[name] * 2.0 / 3.0)
-    for name in before_allocations:
-        if name.startswith("stack_sequence."):
-            assert after_allocations[name] == pytest.approx(before_allocations[name])
 
 
 def test_ahc072_model_outputs_policy_and_value() -> None:
@@ -236,7 +135,6 @@ def test_tower_attention_forward_backward_and_empty_board() -> None:
         attention_blocks=1,
         attention_heads=2,
     )
-    assert validate_modula_graph(model.modula_graph()) > 0
     assert len(build_modula_parameter_specs(model)) == len(list(model.named_parameters()))
 
     floor = torch.zeros(2, 20, 20, dtype=torch.uint8)
@@ -283,7 +181,6 @@ def test_grid_tower_attention_tokenizes_every_board_cell(board_size: int) -> Non
         attention_blocks=1,
         attention_heads=2,
     )
-    assert validate_modula_graph(model.modula_graph()) > 0
     floor = torch.zeros(1, 20, 20, dtype=torch.uint8)
     floor[:, :board_size, :board_size] = 1
     nests = torch.zeros_like(floor)

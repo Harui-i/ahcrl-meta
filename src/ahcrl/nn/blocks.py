@@ -6,13 +6,9 @@ from torch import nn
 
 from ahcrl.nn.modula import (
     DEFAULT_LAYER_SCALE_RADIUS,
-    ModulaGraphNode,
     ModularDepthwiseConv2d,
     ModularLinear,
-    ModularSequential,
     mark_bounded_diagonal_parameter,
-    modula_parameter_node,
-    module_to_modula_graph,
 )
 
 __all__ = ["ConvNeXtBlock"]
@@ -51,7 +47,7 @@ class ConvNeXtBlock(nn.Module):
         )
         self.norm = nn.LayerNorm(channels)
         hidden_channels = channels * expansion
-        self.pointwise = ModularSequential(
+        self.pointwise = nn.Sequential(
             ModularLinear(channels, hidden_channels),
             nn.GELU(),
             ModularLinear(hidden_channels, channels),
@@ -63,36 +59,6 @@ class ConvNeXtBlock(nn.Module):
             "layer_scale",
             radius=DEFAULT_LAYER_SCALE_RADIUS,
             center=0.0,
-        )
-
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        def child(name: str, module: nn.Module) -> ModulaGraphNode:
-            path = f"{prefix}.{name}" if prefix else name
-            return module_to_modula_graph(module, path)
-
-        branch_children: tuple[ModulaGraphNode, ...] = (
-            child("depthwise", self.depthwise),
-            child("norm", self.norm),
-            child("pointwise", self.pointwise),
-            modula_parameter_node(self, "layer_scale", prefix),
-        )
-        if self.residual_branch_scale != 1.0:
-            branch_children += (
-                ModulaGraphNode("bond", own_sensitivity=self.residual_branch_scale),
-            )
-        branch = ModulaGraphNode(
-            "sequence",
-            branch_children,
-        )
-        children = (branch,)
-        if self.residual_branch_scale != 1.0:
-            children = (
-                ModulaGraphNode("bond", own_sensitivity=1.0 - self.residual_branch_scale),
-                branch,
-            )
-        return ModulaGraphNode(
-            "residual",
-            children,
         )
 
     def forward(

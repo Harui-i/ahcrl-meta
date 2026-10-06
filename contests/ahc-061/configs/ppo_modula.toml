@@ -1,6 +1,6 @@
 [training]
 optimizer = "modula"
-weight_decay = 0.000001
+weight_decay = 0.0
 modula_momentum = 0.95
 modula_nesterov = false
 modula_diagnostics_interval = 100
@@ -19,8 +19,8 @@ artifact_dir = "contests/ahc-061/artifacts/ppo_modula"
 checkpoint_interval_updates = 40
 
 [ppo]
-# modula公式例では0.1. 自然ノルム1の方向にどれだけのサイズで更新するかの値で、大き目にする
-lr = 0.3
+# mass/sensitivity廃止前の全体更新RMSに合わせたlr。docs/modula_lr_migration.mdを参照。
+lr = 0.00088296365
 gamma = 0.99
 gae_lambda = 0.95
 clip = 0.2

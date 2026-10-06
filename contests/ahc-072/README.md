@@ -29,17 +29,11 @@
 方策は合法な出発点を先に選ぶ。その位置と相対座標で条件付けたCNNから、
 移動先マスごとに残す匹数のスコアを出し、合法な組を選ぶ。
 
-Modula graph は共有Encoderの後で source head と条件付き action head に
-並列分岐する。Encoderも、地形・巣・塔の特徴を結合して cell encoder に通す枝と、
-残数を global encoder に通す枝を並列にし、加算してから空間処理へ進む。
-塔の色・高さembeddingは一度だけ質量を計上し、系列処理と上下端の直接参照へ分岐する。
-塔attention方策では、Encoder後の既存マス特徴を残す経路とtoken処理経路も宣言する。
-
-感度は既存の加算式で結合・分岐を保守的に扱う更新配分用の値であり、
-pooling・正規化・観測の前処理まで含む厳密なLipschitz保証ではない。
-共有する色・高さembeddingからの直接参照経路は、高さembeddingの寄与も含めた
-保守的な宣言になる。graph修正により各層の更新配分は旧版から変わる。
-既存checkpointを読み込む場合も、以後の更新には新しい配分を使う。
+Modulaは層ごとのgeometryを使い、mass/sensitivityの配分や接続graphは計算しない。
+共有embeddingは一度だけ分類する。既存checkpointのモデル重みは初期値として読み込めるが、
+旧Modula optimizer stateの完全resumeには対応しない。
+既存configのlrは全体更新RMSに合わせて換算済み。
+算定方法と換算値は[lr移行記録](../../docs/modula_lr_migration.md)を参照。
 
 ## 1024手の学習と継続
 
@@ -166,7 +160,7 @@ suffixは選択した出発点について最大8個だけEncodeし、着地点k
 条件付きlogit数は従来の144個のまま。
 
 actor/criticの塔系列channelsを盤面channelsに揃える。actorは盤面表現と
-反転suffixで色・段embeddingと系列CNNを共有し、Modula graphでも一度だけ
+反転suffixで色・段embeddingと系列CNNを共有し、optimizerでも一度だけ
 計上する。上端/下端の直接参照は使わず、新actorのセルtokenからも
 上端色とその巣への直接embeddingを除く。巣と色の関係は系列・盤面特徴から学習する。
 既存v4〜v6の形状と設定は維持する。v7は既存方策checkpointと互換ではない。
@@ -192,19 +186,19 @@ aux・source head・着地点key・queryの出発点特徴は同じfinal_cellを
 `ppo_bc_suffix_dot_local_fusion_4096.toml`。データ・split・学習条件はv7と揃え、
 新規初期化で実行する。v7/v8はarchitectureを分けてcheckpointの取り違えを防ぐ。
 
-### Modulaの更新配分を無効にする比較
+### Modulaの配分廃止と既存比較設定
 
-`[training] modula_mass_allocation = false` は各パラメータの更新係数を1にし、
-mass比率と後段sensitivityによるスケーリングを無効にする。層ごとのgeometry・
-初期化・勾配変換・momentumは維持する。zero-massによる凍結は維持し、graphは
-パラメータ分類・検査に使う。graph由来のtarget norm overridesとの併用は拒否する。
+全Modula設定でmass/sensitivity配分を廃止した。geometry・初期化・勾配変換・momentumは
+維持し、`modula_mass_allocation`と`modula_history_separate_allocation`は削除した。
 
-`supervised_bc_suffix_dot_local_fusion_no_mass_4096.toml` はv8と同じデータ・split・
-aux・BF16・accumulation 4・10000更新で、新規初期化から比較する。
-配分を外すと更新スケールが変わるため、LRは0.5から0.005に変更する。
-従来のaux headの実効係数0.5 × 0.01351 ≈ 0.00676に近い大きさに設定している。
-PPO継続用の `ppo_bc_suffix_dot_local_fusion_no_mass_4096.toml` も同じ配分設定を使い、
-`modula_history_separate_allocation` は無効にする。
+`supervised_bc_suffix_dot_local_fusion_no_mass_4096.toml`と
+`ppo_bc_suffix_dot_local_fusion_no_mass_4096.toml`は、配分なしで調整済みのlr=0.005を維持する。
+ファイル名の`no_mass`は既存比較の識別用として残す。他の設定のlrはモデル構成ごとに
+旧更新RMSへ合わせて換算し、全config/defaultのweight_decayを0にした。
+
+Gumbelの新規開始時はconfigの`lr`または`--lr`を必ず指定する。
+初期checkpointからlr・weight_decayは引き継がない。`gumbel_train.toml`には
+現在の`ppo_modula.toml`相当のlr=0.00019193213を設定している。
 
 ## PPO教師によるBC比較とcritic warmup
 
@@ -220,7 +214,8 @@ heads=4、評価seed 0〜99、温度1、上限4096手に揃えている。
 | A1 | 64 | 2 | 4 | `supervised_bc_a1_4096.toml` / `ppo_bc_a1_4096.toml` |
 
 BCはbatch=1024、最大10,000更新（epochs=5も上限）、1,000更新ごとに検証・環境評価する。
-Modula lr=0.5、aux5タスク・係数1.0を共通にする。
+旧設定ではModula lr=0.5、aux5タスク・係数1.0を共通にしていた。
+現在のlrは構成ごとに換算済み（[lr移行記録](../../docs/modula_lr_migration.md)）。
 
 W1/W2/C1/A1は `gradient_accumulation_steps=4` により、実効batch=1024を
 256例ずつ処理してから1回更新する。`batch_size` は実効batchであり、

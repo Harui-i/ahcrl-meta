@@ -228,7 +228,6 @@ def ppo_checkpoint(tmp_path: Path) -> Path:
         max_operations=2,
         optimizer="adamw",
         gamma=0.99,
-        modula_history_separate_allocation=False,
     )
     path = tmp_path / "ppo.pt"
     torch.save(
@@ -254,7 +253,7 @@ def ppo_checkpoint(tmp_path: Path) -> Path:
 
 
 def test_ppo_config_is_inherited_and_model_overrides_are_rejected(ppo_checkpoint: Path):
-    args = parse_args(["--init-checkpoint", str(ppo_checkpoint)])
+    args = parse_args(["--init-checkpoint", str(ppo_checkpoint), "--lr", "0.001"])
     assert args.num_simulations == 16
     assert args.max_num_considered_actions == 8
     assert args.replay_rounds == 10
@@ -263,11 +262,17 @@ def test_ppo_config_is_inherited_and_model_overrides_are_rejected(ppo_checkpoint
     assert not args.modula_initialize
     assert frozen_reward_std(torch.load(ppo_checkpoint, weights_only=False)) == 2.0
     with pytest.raises(ValueError, match="model configuration"):
-        parse_args(["--init-checkpoint", str(ppo_checkpoint), "--model-channels", "16"])
+        parse_args(
+            ["--init-checkpoint", str(ppo_checkpoint), "--lr", "0.001", "--model-channels", "16"]
+        )
     with pytest.raises(ValueError, match="seed configuration"):
-        parse_args(["--init-checkpoint", str(ppo_checkpoint), "--seed-start", "10"])
+        parse_args(
+            ["--init-checkpoint", str(ppo_checkpoint), "--lr", "0.001", "--seed-start", "10"]
+        )
     with pytest.raises(ValueError, match="simulation budget"):
-        parse_args(["--init-checkpoint", str(ppo_checkpoint), "--num-simulations", "4"])
+        parse_args(
+            ["--init-checkpoint", str(ppo_checkpoint), "--lr", "0.001", "--num-simulations", "4"]
+        )
 
 
 @pytest.mark.parametrize("max_operations", [1, 4])
@@ -426,6 +431,8 @@ def test_two_collection_learning_rounds_and_resume(
     ppo_checkpoint: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ):
     argv = [
+        "--lr",
+        "0.001",
         "--init-checkpoint",
         str(ppo_checkpoint),
         "--total-rounds",
@@ -494,3 +501,26 @@ def test_two_collection_learning_rounds_and_resume(
         torch.load(run_dir / "checkpoint_latest.pt", weights_only=False)["progress"]
         == payload["progress"]
     )
+
+
+def test_gumbel_initialization_requires_explicit_lr_and_ignores_checkpoint_decay(
+    ppo_checkpoint: Path,
+):
+    payload = torch.load(ppo_checkpoint, weights_only=False)
+    payload["config"].update(lr=0.3, weight_decay=0.1)
+    torch.save(payload, ppo_checkpoint)
+    with pytest.raises(ValueError, match="explicit lr"):
+        parse_args(["--init-checkpoint", str(ppo_checkpoint)])
+    args = parse_args(["--init-checkpoint", str(ppo_checkpoint), "--lr", "0.001"])
+    assert args.lr == 0.001
+    assert args.weight_decay == 0
+    configured = parse_args(
+        [
+            "--init-checkpoint",
+            str(ppo_checkpoint),
+            "--config",
+            "contests/ahc-072/configs/gumbel_train.toml",
+        ]
+    )
+    assert configured.lr == 0.00019193213
+    assert configured.weight_decay == 0
