@@ -126,8 +126,13 @@ class _BoardEncoder(nn.Module):
         features = self.stack_sequence(features, valid)
         masked = features * valid.unsqueeze(-1).to(features.dtype)
         total = masked.sum(dim=1)
-        maximum = features.masked_fill(~valid.unsqueeze(-1), torch.finfo(features.dtype).min).amax(
-            dim=1
+        # FP32 also keeps Inductor's amax backward tie comparisons consistent
+        # with the reduction. See docs/torch_compile_max_pooling.md.
+        maximum = (
+            features.float()
+            .masked_fill(~valid.unsqueeze(-1), torch.finfo(torch.float32).min)
+            .amax(dim=1)
+            .to(features.dtype)
         )
         maximum = torch.where(valid.any(dim=1, keepdim=True), maximum, 0.0)
         pooled = {
@@ -1032,7 +1037,17 @@ class _Critic(nn.Module):
         average = (flat * valid_flat[:, None]).sum(-1) / valid_flat.sum(-1, keepdim=True).clamp_min(
             1
         )
-        maximum = flat.masked_fill(valid_flat[:, None] <= 0, torch.finfo(flat.dtype).min).amax(-1)
+        # Keep the max reduction and its backward comparisons in FP32. Inductor
+        # can fuse the preceding BF16 operations into this reduction; comparing
+        # their unrounded values with a rounded BF16 maximum can lose every
+        # maximizer, divide by zero in the tie-count backward, and produce NaNs.
+        # See docs/torch_compile_max_pooling.md; do not move .float() after amax.
+        maximum = (
+            flat.float()
+            .masked_fill(valid_flat[:, None] <= 0, torch.finfo(torch.float32).min)
+            .amax(-1)
+            .to(flat.dtype)
+        )
         global_counts = heights.sum(dim=(1, 2), keepdim=False).to(spatial.dtype).unsqueeze(-1)
         global_counts = global_counts / BOARD_AREA
         return self.head(torch.cat((average, maximum, global_counts), dim=-1)).squeeze(-1)

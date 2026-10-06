@@ -13,6 +13,12 @@ AHCをRLで優勝しよう。　お前次第だ。
 
 format/lint/typecheck/testなどをしてください。詳細はMakefile
 
+## torch.compile と低精度の max pooling
+
+BF16/FP16 の `amax` を学習経路に入れる場合は、[備忘録](docs/torch_compile_max_pooling.md)を参照する。
+Inductorの融合・丸め省略で最大値とbackwardの一致判定が食い違い、勾配がNaNになることがある。
+max集約はFP32で行い、必要なら結果を元のdtypeへ戻す。forwardだけでなくcompiled backwardも検証する。
+
 ## pueueの環境変数
 
 - 通常の `pueue` は `~/.local/bin/pueue` の保護ラッパーを使う。実装は `scripts/pueue_safe.py`。

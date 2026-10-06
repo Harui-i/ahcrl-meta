@@ -117,6 +117,11 @@ class ValueNetwork(_FeatureNetwork):
     ) -> None:
         super().__init__(in_channels=in_channels, channels=channels, blocks=blocks)
         self.avg_pool = nn.AdaptiveAvgPool2d(1)
+        # Keep the index-based max-pool backward. Replacing this with BF16
+        # amax can make Inductor compare a rounded max with unrounded fused
+        # inputs, lose all ties, and divide by zero in backward.
+        # See docs/torch_compile_max_pooling.md; amax also splits tie gradients
+        # whereas AdaptiveMaxPool2d sends them to the saved winning index.
         self.max_pool = nn.AdaptiveMaxPool2d(1)
         stats_channels = in_channels * 2
         pooled_channels = channels * 2

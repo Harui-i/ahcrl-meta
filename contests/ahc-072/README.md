@@ -36,6 +36,7 @@ source biasと候補MLPの補正を加える。候補MLPには次を渡す。
 BFSは四近傍の床グラフ上で計算し、床・巣をキーにCPU側でキャッシュする。
 塔の変化では再計算しない。GPUとの床・巣の転送は必要。
 PyTorch custom operatorとfake実装により`torch.compile`でも利用できる。
+BF16のmax集約をFP32で計算する理由は[備忘録](../../docs/torch_compile_max_pooling.md)を参照。
 提出用TorchScriptのC++にも同じBFS演算を登録する。
 
 ## BCとPPO継続

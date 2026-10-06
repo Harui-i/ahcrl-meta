@@ -1,5 +1,6 @@
 from typing import Any, cast
 
+import pytest
 import torch
 
 from ahcrl.contests.ahc072.encoder import (
@@ -11,6 +12,7 @@ from ahcrl.contests.ahc072.encoder import (
 from ahcrl.contests.ahc072.model import (
     ARCHITECTURE,
     PPOModel,
+    _Critic,
     _GridCellTokenEmbedding,
 )
 from ahcrl.contests.ahc072.train_ppo import (
@@ -20,6 +22,38 @@ from ahcrl.contests.ahc072.train_ppo import (
     _source_distribution,
 )
 from ahcrl.nn.modula import build_modula_parameter_specs
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA Inductor required")
+def test_compiled_bf16_critic_has_finite_gradients(monkeypatch: pytest.MonkeyPatch) -> None:
+    from jaxtyping import config
+
+    # The test import hook adds Python runtime checks that Dynamo cannot trace.
+    monkeypatch.setattr(config, "jaxtyping_disable", True)
+    torch.manual_seed(72)
+    model = _Critic(channels=64, spatial_blocks=2).to(device="cuda", dtype=torch.bfloat16)
+    compiled = torch.compile(model, options={"triton.cudagraphs": False}, fullgraph=True)
+    floor = torch.ones(4, 20, 20, dtype=torch.uint8, device="cuda")
+    nests = torch.zeros_like(floor)
+    nests[:, 5, 6] = 2
+    stacks = torch.zeros(4, 8, 20, 20, dtype=torch.uint8, device="cuda")
+    stacks[:, :3, 5, 5] = torch.tensor([1, 2, 3], device="cuda", dtype=torch.uint8)
+    mask = torch.zeros(4, ACTION_COUNT, dtype=torch.uint8, device="cuda")
+    for walls in (False, True):
+        if walls:
+            floor[:, 12:] = 0
+            stacks[1] = 0
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+            expected = model(floor, nests, stacks, mask)
+        model.zero_grad(set_to_none=True)
+        torch.compiler.cudagraph_mark_step_begin()
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            actual = compiled(floor, nests, stacks, mask)
+        torch.testing.assert_close(actual, expected, atol=0.005, rtol=0.05)
+        actual.float().square().mean().backward()
+        gradients = [p.grad for p in model.parameters() if p.grad is not None]
+        assert gradients
+        assert all(torch.isfinite(gradient).all() for gradient in gradients)
 
 
 def test_ahc072_model_outputs_policy_and_value() -> None:
