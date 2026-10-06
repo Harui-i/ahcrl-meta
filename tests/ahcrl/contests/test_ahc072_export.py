@@ -8,8 +8,7 @@ import torch
 
 from ahcrl.contests.ahc072.encoder import ACTION_COUNT
 from ahcrl.contests.ahc072.model import (
-    CNN_ARCHITECTURE,
-    GRID_TOWER_ATTENTION_ARCHITECTURE,
+    ARCHITECTURE,
     PPOModel,
     compact_action_mask,
 )
@@ -29,7 +28,7 @@ def _exporter() -> ModuleType:
 
 @pytest.mark.parametrize(
     ("architecture", "history_length"),
-    [(CNN_ARCHITECTURE, 0), (GRID_TOWER_ATTENTION_ARCHITECTURE, 8)],
+    [(ARCHITECTURE, 0), (ARCHITECTURE, 8)],
 )
 def test_export_matches_actor_on_changing_board_and_history(
     tmp_path: Path, architecture: str, history_length: int
@@ -98,6 +97,8 @@ def test_cpp_sampling_settings_and_embedding() -> None:
     assert "TEMPERATURE=0.5" in source
     assert "HISTORY=8, MAX_OPERATIONS=4096" in source
     assert "mt19937 rng(42u)" in source
+    assert "TORCH_LIBRARY(ahcrl, m)" in source
+    assert "ahc072_bfs_distances(Tensor floor, Tensor nests) -> Tensor" in source
     assert "@MODEL@" not in source
     assert exporter.c_string_chunks('"?') == '    "\\"\\?"'
 
@@ -147,7 +148,7 @@ def test_q4_graph_restores_actor_weights_and_both_methods() -> None:
 
     exporter = _exporter()
     model = PPOModel(
-        architecture=GRID_TOWER_ATTENTION_ARCHITECTURE,
+        architecture=ARCHITECTURE,
         channels=16,
         blocks=1,
         attention_blocks=1,

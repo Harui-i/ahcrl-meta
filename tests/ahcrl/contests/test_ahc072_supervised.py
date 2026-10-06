@@ -12,8 +12,7 @@ import torch
 
 from ahcrl.contests.ahc072.encoder import ACTION_COUNT, ACTIONS_PER_SOURCE
 from ahcrl.contests.ahc072.model import (
-    GRID_TOWER_ATTENTION_ARCHITECTURE,
-    TOWER_ATTENTION_ARCHITECTURE,
+    ARCHITECTURE,
     PPOModel,
 )
 from ahcrl.contests.ahc072.train_supervised import (
@@ -194,86 +193,11 @@ def test_supervised_config() -> None:
     assert args.auxiliary_loss_weight == 1.0
 
 
-def test_tower_attention_supervised_config_and_checkpoint(tmp_path: Path) -> None:
-    args = parse_args(["--config", "contests/ahc-072/configs/supervised_transformer.toml"])
-    assert args.model_architecture == TOWER_ATTENTION_ARCHITECTURE
-    assert args.optimizer == "modula"
-    model = PolicyNetwork(
-        8,
-        1,
-        architecture=TOWER_ATTENTION_ARCHITECTURE,
-        attention_blocks=1,
-        attention_heads=2,
-    )
-    checkpoint = tmp_path / "policy_best.pt"
-    torch.save(
-        {
-            "format": "ahc072_supervised_policy_v3",
-            "model_architecture": TOWER_ATTENTION_ARCHITECTURE,
-            "model_channels": 8,
-            "model_blocks": 1,
-            "model_attention_blocks": 1,
-            "model_attention_heads": 2,
-            "policy": {
-                key: value
-                for key, value in model.policy.state_dict().items()
-                if not key.startswith("auxiliary_heads.")
-            },
-        },
-        checkpoint,
-    )
-    ppo = PPOModel(
-        architecture=TOWER_ATTENTION_ARCHITECTURE,
-        channels=8,
-        spatial_blocks=1,
-        attention_blocks=1,
-        attention_heads=2,
-    )
-    load_policy_checkpoint(
-        checkpoint,
-        model=ppo,
-        device=torch.device("cpu"),
-        model_channels=8,
-        model_blocks=1,
-        model_architecture=TOWER_ATTENTION_ARCHITECTURE,
-        model_attention_blocks=1,
-        model_attention_heads=2,
-    )
-    for name, value in model.policy.state_dict().items():
-        if name.startswith("auxiliary_heads."):
-            continue
-        assert torch.equal(ppo.policy.state_dict()[name], value)
-    with pytest.raises(ValueError, match="attention shape"):
-        load_policy_checkpoint(
-            checkpoint,
-            model=ppo,
-            device=torch.device("cpu"),
-            model_channels=8,
-            model_blocks=1,
-            model_architecture=TOWER_ATTENTION_ARCHITECTURE,
-            model_attention_blocks=2,
-            model_attention_heads=2,
-        )
-
-
-def test_grid_tower_attention_supervised_config() -> None:
-    args = parse_args(["--config", "contests/ahc-072/configs/supervised_grid_attention.toml"])
-    assert args.model_architecture == GRID_TOWER_ATTENTION_ARCHITECTURE
-    model = PolicyNetwork(
-        8,
-        1,
-        architecture=args.model_architecture,
-        attention_blocks=1,
-        attention_heads=2,
-    )
-    assert model.policy.all_cells
-
-
 def test_grid_tower_attention_history_supervised_config() -> None:
     args = parse_args(
         [
             "--model-architecture",
-            GRID_TOWER_ATTENTION_ARCHITECTURE,
+            ARCHITECTURE,
             "--model-history-length",
             "8",
         ]
@@ -283,7 +207,7 @@ def test_grid_tower_attention_history_supervised_config() -> None:
 
 def test_history_checkpoint_restores_policy_and_auxiliary_heads(tmp_path: Path) -> None:
     kwargs = {
-        "architecture": GRID_TOWER_ATTENTION_ARCHITECTURE,
+        "architecture": ARCHITECTURE,
         "attention_blocks": 1,
         "attention_heads": 2,
         "history_length": 8,
@@ -293,7 +217,7 @@ def test_history_checkpoint_restores_policy_and_auxiliary_heads(tmp_path: Path) 
     torch.save(
         {
             "format": "ahc072_supervised_policy_v3",
-            "model_architecture": GRID_TOWER_ATTENTION_ARCHITECTURE,
+            "model_architecture": ARCHITECTURE,
             "model_channels": 8,
             "model_blocks": 1,
             "model_attention_blocks": 1,
@@ -315,7 +239,7 @@ def test_history_checkpoint_restores_policy_and_auxiliary_heads(tmp_path: Path) 
         device=torch.device("cpu"),
         model_channels=8,
         model_blocks=1,
-        model_architecture=GRID_TOWER_ATTENTION_ARCHITECTURE,
+        model_architecture=ARCHITECTURE,
         model_attention_blocks=1,
         model_attention_heads=2,
         model_history_length=8,
@@ -330,17 +254,17 @@ def test_supervised_step_limit_config() -> None:
     assert args.max_steps == 5000
 
 
-def test_short_tower_attention_supervised_training(tmp_path: Path, monkeypatch) -> None:
+def test_short_v15_modula_supervised_training(tmp_path: Path, monkeypatch) -> None:
     dataset_path = tmp_path / "teacher.bin"
     _write_dataset(dataset_path)
-    config_path = tmp_path / "supervised_transformer.toml"
+    config_path = tmp_path / "supervised_v15_modula.toml"
     config_path.write_text(
         "[training]\n"
         f'dataset = "{dataset_path}"\n'
         f'artifact_dir = "{tmp_path / "runs"}"\n'
         'epochs = 1\nbatch_size = 1\noptimizer = "modula"\nlr = 0.1\n'
         "[model]\n"
-        f'architecture = "{TOWER_ATTENTION_ARCHITECTURE}"\n'
+        f'architecture = "{ARCHITECTURE}"\n'
         "channels = 8\nblocks = 1\nattention_blocks = 1\nattention_heads = 2\n"
         "[evaluation]\nenabled = false\n"
         "[wandb]\nenabled = false\n"
@@ -350,34 +274,17 @@ def test_short_tower_attention_supervised_training(tmp_path: Path, monkeypatch) 
     assert len(list((tmp_path / "runs").glob("*/checkpoints/policy_best.pt"))) == 1
 
 
-@pytest.mark.parametrize(
-    "architecture",
-    [
-        GRID_TOWER_ATTENTION_ARCHITECTURE,
-        "cell_stack_sequence_v7_suffix_dot",
-        "cell_stack_sequence_v8_suffix_dot_local_fusion",
-        "cell_stack_sequence_v9_suffix_goal_relative",
-        "cell_stack_sequence_v10_suffix_goal_bfs",
-        "cell_stack_sequence_v11_candidate_motion",
-        "cell_stack_sequence_v12_candidate_motion_nest",
-        "cell_stack_sequence_v13_candidate_motion_distance",
-        "cell_stack_sequence_v14_candidate_motion_distance_nest",
-        "cell_stack_sequence_v15_candidate_motion_distance_returns",
-    ],
-)
-def test_short_grid_tower_attention_supervised_training(
-    tmp_path: Path, monkeypatch, architecture: str
-) -> None:
+def test_short_v15_adamw_supervised_training(tmp_path: Path, monkeypatch) -> None:
     dataset_path = tmp_path / "teacher.bin"
     _write_dataset(dataset_path)
-    config_path = tmp_path / "supervised_grid_attention.toml"
+    config_path = tmp_path / "supervised_v15_adamw.toml"
     config_path.write_text(
         "[training]\n"
         f'dataset = "{dataset_path}"\n'
         f'artifact_dir = "{tmp_path / "runs"}"\n'
         'epochs = 1\nbatch_size = 1\noptimizer = "adamw"\nlr = 0.001\n'
         "[model]\n"
-        f'architecture = "{architecture}"\n'
+        f'architecture = "{ARCHITECTURE}"\n'
         "channels = 8\nblocks = 1\nattention_blocks = 1\nattention_heads = 2\n"
         "[evaluation]\nenabled = false\n"
         "[wandb]\nenabled = false\n"
@@ -403,17 +310,6 @@ def test_short_supervised_training_saves_policy(tmp_path: Path, monkeypatch) -> 
     monkeypatch.setattr(sys, "argv", ["train_supervised", "--config", str(config_path)])
     supervised_main()
     assert len(list((tmp_path / "runs").glob("*/checkpoints/policy_best.pt"))) == 1
-
-
-def test_history_1024_config_and_default_evaluation_limit() -> None:
-    args = parse_args(
-        ["--config", "contests/ahc-072/configs/supervised_grid_attention_history_1024.toml"]
-    )
-    assert args.eval_max_operations == 1024
-    assert args.model_history_length == 8
-    assert args.max_steps == 10000
-    assert args.auxiliary_tasks == ["terrain", "height", "top", "bottom", "color_count"]
-    assert parse_args([]).eval_max_operations == 1024
 
 
 def test_grouped_split_reuse_and_eval_exclusion(tmp_path: Path) -> None:
@@ -512,44 +408,6 @@ def test_loss_best_and_score_best_are_selected_independently(tmp_path: Path, mon
     assert len(list((run / "checkpoints").glob("policy_step_*.pt"))) == 3
 
 
-@pytest.mark.parametrize(
-    "label,channels,blocks,attention",
-    [
-        ("b0", 64, 2, 2),
-        ("w1", 96, 2, 2),
-        ("w2", 128, 2, 2),
-        ("c1", 64, 4, 2),
-        ("a1", 64, 2, 4),
-    ],
-)
-def test_bc_and_ppo_experiment_configs_match(label, channels, blocks, attention) -> None:
-    from ahcrl.contests.ahc072.train_ppo import parse_args as ppo_args
-
-    bc = parse_args(["--config", f"contests/ahc-072/configs/supervised_bc_{label}_4096.toml"])
-    ppo = ppo_args(
-        [
-            "--config",
-            f"contests/ahc-072/configs/ppo_bc_{label}_4096.toml",
-            "--init-checkpoint",
-            "policy_best_score.pt",
-        ]
-    )
-    for args in (bc, ppo):
-        assert (args.model_channels, args.model_blocks, args.model_attention_blocks) == (
-            channels,
-            blocks,
-            attention,
-        )
-        assert args.model_attention_heads == 4 and args.model_history_length == 8
-        assert args.eval_max_operations == 4096 and args.eval_temperature == 1.0
-        assert args.eval_seed_num == 100 and args.eval_seed_start == 0
-    assert bc.batch_size == 1024 and bc.max_steps == 10000
-    assert bc.gradient_accumulation_steps == (1 if label == "b0" else 4)
-    assert bc.precision == ("fp32" if label == "b0" else "bf16")
-    assert bc.split_seed == bc.data_seed == 0 and bc.exclude_eval_seeds
-    assert ppo.critic_warmup_updates == 8 and ppo.total_steps == 50_000_000
-
-
 def test_eval_disabled_does_not_save_score_best(tmp_path: Path, monkeypatch) -> None:
     path = tmp_path / "teacher.bin"
     _write_dataset(path)
@@ -597,7 +455,7 @@ def test_initialization_seed_does_not_change_split_or_data_order(
     current = 0
 
     def capture_loss(model, batch, device, auxiliary_loss_weight):
-        parameter = next(model.parameters())
+        parameter = model.policy.encoder.slime_embedding.weight
         if model.training:
             if not orders[current]:
                 initial_weights.append(parameter.detach().clone())
@@ -691,7 +549,7 @@ def test_bf16_accumulation_keeps_fp32_gradients(tmp_path: Path) -> None:
         model = PolicyNetwork(
             8,
             1,
-            architecture=GRID_TOWER_ATTENTION_ARCHITECTURE,
+            architecture=ARCHITECTURE,
             attention_blocks=1,
             attention_heads=2,
         )
@@ -754,24 +612,7 @@ def test_accumulated_training_counts_optimizer_updates(tmp_path: Path, monkeypat
 
 
 @pytest.mark.parametrize(
-    "architecture,config_label",
-    [
-        ("cell_stack_sequence_v7_suffix_dot", "suffix_dot"),
-        ("cell_stack_sequence_v8_suffix_dot_local_fusion", "suffix_dot_local_fusion"),
-        ("cell_stack_sequence_v9_suffix_goal_relative", "suffix_goal_relative"),
-        ("cell_stack_sequence_v10_suffix_goal_bfs", "suffix_goal_bfs"),
-        ("cell_stack_sequence_v11_candidate_motion", "candidate_motion"),
-        ("cell_stack_sequence_v12_candidate_motion_nest", "candidate_motion_nest"),
-        ("cell_stack_sequence_v13_candidate_motion_distance", "candidate_motion_distance"),
-        (
-            "cell_stack_sequence_v14_candidate_motion_distance_nest",
-            "candidate_motion_distance_nest",
-        ),
-        (
-            "cell_stack_sequence_v15_candidate_motion_distance_returns",
-            "candidate_motion_distance_returns",
-        ),
-    ],
+    "architecture,config_label", [(ARCHITECTURE, "candidate_motion_distance_returns")]
 )
 def test_suffix_bc_checkpoint_loads_into_ppo(
     tmp_path: Path, architecture: str, config_label: str

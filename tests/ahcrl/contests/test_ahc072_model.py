@@ -1,6 +1,5 @@
 from typing import Any, cast
 
-import pytest
 import torch
 
 from ahcrl.contests.ahc072.encoder import (
@@ -10,11 +9,8 @@ from ahcrl.contests.ahc072.encoder import (
     MAX_STACK_HEIGHT,
 )
 from ahcrl.contests.ahc072.model import (
-    GRID_TOWER_ATTENTION_ARCHITECTURE,
-    POOLING_MODES,
-    TOWER_ATTENTION_ARCHITECTURE,
+    ARCHITECTURE,
     PPOModel,
-    _BoardEncoder,
     _GridCellTokenEmbedding,
 )
 from ahcrl.contests.ahc072.train_ppo import (
@@ -24,20 +20,6 @@ from ahcrl.contests.ahc072.train_ppo import (
     _source_distribution,
 )
 from ahcrl.nn.modula import build_modula_parameter_specs
-
-
-@pytest.mark.parametrize("stage", ("tower", "cell", "spatial"))
-@pytest.mark.parametrize("pooling", POOLING_MODES)
-@pytest.mark.parametrize("direct", (False, True))
-def test_encoder_specs_cover_shared_parameters_once(stage: str, pooling: str, direct: bool) -> None:
-    encoder = _BoardEncoder(
-        channels=8, blocks=1, pooling=pooling, top_passthrough=direct, bottom_passthrough=direct
-    )
-    encoder.retain_feature_stage(stage)
-    expected = {name for name, parameter in encoder.named_parameters() if parameter.requires_grad}
-    specs = build_modula_parameter_specs(encoder)
-    assert {spec.name for spec in specs} == expected
-    assert len(specs) == len(expected)
 
 
 def test_ahc072_model_outputs_policy_and_value() -> None:
@@ -105,136 +87,13 @@ def test_selected_source_policy_logprob_backpropagates() -> None:
     loss.backward()
     assert model.policy.source_head[0].weight.grad is not None
     parameters = dict(model.policy.head.named_parameters())
-    assert parameters["condition_input.0.weight"].grad is not None
-    assert parameters["readout.1.weight"].grad is not None
-
-
-def test_action_head_maps_destination_and_retained_height_to_action_order() -> None:
-    model = PPOModel(channels=8, spatial_blocks=1)
-    source = torch.tensor([5 * MAX_BOARD_SIZE + 5])
-    destinations = model.policy.head._destination_ids(source)[0][0]
-    retained = cast(torch.Tensor, model.policy.head.retained)
-
-    # k=0 allows one step in each direction, followed by k=1 with lengths 1 and 2.
-    assert destinations[:4].tolist() == [
-        4 * MAX_BOARD_SIZE + 5,
-        6 * MAX_BOARD_SIZE + 5,
-        5 * MAX_BOARD_SIZE + 4,
-        5 * MAX_BOARD_SIZE + 6,
-    ]
-    assert retained[:4].tolist() == [0, 0, 0, 0]
-    assert destinations[4:6].tolist() == [4 * MAX_BOARD_SIZE + 5, 3 * MAX_BOARD_SIZE + 5]
-    assert retained[4:6].tolist() == [1, 1]
-
-
-def test_tower_attention_forward_backward_and_empty_board() -> None:
-    model = PPOModel(
-        architecture=TOWER_ATTENTION_ARCHITECTURE,
-        channels=8,
-        spatial_blocks=1,
-        attention_blocks=1,
-        attention_heads=2,
-    )
-    assert len(build_modula_parameter_specs(model)) == len(list(model.named_parameters()))
-
-    floor = torch.zeros(2, 20, 20, dtype=torch.uint8)
-    floor[:, :12, :12] = 1
-    nests = torch.zeros_like(floor)
-    nests[:, 0, 1] = 1
-    nests[:, 1, 0] = 2
-    nests[:, 1, 1] = 3
-    nests[:, 1, 2] = 4
-    stacks = torch.zeros(2, 8, 20, 20, dtype=torch.uint8)
-    stacks[0, 0, 5, 5] = 1
-    stacks[0, 0, 6, 6] = 2
-    mask = torch.zeros(2, ACTION_COUNT, dtype=torch.uint8)
-    source = torch.tensor([5 * 20 + 5, 0])
-    mask[0, source[0] * ACTIONS_PER_SOURCE + 1] = 1
-
-    (source_logits, action_logits), values = model(floor, nests, stacks, mask, source)
-    assert source_logits.shape == (2, 400)
-    assert action_logits.shape == (2, ACTIONS_PER_SOURCE)
-    assert values.shape == (2,)
-    assert torch.isfinite(source_logits).all()
-    assert torch.isfinite(action_logits).all()
-    assert torch.isfinite(values).all()
-    torch.testing.assert_close(model.source_logits(floor, nests, stacks, mask), source_logits)
-    (source_logits.sum() + action_logits.sum() + values.sum()).backward()
-    parameters = dict(model.named_parameters())
-    assert parameters["policy.attention.layers.0.attention.query.weight"].grad is not None
-    assert parameters["policy.head.readout.0.weight"].grad is not None
-    assert parameters["policy.source_head.0.weight"].grad is not None
-
-    empty_logits, empty_action = model.policy_logits(
-        floor[:1], nests[:1], torch.zeros_like(stacks[:1]), torch.zeros_like(mask[:1]), source[1:]
-    )
-    assert torch.isfinite(empty_logits).all()
-    assert torch.isfinite(empty_action).all()
-
-
-@pytest.mark.parametrize("board_size", (12, 20))
-def test_grid_tower_attention_tokenizes_every_board_cell(board_size: int) -> None:
-    model = PPOModel(
-        architecture=GRID_TOWER_ATTENTION_ARCHITECTURE,
-        channels=8,
-        spatial_blocks=1,
-        attention_blocks=1,
-        attention_heads=2,
-    )
-    floor = torch.zeros(1, 20, 20, dtype=torch.uint8)
-    floor[:, :board_size, :board_size] = 1
-    nests = torch.zeros_like(floor)
-    nests[0, 0, 1] = 1
-    stacks = torch.zeros(1, 8, 20, 20, dtype=torch.uint8)
-    stacks[0, 0, 5, 5] = 1
-    mask = torch.zeros(1, ACTION_COUNT, dtype=torch.uint8)
-    source_id = 5 * 20 + 5
-    mask[0, source_id * ACTIONS_PER_SOURCE] = 1
-
-    inputs = {}
-
-    def capture_tokens(_module, args):
-        inputs["tokens"] = args[0]
-        inputs["valid"] = args[1]
-
-    policy = cast(Any, model.policy)
-    hook = policy.attention.register_forward_pre_hook(capture_tokens)
-    try:
-        (source_logits, action_logits), values = model(
-            floor, nests, stacks, mask, torch.tensor([source_id])
-        )
-    finally:
-        hook.remove()
-
-    assert inputs["tokens"].shape == (1, 413, 8)  # 400 cells + 12 nests + global
-    assert inputs["valid"][:, :400].all()  # walls and padded cells remain explicit tokens
-    assert source_logits.shape == (1, 400)
-    assert action_logits.shape == (1, ACTIONS_PER_SOURCE)
-    assert values.shape == (1,)
-    (source_logits.sum() + action_logits.sum() + values.sum()).backward()
-    assert policy.attention.layers[0].attention.query.weight.grad is not None
-
-
-def test_tower_attention_action_order_matches_cnn() -> None:
-    cnn = PPOModel(channels=8, spatial_blocks=1)
-    tower = PPOModel(
-        architecture=TOWER_ATTENTION_ARCHITECTURE,
-        channels=8,
-        spatial_blocks=1,
-        attention_blocks=1,
-        attention_heads=2,
-    )
-    source = torch.tensor([5 * 20 + 5])
-    tower_destinations = tower.policy.head._destination_ids(source)
-    cnn_destinations, cnn_valid = cnn.policy.head._destination_ids(source)
-    torch.testing.assert_close(tower_destinations, cnn_destinations)
-    assert cnn_valid.all()
-    torch.testing.assert_close(tower.policy.head.retained, cnn.policy.head.retained)
+    assert parameters["query_input.0.weight"].grad is not None
+    assert parameters["source_bias.weight"].grad is not None
 
 
 def test_action_history_adapter_preserves_initial_logits_and_learns() -> None:
     kwargs = {
-        "architecture": GRID_TOWER_ATTENTION_ARCHITECTURE,
+        "architecture": ARCHITECTURE,
         "channels": 8,
         "spatial_blocks": 1,
         "attention_blocks": 1,
@@ -273,78 +132,11 @@ def test_action_history_adapter_preserves_initial_logits_and_learns() -> None:
     assert policy.history_attention.source.weight.grad.abs().sum() > 0
 
 
-def test_goal_relative_suffixes_follow_colors_and_ignore_padding() -> None:
-    encoder = _BoardEncoder(8, 1, sequence_channels=8, top_passthrough=False, goal_relative=True)
-    colors = torch.tensor([[1, 2, 3, 0, 0, 0, 0, 0]])
-    nests = torch.zeros(1, 20, 20, dtype=torch.uint8)
-    nests[0, 3, 4], nests[0, 5, 8], nests[0, 7, 4] = 1, 2, 3
-    deltas = encoder.sequence_goal_deltas(
-        encoder.goal_positions(nests), colors, torch.tensor([105])
-    )
-    torch.testing.assert_close(deltas[0, :3], torch.tensor([[-2, -1], [0, 3], [2, -1]]))
-    actual = encoder.reversed_suffixes(colors, torch.tensor([3]), deltas)
-    reference = torch.tensor([[3, 2, 1, 0, 0, 0, 0, 0], [3, 2, 0, 0, 0, 0, 0, 0]])
-    positions = encoder.goal_positions(nests).expand(2, -1, -1)
-    expected_deltas = encoder.sequence_goal_deltas(positions, reference, torch.tensor([105, 105]))
-    expected = encoder.encode_sequence(reference, reference.ne(0), expected_deltas)
-    torch.testing.assert_close(actual[0, :2], expected)
-    changed = expected_deltas.clone()
-    changed[reference.eq(0)] = 1000
-    torch.testing.assert_close(
-        expected, encoder.encode_sequence(reference, reference.ne(0), changed)
-    )
-    assert actual[0, 3:].eq(0).all()
-    tower = encoder.forward_features(
-        torch.ones_like(nests),
-        nests,
-        colors.T.reshape(1, 8, 1, 1).expand(1, 8, 20, 20),
-        stage="tower",
-    )[0]
-    torch.testing.assert_close(tower[:, 105], encoder.encode_sequence(colors, colors.ne(0), deltas))
-    moved_positions = positions + torch.tensor([1, 2])
-    torch.testing.assert_close(
-        expected_deltas,
-        encoder.sequence_goal_deltas(moved_positions, reference, torch.tensor([127, 127])),
-    )
-
-
-def test_suffix_encoder_reverses_groups_and_resets_levels() -> None:
-    encoder = _BoardEncoder(8, 1, sequence_channels=8, top_passthrough=False)
-    colors = torch.tensor([[1, 2, 3, 0, 0, 0, 0, 0], [4, 0, 0, 0, 0, 0, 0, 0]])
-    actual = encoder.reversed_suffixes(colors, torch.tensor([3, 1]))
-    reference = torch.tensor(
-        [
-            [3, 2, 1, 0, 0, 0, 0, 0],
-            [3, 2, 0, 0, 0, 0, 0, 0],
-            [3, 0, 0, 0, 0, 0, 0, 0],
-            [4, 0, 0, 0, 0, 0, 0, 0],
-        ]
-    )
-    expected = encoder.encode_sequence(reference, reference.ne(0))
-    torch.testing.assert_close(actual[0, :3], expected[:3])
-    torch.testing.assert_close(actual[1, 0], expected[3])
-    assert actual[0, 3:].eq(0).all() and actual[1, 1:].eq(0).all()
-
-
-@pytest.mark.parametrize(
-    "architecture",
-    [
-        "cell_stack_sequence_v7_suffix_dot",
-        "cell_stack_sequence_v8_suffix_dot_local_fusion",
-        "cell_stack_sequence_v9_suffix_goal_relative",
-        "cell_stack_sequence_v10_suffix_goal_bfs",
-        "cell_stack_sequence_v11_candidate_motion",
-        "cell_stack_sequence_v12_candidate_motion_nest",
-        "cell_stack_sequence_v13_candidate_motion_distance",
-        "cell_stack_sequence_v14_candidate_motion_distance_nest",
-        "cell_stack_sequence_v15_candidate_motion_distance_returns",
-    ],
-)
-def test_suffix_dot_context_joint_logits_and_shared_gradients(architecture: str) -> None:
+def test_suffix_dot_context_joint_logits_and_shared_gradients() -> None:
     from ahcrl.contests.ahc072.train_supervised import _action_mask
 
     model = PPOModel(
-        architecture=architecture,
+        architecture=ARCHITECTURE,
         channels=8,
         blocks=1,
         attention_blocks=1,
@@ -384,42 +176,27 @@ def test_suffix_dot_context_joint_logits_and_shared_gradients(architecture: str)
         grad = dict(model.named_parameters())[name].grad
         assert grad is not None and torch.isfinite(grad).all() and grad.abs().sum() > 0
     encoder = model.policy.encoder
-    assert encoder.sequence_channels == 8 and not encoder.top_passthrough
+    assert encoder.sequence_channels == 8
     cell_input = model.policy.cell_token_input
-    assert isinstance(cell_input, _GridCellTokenEmbedding) and not cell_input.top_context
+    assert isinstance(cell_input, _GridCellTokenEmbedding)
     specs = build_modula_parameter_specs(model)
     assert len(specs) == len(list(model.parameters()))
     assert len({spec.name for spec in specs}) == len(specs)
-    if architecture in {
-        "cell_stack_sequence_v9_suffix_goal_relative",
-        "cell_stack_sequence_v10_suffix_goal_bfs",
-        "cell_stack_sequence_v11_candidate_motion",
-        "cell_stack_sequence_v12_candidate_motion_nest",
-        "cell_stack_sequence_v13_candidate_motion_distance",
-        "cell_stack_sequence_v14_candidate_motion_distance_nest",
-        "cell_stack_sequence_v15_candidate_motion_distance_returns",
-    }:
-        assert model.value.encoder.goal_relative is not None
-        assert encoder.goal_relative is not None
-        for parameter in encoder.goal_relative.parameters():
+    assert model.value.encoder.goal_relative is not None
+    for parameter in encoder.goal_relative.parameters():
+        assert parameter.grad is not None and parameter.grad.abs().sum() > 0
+    assert model.value.encoder.goal_distance is not None
+    for module in (encoder.goal_distance, encoder.cell_goal_distance):
+        for parameter in module.parameters():
             assert parameter.grad is not None and parameter.grad.abs().sum() > 0
+    from ahcrl.contests.ahc072.model import _CandidateActionBias
 
-    if architecture == "cell_stack_sequence_v10_suffix_goal_bfs":
-        assert model.value.encoder.goal_distance is not None
-        for module in (encoder.goal_distance, encoder.cell_goal_distance):
-            assert module is not None
-            for parameter in module.parameters():
-                assert parameter.grad is not None and parameter.grad.abs().sum() > 0
-
-    if "candidate_motion" in architecture:
-        from ahcrl.contests.ahc072.model import _CandidateActionBias
-
-        bias = model.policy.candidate_bias
-        assert isinstance(bias, _CandidateActionBias)
-        for parameter in bias.parameters():
-            assert parameter.grad is not None and torch.isfinite(parameter.grad).all()
-        grad = bias.numeric_input.weight.grad
-        assert grad is not None and grad.abs().sum() > 0
+    bias = model.policy.candidate_bias
+    assert isinstance(bias, _CandidateActionBias)
+    for parameter in bias.parameters():
+        assert parameter.grad is not None and torch.isfinite(parameter.grad).all()
+    grad = bias.numeric_input.weight.grad
+    assert grad is not None and grad.abs().sum() > 0
 
 
 def test_suffix_source_bias_survives_zero_destination_keys() -> None:
@@ -485,72 +262,6 @@ def test_bfs_maze_distances_reachability_and_cache() -> None:
     assert bfs_distances(floor, nests)[0, 0].eq(UNREACHABLE).all()
 
 
-def test_bfs_sequence_suffix_reversal_matches_board_encoding() -> None:
-    from ahcrl.contests.ahc072.model import _BoardEncoder
-
-    encoder = _BoardEncoder(
-        8, 1, sequence_channels=8, top_passthrough=False, goal_relative=True, goal_bfs=True
-    )
-    colors = torch.tensor([[1, 2, 3, 0, 0, 0, 0, 0]])
-    heights = torch.tensor([3])
-    deltas = torch.randn(1, 8, 2)
-    distances = torch.tensor([[5, 12, 400, 0, 0, 0, 0, 0]])
-    actual = encoder.reversed_suffixes(colors, heights, deltas, distances)
-    reversed_colors = torch.tensor([[3, 2, 1, 0, 0, 0, 0, 0]])
-    valid = torch.tensor([[True, True, True, False, False, False, False, False]])
-    reversed_deltas = deltas.clone()
-    reversed_deltas[:, :3] = deltas[:, :3].flip(1)
-    expected = encoder.encode_sequence(
-        reversed_colors, valid, reversed_deltas, torch.tensor([[400, 12, 5, 0, 0, 0, 0, 0]])
-    )
-    torch.testing.assert_close(actual[:, 0], expected)
-    actual.sum().backward()
-    for module in (encoder.goal_distance, encoder.goal_relative):
-        assert module is not None
-        assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in module.parameters())
-
-
-def test_candidate_features_ablation_sign_and_nest_endpoints() -> None:
-    from ahcrl.contests.ahc072.model import CANDIDATE_ARCHITECTURES, _CandidateActionBias
-
-    distances = torch.full((1, 12, 400), 400, dtype=torch.int16)
-    distances[0, 0, 105] = 3
-    distances[0, 0, 106] = 2
-    distances[0, 1, 105] = 4
-    distances[0, 1, 106] = 5
-    nests = torch.zeros(1, 400, dtype=torch.uint8)
-    nests[0, 105] = 1
-    nests[0, 106] = 2
-    modules = []
-    for mode in CANDIDATE_ARCHITECTURES[:4]:
-        torch.manual_seed(123)
-        module = _CandidateActionBias(8, 16, mode)
-        modules.append(module)
-        values = module.numeric_features(
-            torch.tensor([[105]]),
-            torch.tensor([[2]]),
-            torch.tensor([[0]]),
-            torch.tensor([[1]]),
-            distances,
-            nests,
-        )[0, 0]
-        torch.testing.assert_close(values[:3], torch.tensor([2 / 8, 0, 1 / 20]))
-        if module.use_distance:
-            torch.testing.assert_close(values[3:5], torch.tensor([-1 / 20, 1 / 20]))
-            assert values[5:15].eq(0).all()  # absent nests have zero delta
-        else:
-            assert values[3:15].eq(0).all()
-        if module.use_nest:
-            assert values[15] == 1  # source is nest of color 1
-            assert values[28] == 1  # destination is nest of color 2
-            assert values[15:].sum() == 2
-        else:
-            assert values[15:].eq(0).all()
-    for module in modules[1:]:
-        for key, value in modules[0].state_dict().items():
-            torch.testing.assert_close(module.state_dict()[key], value)
-
-
 def test_candidate_return_counts_match_simulated_reversal_and_popping() -> None:
     import random
 
@@ -603,7 +314,7 @@ def test_candidate_return_counts_match_simulated_reversal_and_popping() -> None:
     assert actual[0, 0].tolist() == [2, 3]
     assert actual[3, 0].tolist() == [0, 8]
 
-    bias = _CandidateActionBias(8, 16, "cell_stack_sequence_v15_candidate_motion_distance_returns")
+    bias = _CandidateActionBias(8, 16)
     distances = torch.zeros(batch, 12, 400, dtype=torch.int16)
     numeric = bias.numeric_features(
         sources,
@@ -616,4 +327,3 @@ def test_candidate_return_counts_match_simulated_reversal_and_popping() -> None:
     )
     torch.testing.assert_close(numeric[..., 15:17], actual.float() / 8)
     assert numeric[..., 17:].eq(0).all()
-    assert bias.use_distance and not bias.use_nest

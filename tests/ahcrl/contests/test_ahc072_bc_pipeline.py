@@ -26,6 +26,8 @@ from ahcrl.training.checkpoint import (
 def _args(tmp_path: Path, optimizer: str = "modula"):
     args = train_ppo.parse_args(
         [
+            "--model-history-length",
+            "0",
             "--model-channels",
             "8",
             "--model-blocks",

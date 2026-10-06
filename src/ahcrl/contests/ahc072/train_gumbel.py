@@ -34,7 +34,7 @@ from ahcrl.training.metrics import build_completed_episode_score_metrics
 
 from .encoder import ACTION_COUNT
 from .gumbel_search import OBSERVATION_KEYS, advance_history, gumbel_search
-from .model import GRID_TOWER_ATTENTION_ARCHITECTURE, TOWER_ATTENTION_ARCHITECTURE, PPOModel
+from .model import ARCHITECTURE, PPOModel
 from .train_ppo import DEFAULT_CONFIG as PPO_DEFAULT_CONFIG
 from .train_ppo import RL_TOOLS_MANIFEST, ROOT, _PPOInferenceMethods, create_model
 
@@ -423,11 +423,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             raise ValueError(f"{key} must be a positive integer")
     if config["max_num_considered_actions"] > config["num_simulations"]:
         raise ValueError("root candidates cannot exceed the simulation budget")
-    if config["model_architecture"] not in {
-        TOWER_ATTENTION_ARCHITECTURE,
-        GRID_TOWER_ATTENTION_ARCHITECTURE,
-    }:
-        raise ValueError("Gumbel training requires a tower/grid attention checkpoint")
+    if config["model_architecture"] not in {ARCHITECTURE}:
+        raise ValueError("Gumbel training requires a v15 checkpoint")
     for key in (key for key in INHERITED_KEYS if key.startswith("model_")):
         if config[key] != payload["config"].get(key, PPO_DEFAULT_CONFIG[key]):
             raise ValueError(f"checkpoint model configuration cannot change: {key}")

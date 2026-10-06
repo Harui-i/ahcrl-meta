@@ -19,7 +19,7 @@ from ahcrl.contests.ahc072.encoder import (
     MAX_BOARD_SIZE,
     MAX_STACK_HEIGHT,
 )
-from ahcrl.contests.ahc072.model import CNN_ARCHITECTURE, PPOModel
+from ahcrl.contests.ahc072.model import ARCHITECTURE, PPOModel
 
 BASE91_ALPHABET = (
     'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&()*+,./:;<=>?@[]^_`{|}~"'
@@ -63,7 +63,7 @@ def load_policy(checkpoint: Path) -> tuple[ExportPolicy, dict[str, Any]]:
     if not isinstance(config, dict) or not isinstance(state, dict):
         raise ValueError("checkpoint must contain config and model weights")
     model = PPOModel(
-        architecture=str(config.get("model_architecture", CNN_ARCHITECTURE)),
+        architecture=str(config.get("model_architecture", ARCHITECTURE)),
         channels=int(config.get("model_channels", 64)),
         blocks=int(config.get("model_blocks", 4)),
         attention_blocks=int(config.get("model_attention_blocks", 2)),
@@ -190,6 +190,8 @@ def c_string_chunks(value: str, width: int = 120) -> str:
 CPP_TEMPLATE = r"""// Generated AHC072 policy: embedded CPU FP32 TorchScript.
 #include <ATen/Parallel.h>
 #include <torch/script.h>
+#include <torch/library.h>
+#include <unordered_map>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -200,6 +202,53 @@ CPP_TEMPLATE = r"""// Generated AHC072 policy: embedded CPU FP32 TorchScript.
 #include <sstream>
 #include <string>
 #include <vector>
+// Native implementation of the v15 floor-distance operator embedded in TorchScript.
+static torch::Tensor ahc072_bfs_distances(torch::Tensor floor, torch::Tensor nests) {
+    auto f=floor.to(torch::kCPU,torch::kUInt8).contiguous();
+    auto n=nests.to(torch::kCPU,torch::kUInt8).contiguous();
+    const int batch=f.size(0),height=f.size(1),width=f.size(2),area=height*width;
+    auto result=torch::full({batch,12,height,width},400,torch::TensorOptions().dtype(torch::kInt16));
+    const auto* fp=f.data_ptr<uint8_t>();const auto* np=n.data_ptr<uint8_t>();
+    auto* out=result.data_ptr<int16_t>();
+    static std::unordered_map<std::string,torch::Tensor> cache;
+    for(int b=0;b<batch;++b){
+        const auto* board=fp+b*area;const auto* goals=np+b*area;
+        std::string key=std::to_string(height)+","+std::to_string(width)+":";
+        key.append(reinterpret_cast<const char*>(board),area);
+        key.append(reinterpret_cast<const char*>(goals),area);
+        auto it=cache.find(key);
+        if(it==cache.end()){
+            auto distances=torch::full({12,area},400,torch::TensorOptions().dtype(torch::kInt16));
+            auto* d=distances.data_ptr<int16_t>();
+            std::vector<int> queue(area);
+            constexpr int dr[4]={-1,1,0,0},dc[4]={0,0,-1,1};
+            for(int goal=0;goal<area;++goal){
+                int color=goals[goal];if(color<1||color>12||!board[goal])continue;
+                auto* color_dist=d+(color-1)*area;
+                color_dist[goal]=0;int begin=0,end=1;queue[0]=goal;
+                while(begin<end){
+                    int cell=queue[begin++],r=cell/width,c=cell%width;
+                    for(int dir=0;dir<4;++dir){
+                        int rr=r+dr[dir],cc=c+dc[dir];
+                        if(rr<0||rr>=height||cc<0||cc>=width)continue;
+                        int next=rr*width+cc;
+                        if(board[next]&&color_dist[next]==400){
+                            color_dist[next]=color_dist[cell]+1;queue[end++]=next;
+                        }
+                    }
+                }
+            }
+            if(cache.size()>=32768)cache.clear();
+            it=cache.emplace(std::move(key),distances).first;
+        }
+        std::copy_n(it->second.data_ptr<int16_t>(),12*area,out+b*12*area);
+    }
+    return result.to(floor.device());
+}
+TORCH_LIBRARY(ahcrl, m) {
+    m.def("ahc072_bfs_distances(Tensor floor, Tensor nests) -> Tensor",&ahc072_bfs_distances);
+}
+
 using namespace std;
 namespace {
 constexpr int SIDE=20, AREA=400, HEIGHT=8, PARAMETERS=144, MASK_SIZE=944;

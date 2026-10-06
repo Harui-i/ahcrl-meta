@@ -15,7 +15,9 @@ mass/sensitivity、接続graph、履歴別配分、target norm overridesは廃�
 8桁の有効数字でconfig/defaultへ直接設定した。更新RMSは方向の二乗和を全パラメータ数で
 割った平方根にlrを掛けた値。参照値とcheckpointのキー・形状のハッシュは
 [`modula_lr_migration.json`](../tests/ahcrl/nn/fixtures/modula_lr_migration.json)に保存し、
-新実装で再検証する。学習時に旧係数を計算する処理はない。
+存続する構成について新実装で再検証する。AHC072はv15への統一時に旧構成の
+回帰fixtureを削除した。以下の換算一覧は移行当時の記録であり、削除済み設定も含む。
+学習時に旧係数を計算する処理はない。
 
 比較するのは減衰・射影前の勾配更新であり、実勾配、各層の更新量、KL、学習性能の一致は保証しない。
 projectionとweight decayの効果は換算に含めない。既存の配分なし比較2設定のlr=0.005は維持した。
@@ -65,13 +67,14 @@ AdamWのlrは変更していない。
 
 ## checkpointとGumbel
 
-モデルのパラメータ名・形状とforwardは維持している。旧BC/PPO checkpointは重みの初期値として
+配分廃止時にはモデルのパラメータ名・形状とforwardを維持した。AHC072は現在v15のみ対応する。
+対応構成のBC/PPO checkpointは重みの初期値として
 読み込める。旧配分runの完全resume移行は対象外で、Modula optimizer stateはv6へ更新した。
 v5以前はモデル重みのみ読み込んで新しいoptimizerを使う。新形式runは通常どおりresumeできる。
 
 Gumbelの初期checkpointからlr・weight_decayを引き継がない。
 新規開始時はconfigの`lr`または`--lr`が必須。`gumbel_train.toml`には現在の
-`ppo_modula.toml`に対応する`lr=0.00019193213`を明記した。checkpointの構成に合わせて
+移行時の`ppo_modula.toml`に対応する`lr=0.00019193213`を明記した。checkpointの構成に合わせて
 指定する。weight_decayの既定値は0。Gumbel resumeは新runに保存された設定を使う。
 
 過去の実験記録と保存済みartifactは変更していない。CLIから非ゼロのweight_decayを指定する

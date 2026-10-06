@@ -8,12 +8,10 @@ import torch
 from torch import nn
 
 from ahcrl.contests.ahc072 import train_ppo
-from ahcrl.contests.ahc072.encoder import ACTION_COUNT, ACTIONS_PER_SOURCE, MAX_COLORS
+from ahcrl.contests.ahc072.encoder import ACTION_COUNT, ACTIONS_PER_SOURCE
 from ahcrl.contests.ahc072.model import (
-    GRID_TOWER_ATTENTION_ARCHITECTURE,
-    TOWER_ATTENTION_ARCHITECTURE,
+    ARCHITECTURE,
     PPOModel,
-    _AttentionBoardEncoder,
 )
 from ahcrl.contests.ahc072.train_ppo import (
     DEFAULT_CONFIG,
@@ -33,7 +31,7 @@ from ahcrl.training.checkpoint import load_initial_model
 
 def test_policy_logits_supports_actor_only_supervised_model() -> None:
     model = PPOModel(
-        architecture=TOWER_ATTENTION_ARCHITECTURE,
+        architecture=ARCHITECTURE,
         channels=8,
         spatial_blocks=1,
         attention_blocks=1,
@@ -87,7 +85,10 @@ def test_defaults_use_modula_and_proximal_ewma() -> None:
     assert args.proximal_ewma
     assert args.proximal_ewma_com == 256.0
     assert args.max_operations == 100_000
-    assert DEFAULT_CONFIG["model_architecture"] == "cell_stack_sequence_v4_source_conditioned"
+    assert (
+        DEFAULT_CONFIG["model_architecture"]
+        == "cell_stack_sequence_v15_candidate_motion_distance_returns"
+    )
 
 
 def test_rollout_actor_returns_same_logprob_as_conditioned_policy() -> None:
@@ -99,12 +100,13 @@ def test_rollout_actor_returns_same_logprob_as_conditioned_policy() -> None:
     mask = torch.zeros(2, ACTION_COUNT, dtype=torch.uint8)
     mask[:, :ACTIONS_PER_SOURCE] = 1
     inputs = (floor, nests, stacks, mask)
+    history = torch.full((2, args.model_history_length), -1, dtype=torch.long)
     with torch.inference_mode():
         actions, logprob, source_logprob, finite, _, legal_count = train_ppo._RolloutActor(model)(
-            *inputs
+            *inputs, history
         )
         sources = actions // ACTIONS_PER_SOURCE
-        logits = model.policy_logits(*inputs, sources)
+        logits = model.policy_logits(*inputs, sources, history)
         distributions = _policy_distributions(logits, mask.bool(), sources)
         expected = train_ppo._action_logprob(distributions, actions)
         assert finite.item()
@@ -151,26 +153,6 @@ def test_compact_masks_preserve_encoder_outputs_distributions_and_gradients(
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
-def test_cell_attention_ppo_config_keeps_compile_enabled() -> None:
-    args = parse_args(
-        [
-            "--config",
-            "contests/ahc-072/configs/ppo_modula_noewma_ezcur.toml",
-            "--model-context",
-            "attention",
-            "--model-blocks",
-            "2",
-        ]
-    )
-    assert args.compile and args.total_steps == 20_000_000 and not args.proximal_ewma
-    model = create_model(args, torch.device("cpu"))
-    assert model.context == "attention"
-    assert isinstance(model.policy.encoder, _AttentionBoardEncoder)
-    assert isinstance(model.value.encoder, _AttentionBoardEncoder)
-    assert len(model.policy.encoder.context.layers) == 2
-    assert len(model.value.encoder.context.layers) == 2
-
-
 def test_configured_operation_limit_and_generator_options_parse() -> None:
     args = parse_args(["--max-operations", "123", "--fixed-rho", "0.3", "--fixed-beta", "0.1"])
     assert args.max_operations == 123
@@ -181,7 +163,7 @@ def test_configured_operation_limit_and_generator_options_parse() -> None:
 def test_model_creation_from_smoke_config() -> None:
     args = parse_args(["--config", "contests/ahc-072/configs/ppo_smoke.toml"])
     model = create_model(args, torch.device("cpu"))
-    assert model.architecture == "cell_stack_sequence_v4_source_conditioned"
+    assert model.architecture == "cell_stack_sequence_v15_candidate_motion_distance_returns"
     assert model.policy.encoder.board_size == 20
     assert model.value.encoder.board_size == 20
     source_logits, conditional_logits = model.policy_logits(
@@ -190,6 +172,7 @@ def test_model_creation_from_smoke_config() -> None:
         torch.zeros(1, 8, 20, 20, dtype=torch.uint8),
         torch.zeros(1, ACTION_COUNT, dtype=torch.uint8),
         torch.zeros(1, dtype=torch.long),
+        torch.full((1, args.model_history_length), -1, dtype=torch.long),
     )
     assert source_logits.shape == (1, 400)
     assert conditional_logits.shape == (1, ACTION_COUNT // 400)
@@ -202,58 +185,6 @@ def test_model_creation_uses_maximum_board_size_when_training_on_fixed_board() -
     assert args.fixed_n == 12
     assert model.policy.encoder.board_size == 20
     assert model.value.encoder.board_size == 20
-
-
-def test_fixed_board_crop_matches_full_padded_model_outputs_and_gradients() -> None:
-    torch.manual_seed(1234)
-    full = PPOModel(channels=8, spatial_blocks=1)
-    cropped = PPOModel(channels=8, spatial_blocks=1, board_size=12)
-    cropped.load_state_dict(full.state_dict())
-    batch = 2
-    board_size = 12
-    floor = torch.zeros(batch, 20, 20, dtype=torch.uint8)
-    floor[:, :board_size, :board_size] = 1
-    nests = torch.zeros_like(floor)
-    nests[:, :board_size, :board_size] = torch.randint(
-        0, MAX_COLORS + 1, (batch, board_size, board_size), dtype=torch.uint8
-    )
-    stacks = torch.zeros(batch, 8, 20, 20, dtype=torch.uint8)
-    for level in range(3):
-        stacks[:, level, :board_size, :board_size] = torch.randint(
-            1, MAX_COLORS + 1, (batch, board_size, board_size), dtype=torch.uint8
-        )
-    action_mask = torch.zeros(batch, ACTION_COUNT, dtype=torch.uint8)
-    action_mask = action_mask.reshape(batch, 20, 20, ACTIONS_PER_SOURCE)
-    action_mask[:, :board_size, :board_size, :40] = 1
-    action_mask = action_mask.reshape(batch, ACTION_COUNT)
-    observations = (floor, nests, stacks, action_mask)
-    source_ids = torch.tensor([0, (board_size - 1) * 20 + board_size - 1])
-
-    full_logits, full_value = full(*observations, source_ids)
-    cropped_logits, cropped_value = cropped(*observations, source_ids)
-    for actual, expected in zip(cropped_logits, full_logits, strict=True):
-        torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-2)
-    torch.testing.assert_close(cropped_value, full_value, rtol=1e-5, atol=1e-6)
-
-    cropped_distributions = _policy_distributions(cropped_logits, action_mask.bool(), source_ids)
-    full_distributions = _policy_distributions(full_logits, action_mask.bool(), source_ids)
-    cropped_loss = (
-        sum(distribution.entropy().mean() for distribution in cropped_distributions)
-        + cropped_value.square().mean()
-    )
-    full_loss = (
-        sum(distribution.entropy().mean() for distribution in full_distributions)
-        + full_value.square().mean()
-    )
-    cropped_loss.backward()
-    full_loss.backward()
-    parameters = zip(cropped.parameters(), full.parameters(), strict=True)
-    for cropped_parameter, full_parameter in parameters:
-        assert cropped_parameter.grad is not None
-        assert full_parameter.grad is not None
-        torch.testing.assert_close(
-            cropped_parameter.grad, full_parameter.grad, rtol=1e-3, atol=1e-4
-        )
 
 
 def test_inference_method_wrappers_match_model_methods() -> None:
@@ -276,42 +207,6 @@ def test_inference_method_wrappers_match_model_methods() -> None:
         assert torch.equal(
             inference.value_predictions(*observations), model.value_predictions(*observations)
         )
-
-
-def test_ppo_modula_config_enables_wandb_and_modula() -> None:
-    args = parse_args(["--config", "contests/ahc-072/configs/ppo_modula.toml"])
-    assert args.optimizer == "modula"
-    assert args.wandb_enabled
-    assert isinstance(args.artifact_dir, Path)
-
-
-def test_tower_attention_ppo_config_requires_eager_mode() -> None:
-    args = parse_args(["--config", "contests/ahc-072/configs/ppo_transformer.toml"])
-    assert args.model_architecture == TOWER_ATTENTION_ARCHITECTURE
-    assert args.optimizer == "modula"
-    assert not args.compile
-    model = create_model(args, torch.device("cpu"))
-    assert model.architecture == TOWER_ATTENTION_ARCHITECTURE
-    try:
-        parse_args(["--model-architecture", TOWER_ATTENTION_ARCHITECTURE])
-    except ValueError as error:
-        assert "compile=false" in str(error)
-    else:
-        raise AssertionError("compiled tower attention was accepted")
-
-    grid_args = parse_args(
-        [
-            "--model-architecture",
-            GRID_TOWER_ATTENTION_ARCHITECTURE,
-            "--model-channels",
-            "8",
-            "--model-attention-heads",
-            "2",
-        ]
-    )
-    assert grid_args.compile
-    grid_model = create_model(grid_args, torch.device("cpu"))
-    assert grid_model.architecture == GRID_TOWER_ATTENTION_ARCHITECTURE
 
 
 def test_update_transfers_action_masks_by_minibatch(monkeypatch) -> None:
@@ -410,7 +305,7 @@ def test_action_history_survives_rollout_and_resets_on_done() -> None:
         def reset_done(self, done, seed_start, seed_stride):
             return self.obs
 
-    args = parse_args(["--model-architecture", GRID_TOWER_ATTENTION_ARCHITECTURE])
+    args = parse_args(["--model-architecture", ARCHITECTURE])
     args.num_envs = 2
     args.rollout_steps = 2
     args.model_history_length = 3
@@ -509,7 +404,7 @@ def test_evaluation_passes_previous_actions_to_policy(
         return FixedSeedEvaluation(((100, 0), (101, 0)), 0.0, ((100, "", ""), (101, "", "")))
 
     monkeypatch.setattr(train_ppo, "evaluate_fixed_seeds", fake_evaluation)
-    args = parse_args(["--model-architecture", GRID_TOWER_ATTENTION_ARCHITECTURE])
+    args = parse_args(["--model-architecture", ARCHITECTURE])
     args.model_history_length = 3
     args.eval_temperature = temperature
     evaluation_model = (
@@ -640,14 +535,6 @@ def test_resume_forks_without_changing_source_and_restores_training_state(
     assert lineage["overrides"]["max_operations"] == {"before": 512, "after": 1024}
     assert lineage["overrides"]["gamma"] == {"before": 0.99, "after": 0.999}
     assert lineage["overrides"]["eval_max_operations"] == {"before": 512, "after": 1024}
-
-
-def test_1024_training_configs_keep_rollout_length_and_discount() -> None:
-    args = parse_args(["--config", "contests/ahc-072/configs/ppo_grid_attention_history_1024.toml"])
-    assert args.max_operations == args.eval_max_operations == 1024
-    assert args.rollout_steps == 512
-    assert args.gamma == 0.99 and args.gae_lambda == 0.95
-    assert args.model_history_length == 8
 
 
 @pytest.mark.parametrize("gamma", [0.0, -0.1, 1.1, float("nan"), float("inf")])

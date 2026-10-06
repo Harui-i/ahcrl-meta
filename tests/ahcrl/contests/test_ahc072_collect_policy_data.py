@@ -8,12 +8,12 @@ import torch
 from ahcrl.contests.ahc072 import collect_policy_data
 from ahcrl.contests.ahc072.collect_policy_data import _pick_actions, _read_checkpoint
 from ahcrl.contests.ahc072.encoder import ACTION_COUNT
-from ahcrl.contests.ahc072.model import GRID_TOWER_ATTENTION_ARCHITECTURE, PPOModel
+from ahcrl.contests.ahc072.model import ARCHITECTURE, PPOModel
 
 
 def test_policy_data_collector_loads_and_uses_action_history(tmp_path) -> None:
     model = PPOModel(
-        architecture=GRID_TOWER_ATTENTION_ARCHITECTURE,
+        architecture=ARCHITECTURE,
         channels=8,
         spatial_blocks=1,
         attention_blocks=1,
@@ -25,7 +25,7 @@ def test_policy_data_collector_loads_and_uses_action_history(tmp_path) -> None:
         {
             "format_version": 1,
             "config": {
-                "model_architecture": GRID_TOWER_ATTENTION_ARCHITECTURE,
+                "model_architecture": ARCHITECTURE,
                 "model_channels": 8,
                 "model_blocks": 1,
                 "model_attention_blocks": 1,

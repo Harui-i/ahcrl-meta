@@ -19,7 +19,7 @@ import torch
 from ahcrl.envs import RustVecEnv, cargo_server_command
 
 from .encoder import ACTIONS_PER_SOURCE, MAX_BOARD_SIZE, MAX_STACK_HEIGHT
-from .model import CNN_ARCHITECTURE, PPOModel
+from .model import ARCHITECTURE, PPOModel
 from .teacher_data import MAGIC
 from .train_ppo import MODEL_DTYPE, _advance_action_history
 from .train_ppo import ROOT as PROJECT_ROOT
@@ -145,7 +145,7 @@ def _read_checkpoint(
     if not isinstance(progress, dict):
         raise ValueError("PPO checkpoint is missing training progress")
 
-    architecture = str(config.get("model_architecture", CNN_ARCHITECTURE))
+    architecture = str(config.get("model_architecture", ARCHITECTURE))
     channels = int(config.get("model_channels", 64))
     blocks = int(config.get("model_blocks", 4))
     attention_blocks = int(config.get("model_attention_blocks", 2))

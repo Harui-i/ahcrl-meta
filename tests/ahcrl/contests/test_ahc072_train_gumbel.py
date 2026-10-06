@@ -19,7 +19,7 @@ from ahcrl.contests.ahc072.gumbel_search import (
     gumbel_search,
     packed_policy_inputs,
 )
-from ahcrl.contests.ahc072.model import GRID_TOWER_ATTENTION_ARCHITECTURE, PPOModel
+from ahcrl.contests.ahc072.model import ARCHITECTURE, PPOModel
 from ahcrl.contests.ahc072.train_gumbel import (
     ReplayBuffer,
     discounted_returns,
@@ -49,7 +49,7 @@ def single_thread():
 
 def small_model() -> PPOModel:
     return PPOModel(
-        architecture=GRID_TOWER_ATTENTION_ARCHITECTURE,
+        architecture=ARCHITECTURE,
         channels=8,
         spatial_blocks=1,
         attention_blocks=1,
@@ -219,7 +219,7 @@ def ppo_checkpoint(tmp_path: Path) -> Path:
     model = small_model()
     config = dict(PPO_DEFAULT_CONFIG)
     config.update(
-        model_architecture=GRID_TOWER_ATTENTION_ARCHITECTURE,
+        model_architecture=ARCHITECTURE,
         model_channels=8,
         model_blocks=1,
         model_attention_blocks=1,

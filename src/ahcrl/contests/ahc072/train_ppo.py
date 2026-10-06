@@ -48,14 +48,7 @@ from ahcrl.training.ppo import policy_surrogate, tensor_range
 from .encoder import ACTIONS_PER_SOURCE, COMPACT_ACTION_MASK_SIZE, MAX_BOARD_SIZE
 from .evaluation_metrics import completion_metrics
 from .model import (
-    CANDIDATE_ARCHITECTURES,
-    CNN_ARCHITECTURE,
-    GRID_TOWER_ATTENTION_ARCHITECTURE,
-    SUFFIX_BFS_ARCHITECTURE,
-    SUFFIX_DOT_ARCHITECTURE,
-    SUFFIX_DOT_FUSION_ARCHITECTURE,
-    SUFFIX_GOAL_ARCHITECTURE,
-    TOWER_ATTENTION_ARCHITECTURE,
+    ARCHITECTURE,
     PPOModel,
     compact_action_mask,
 )
@@ -115,13 +108,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "eval_fixed_rho": None,
     "eval_fixed_beta": None,
     "eval_max_operations": 100_000,
-    "model_architecture": CNN_ARCHITECTURE,
+    "model_architecture": ARCHITECTURE,
     "model_context": "none",
     "model_channels": 64,
-    "model_blocks": 4,
+    "model_blocks": 2,
     "model_attention_blocks": 2,
     "model_attention_heads": 4,
-    "model_history_length": 0,
+    "model_history_length": 8,
     "wandb_enabled": False,
     "wandb_project": "ahcrl-meta",
     "wandb_entity": None,
@@ -2003,34 +1996,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError("critic warmup requires a BC init checkpoint or a resumed warmup run")
     if not isinstance(config["env_workers"], int) or config["env_workers"] < 0:
         raise ValueError("env_workers must be a non-negative integer")
-    if config["model_architecture"] not in {
-        CNN_ARCHITECTURE,
-        TOWER_ATTENTION_ARCHITECTURE,
-        GRID_TOWER_ATTENTION_ARCHITECTURE,
-        SUFFIX_DOT_ARCHITECTURE,
-        SUFFIX_DOT_FUSION_ARCHITECTURE,
-        SUFFIX_GOAL_ARCHITECTURE,
-        SUFFIX_BFS_ARCHITECTURE,
-        *CANDIDATE_ARCHITECTURES,
-    }:
+    if config["model_architecture"] != ARCHITECTURE:
         raise ValueError("unsupported AHC072 model architecture")
-    if config["model_context"] not in {"none", "attention"}:
-        raise ValueError("unsupported encoder context")
-    if config["model_context"] == "attention" and config["model_architecture"] != CNN_ARCHITECTURE:
-        raise ValueError("cell attention context requires CNN architecture")
-    if config["model_history_length"] < 0 or (
-        config["model_history_length"]
-        and config["model_architecture"]
-        not in {
-            GRID_TOWER_ATTENTION_ARCHITECTURE,
-            SUFFIX_DOT_ARCHITECTURE,
-            SUFFIX_DOT_FUSION_ARCHITECTURE,
-            SUFFIX_GOAL_ARCHITECTURE,
-            SUFFIX_BFS_ARCHITECTURE,
-            *CANDIDATE_ARCHITECTURES,
-        }
-    ):
-        raise ValueError("model_history_length requires grid tower attention architecture")
+    if config["model_context"] != "none":
+        raise ValueError("v15 requires model_context=none")
+    if config["model_history_length"] < 0:
+        raise ValueError("model history length must be nonnegative")
     for key in (
         "model_channels",
         "model_blocks",
@@ -2039,23 +2010,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ):
         if config[key] <= 0:
             raise ValueError(f"{key} must be positive")
-    if (
-        config["model_architecture"]
-        in {
-            TOWER_ATTENTION_ARCHITECTURE,
-            GRID_TOWER_ATTENTION_ARCHITECTURE,
-            SUFFIX_DOT_ARCHITECTURE,
-            SUFFIX_DOT_FUSION_ARCHITECTURE,
-            SUFFIX_GOAL_ARCHITECTURE,
-            SUFFIX_BFS_ARCHITECTURE,
-            *CANDIDATE_ARCHITECTURES,
-        }
-        or config["model_context"] == "attention"
-    ):
-        if config["model_channels"] % config["model_attention_heads"]:
-            raise ValueError("attention heads must divide channels")
-        if config["compile"] and config["model_architecture"] == TOWER_ATTENTION_ARCHITECTURE:
-            raise ValueError("tower attention requires compile=false for variable-length tokens")
+    if config["model_channels"] % config["model_attention_heads"]:
+        raise ValueError("attention heads must divide channels")
     if config["checkpoint_interval_updates"] <= 0:
         raise ValueError("checkpoint_interval_updates must be positive")
     if config["timing_log_interval"] < 0:

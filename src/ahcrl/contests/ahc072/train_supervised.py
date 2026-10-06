@@ -31,14 +31,7 @@ from ahcrl.training import (
 
 from .encoder import ACTIONS_PER_SOURCE, MAX_BOARD_SIZE, MAX_COLORS, MAX_STACK_HEIGHT
 from .model import (
-    CANDIDATE_ARCHITECTURES,
-    CNN_ARCHITECTURE,
-    GRID_TOWER_ATTENTION_ARCHITECTURE,
-    SUFFIX_BFS_ARCHITECTURE,
-    SUFFIX_DOT_ARCHITECTURE,
-    SUFFIX_DOT_FUSION_ARCHITECTURE,
-    SUFFIX_GOAL_ARCHITECTURE,
-    TOWER_ATTENTION_ARCHITECTURE,
+    ARCHITECTURE,
     PPOModel,
 )
 from .supervised_split import prepare_split
@@ -95,10 +88,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "auxiliary_loss_weight": 1.0,
     "model_channels": 64,
     "model_blocks": 2,
-    "model_architecture": CNN_ARCHITECTURE,
+    "model_architecture": ARCHITECTURE,
     "model_attention_blocks": 2,
     "model_attention_heads": 4,
-    "model_history_length": 0,
+    "model_history_length": 8,
     "wandb_enabled": False,
     "wandb_project": "ahcrl-meta-ahc072",
     "wandb_entity": None,
@@ -171,7 +164,7 @@ class PolicyNetwork(nn.Module):
         channels: int,
         blocks: int,
         *,
-        architecture: str = CNN_ARCHITECTURE,
+        architecture: str = ARCHITECTURE,
         attention_blocks: int = 2,
         attention_heads: int = 4,
         history_length: int = 0,
@@ -437,7 +430,7 @@ def load_policy_checkpoint(
     device: torch.device,
     model_channels: int,
     model_blocks: int,
-    model_architecture: str = CNN_ARCHITECTURE,
+    model_architecture: str = ARCHITECTURE,
     model_attention_blocks: int = 2,
     model_attention_heads: int = 4,
     model_history_length: int = 0,
@@ -450,7 +443,7 @@ def load_policy_checkpoint(
         or payload.get("model_blocks") != model_blocks
     ):
         raise ValueError("supervised checkpoint model shape does not match PPO configuration")
-    saved_architecture = payload.get("model_architecture", CNN_ARCHITECTURE)
+    saved_architecture = payload.get("model_architecture", ARCHITECTURE)
     if saved_architecture != model_architecture or model.architecture != model_architecture:
         raise ValueError(
             "supervised checkpoint model architecture does not match PPO configuration"
@@ -581,44 +574,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError("eval_temperature must be nonnegative")
     if config["optimizer"] not in {"modula", "adamw"}:
         raise ValueError("optimizer must be modula or adamw")
-    if config["model_architecture"] not in {
-        CNN_ARCHITECTURE,
-        TOWER_ATTENTION_ARCHITECTURE,
-        GRID_TOWER_ATTENTION_ARCHITECTURE,
-        SUFFIX_DOT_ARCHITECTURE,
-        SUFFIX_DOT_FUSION_ARCHITECTURE,
-        SUFFIX_GOAL_ARCHITECTURE,
-        SUFFIX_BFS_ARCHITECTURE,
-        *CANDIDATE_ARCHITECTURES,
-    }:
+    if config["model_architecture"] != ARCHITECTURE:
         raise ValueError("unsupported AHC072 model architecture")
-    if config["model_architecture"] in {
-        TOWER_ATTENTION_ARCHITECTURE,
-        GRID_TOWER_ATTENTION_ARCHITECTURE,
-        SUFFIX_DOT_ARCHITECTURE,
-        SUFFIX_DOT_FUSION_ARCHITECTURE,
-        SUFFIX_GOAL_ARCHITECTURE,
-        SUFFIX_BFS_ARCHITECTURE,
-        *CANDIDATE_ARCHITECTURES,
-    } and (config["model_channels"] % config["model_attention_heads"]):
+    if config["model_channels"] % config["model_attention_heads"]:
         raise ValueError("attention heads must divide channels")
-    if (
-        not isinstance(config["model_history_length"], int)
-        or config["model_history_length"] < 0
-        or (
-            config["model_history_length"]
-            and config["model_architecture"]
-            not in {
-                GRID_TOWER_ATTENTION_ARCHITECTURE,
-                SUFFIX_DOT_ARCHITECTURE,
-                SUFFIX_DOT_FUSION_ARCHITECTURE,
-                SUFFIX_GOAL_ARCHITECTURE,
-                SUFFIX_BFS_ARCHITECTURE,
-                *CANDIDATE_ARCHITECTURES,
-            }
-        )
-    ):
-        raise ValueError("model history requires grid tower attention architecture")
+    if not isinstance(config["model_history_length"], int) or config["model_history_length"] < 0:
+        raise ValueError("model history length must be nonnegative")
     if not math.isfinite(config["lr"]) or config["lr"] <= 0:
         raise ValueError("lr must be positive and finite")
     return argparse.Namespace(**config)

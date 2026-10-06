@@ -14,7 +14,10 @@ from pathlib import Path
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="contests/ahc-072/configs/ppo_modula.toml")
+    parser.add_argument(
+        "--config",
+        default="contests/ahc-072/configs/ppo_bc_candidate_motion_distance_returns_4096.toml",
+    )
     parser.add_argument("--init-checkpoint", type=Path, required=True)
     parser.add_argument("--steps", type=int, default=5_000_000)
     parser.add_argument("--output", type=Path, required=True)
