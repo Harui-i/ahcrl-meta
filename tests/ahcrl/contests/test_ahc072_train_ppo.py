@@ -91,7 +91,16 @@ def test_defaults_use_modula_and_proximal_ewma() -> None:
     )
 
 
-def test_rollout_actor_returns_same_logprob_as_conditioned_policy() -> None:
+def test_resume_can_reenable_compile(tmp_path: Path) -> None:
+    config = dict(DEFAULT_CONFIG)
+    config["compile"] = False
+    (tmp_path / "config.json").write_text(json.dumps(config, default=str))
+    args = parse_args(["--resume-dir", str(tmp_path), "--compile"])
+    assert args.compile
+
+
+@pytest.mark.parametrize("split_inference", [False, True])
+def test_rollout_actor_returns_same_logprob_as_conditioned_policy(split_inference: bool) -> None:
     args = parse_args(["--config", "contests/ahc-072/configs/ppo_smoke.toml"])
     model = create_model(args, torch.device("cpu"))
     floor = torch.zeros(2, 20, 20, dtype=torch.uint8)
@@ -102,9 +111,12 @@ def test_rollout_actor_returns_same_logprob_as_conditioned_policy() -> None:
     inputs = (floor, nests, stacks, mask)
     history = torch.full((2, args.model_history_length), -1, dtype=torch.long)
     with torch.inference_mode():
-        actions, logprob, source_logprob, finite, _, legal_count = train_ppo._RolloutActor(model)(
-            *inputs, history
+        result = (
+            _PPOInferenceMethods(model, compile_model=False).sample_actions(*inputs, history)
+            if split_inference
+            else train_ppo._RolloutActor(model)(*inputs, history)
         )
+        actions, logprob, source_logprob, finite, _, legal_count = result
         sources = actions // ACTIONS_PER_SOURCE
         logits = model.policy_logits(*inputs, sources, history)
         distributions = _policy_distributions(logits, mask.bool(), sources)

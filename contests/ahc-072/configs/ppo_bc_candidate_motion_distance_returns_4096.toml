@@ -13,7 +13,7 @@ checkpoint_interval_updates = 20
 critic_warmup_updates = 8
 
 [ppo]
-lr = 0.005
+lr = 0.0005
 optimizer = "modula"
 weight_decay = 0.0
 modula_momentum = 0.95

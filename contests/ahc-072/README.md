@@ -36,6 +36,13 @@ source biasと候補MLPの補正を加える。候補MLPには次を渡す。
 BFSは四近傍の床グラフ上で計算し、床・巣をキーにCPU側でキャッシュする。
 塔の変化では再計算しない。GPUとの床・巣の転送は必要。
 PyTorch custom operatorとfake実装により`torch.compile`でも利用できる。
+CPU転送を含むBFS演算はCUDA graph captureの対象から外す。
+PPOの推論・学習forwardはInductorでcompileし、CUDA graph capture/replayは無効にする。
+rollout・warmupと学習graphを併用するとactor出力が非有限になり、
+同じ入力でも学習graphなしでは正常になるケースを確認したため。
+rolloutはactor contextと条件付きheadを個別にcompileし、samplingを外側で行う。
+両headとsamplingをまとめてcompileするとbatch 512で非有限な確率が出るケースを確認したため。
+`--resume-dir ... --compile`でcompileを再有効化できる。
 BF16のmax集約をFP32で計算する理由は[備忘録](../../docs/torch_compile_max_pooling.md)を参照。
 提出用TorchScriptのC++にも同じBFS演算を登録する。
 

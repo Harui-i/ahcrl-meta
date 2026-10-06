@@ -207,6 +207,12 @@ class HybridModularOptimizer:
                 gradient = self.parameters_by_name[spec.name].grad
                 assert gradient is not None
                 self._modular_graph_gradients[spec.name] = gradient
+                # Parameters can receive their first gradient after critic-only
+                # warmup, on a step that captures rather than runs eagerly.
+                if spec.name not in self.momentum_buffers:
+                    self.momentum_buffers[spec.name] = torch.zeros_like(
+                        self.parameters_by_name[spec.name]
+                    )
             snapshots = [
                 (self.parameters_by_name[spec.name], self.parameters_by_name[spec.name].clone())
                 for spec in active_specs

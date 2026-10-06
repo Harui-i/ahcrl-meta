@@ -119,10 +119,14 @@ class _BoardEncoder(nn.Module):
         features = self.slime_embedding(colors.long()) + self.level_embedding(levels)
         if goal_deltas is None:
             raise ValueError("goal-relative sequences require per-slime goal deltas")
-        features = features + self.goal_relative(goal_deltas.float() / MAX_BOARD_SIZE)
+        features = features + self.goal_relative(
+            (goal_deltas.float() / MAX_BOARD_SIZE).to(features.dtype)
+        )
         if goal_distances is None:
             raise ValueError("BFS sequences require per-slime goal distances")
-        features = features + self.goal_distance(distance_features(goal_distances))
+        features = features + self.goal_distance(
+            distance_features(goal_distances).to(features.dtype)
+        )
         features = self.stack_sequence(features, valid)
         masked = features * valid.unsqueeze(-1).to(features.dtype)
         total = masked.sum(dim=1)
@@ -342,7 +346,9 @@ class _BoardEncoder(nn.Module):
         cells = self.cell_encoder(cell_input) + global_features[:, None, :]
         assert goal_bfs_distances is not None
         cell_distances = goal_bfs_distances.reshape(batch, MAX_COLORS, floor_area).transpose(1, 2)
-        cells = cells + self.cell_goal_distance(distance_features(cell_distances).flatten(2))
+        cells = cells + self.cell_goal_distance(
+            distance_features(cell_distances).flatten(2).to(cells.dtype)
+        )
         if stage == "cell":
             return cells, heights_grid, valid
         spatial = cells.transpose(1, 2).reshape(batch, -1, board_size, board_size)
@@ -647,7 +653,9 @@ class _CandidateActionBias(nn.Module):
         return torch.cat((motion, difference, flags), -1)
 
     def forward(self, hidden: torch.Tensor, numeric: torch.Tensor) -> torch.Tensor:
-        return self.readout(hidden + self.numeric_input(numeric)).squeeze(-1).float()
+        return (
+            self.readout(hidden + self.numeric_input(numeric.to(hidden.dtype))).squeeze(-1).float()
+        )
 
 
 class _GridCellTokenEmbedding(nn.Module):

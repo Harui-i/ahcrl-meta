@@ -40,12 +40,15 @@ def _board_distances(floor: bytes, nests: bytes, height: int, width: int) -> np.
     return result.reshape(MAX_COLORS, height, width)
 
 
-@torch.library.custom_op("ahcrl::ahc072_bfs_distances", mutates_args=())
+@torch.library.custom_op(
+    "ahcrl::ahc072_bfs_distances", mutates_args=(), tags=(torch.Tag.cudagraph_unsafe,)
+)
 def bfs_distances(floor: torch.Tensor, nests: torch.Tensor) -> torch.Tensor:
     """Return integer distances; 400 marks walls, absent nests, and unreachable cells.
 
     BFS depends only on fixed terrain and nests, not the changing slime stacks.
     The custom operator lets compiled forwards reuse the same CPU board cache.
+    Host transfers and NumPy execution must stay outside CUDA graph capture.
     """
     floors = floor.detach().to(device="cpu", dtype=torch.uint8).numpy()
     nest_boards = nests.detach().to(device="cpu", dtype=torch.uint8).numpy()

@@ -136,6 +136,7 @@ EVALUATION_CONFIG_KEYS = {
     "eval_max_operations",
 }
 RESUME_ALLOWED_OVERRIDE_KEYS = {
+    "compile",
     "total_steps",
     "max_operations",
     "gamma",
@@ -380,29 +381,35 @@ class _ModelMethod(nn.Module):
 
 
 class _RolloutActor(nn.Module):
-    """Trace both autoregressive heads and sampling in one inference graph."""
+    """Sample both autoregressive heads through the raw model."""
 
     def __init__(self, model: PPOModel) -> None:
         super().__init__()
         self.model = model
 
     def forward(self, *observations: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        mask = observations[3].bool()
-        context = self.model.actor_context(*observations)
-        source_dist = _source_distribution(context[0], mask)
-        source = source_dist.sample()
-        logits = self.model.policy_logits_from_context(observations[0], source, context)
-        distributions = _policy_distributions(logits, mask, source)
-        action = source * ACTIONS_PER_SOURCE + distributions[1].sample()
-        finite = torch.stack([torch.isfinite(part).all() for part in logits]).all()
-        return (
-            action,
-            _action_logprob(distributions, action),
-            source_dist.log_prob(source),
-            finite,
-            compact_action_mask(mask, source),
-            mask.count_nonzero(),
-        )
+        return _sample_rollout_actions(self.model, observations)
+
+
+def _sample_rollout_actions(
+    model: "PPOModel | _PPOInferenceMethods", observations: tuple[torch.Tensor, ...]
+) -> tuple[torch.Tensor, ...]:
+    mask = observations[3].bool()
+    context = model.actor_context(*observations)
+    source_dist = _source_distribution(context[0], mask)
+    source = source_dist.sample()
+    logits = model.policy_logits_from_context(observations[0], source, context)
+    distributions = _policy_distributions(logits, mask, source)
+    action = source * ACTIONS_PER_SOURCE + distributions[1].sample()
+    finite = torch.stack([torch.isfinite(part).all() for part in logits]).all()
+    return (
+        action,
+        _action_logprob(distributions, action),
+        source_dist.log_prob(source),
+        finite,
+        compact_action_mask(mask, source),
+        mask.count_nonzero(),
+    )
 
 
 class _PPOInferenceMethods(nn.Module):
@@ -411,22 +418,20 @@ class _PPOInferenceMethods(nn.Module):
     def __init__(self, model: PPOModel, *, compile_model: bool) -> None:
         super().__init__()
         methods: dict[str, nn.Module] = {
-            "sample_actions": _RolloutActor(model),
             "actor_context": _ModelMethod(model, "actor_context"),
             "policy_logits_from_context": _ModelMethod(model, "policy_logits_from_context"),
             "value_predictions": _ModelMethod(model, "value_predictions"),
         }
         if compile_model:
             for name, method in methods.items():
-                if name in ("value_predictions", "sample_actions"):
-                    compiled = torch.compile(method, mode="reduce-overhead")
-                else:
-                    compiled = torch.compile(method, options={"triton.cudagraphs": False})
+                # Keep model entry points separate from sampling: the fused
+                # rollout actor produced invalid probabilities at batch 512.
+                compiled = torch.compile(method, options={"triton.cudagraphs": False})
                 methods[name] = cast(nn.Module, compiled)
         self.methods = nn.ModuleDict(methods)
 
     def sample_actions(self, *observations: torch.Tensor) -> tuple[torch.Tensor, ...]:
-        return self.methods["sample_actions"](*observations)
+        return _sample_rollout_actions(self, observations)
 
     def actor_context(self, *observations: torch.Tensor) -> tuple[torch.Tensor, ...]:
         return self.methods["actor_context"](*observations)
@@ -1599,14 +1604,20 @@ def main() -> None:
     )
     model: nn.Module = cast(
         nn.Module,
-        torch.compile(raw_model, mode="reduce-overhead") if args.compile else raw_model,
+        # Inductor remains enabled, but training CUDA graph replay produced
+        # non-finite actor outputs when interleaved with rollout/warmup. The
+        # same inputs were finite in eager and without training graph replay.
+        # Inference entry points also disable capture; see _PPOInferenceMethods.
+        torch.compile(raw_model, options={"triton.cudagraphs": False})
+        if args.compile
+        else raw_model,
     )
     inference_model = _PPOInferenceMethods(raw_model, compile_model=args.compile)
     proximal_model: nn.Module | None = None
     if proximal_ewma is not None:
         proximal_model = cast(
             nn.Module,
-            torch.compile(proximal_ewma.model, mode="reduce-overhead")
+            torch.compile(proximal_ewma.model, options={"triton.cudagraphs": False})
             if args.compile
             else proximal_ewma.model,
         )

@@ -185,7 +185,8 @@ def test_weight_projection_is_optional_after_zero_update(project: bool) -> None:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("nesterov", [False, True])
 @pytest.mark.parametrize("project", [False, True])
-def test_cuda_graph_matches_eager_updates(nesterov: bool, project: bool) -> None:
+@pytest.mark.parametrize("warmup_steps", [0, 2])
+def test_cuda_graph_matches_eager_updates(nesterov: bool, project: bool, warmup_steps: int) -> None:
     model = _model().cuda()
     eager_master = FP32MasterWeights(model)
     graph_master = FP32MasterWeights(model)
@@ -207,7 +208,9 @@ def test_cuda_graph_matches_eager_updates(nesterov: bool, project: bool) -> None
                 eager_parameter.numel(), device="cuda", dtype=torch.float32
             ).reshape(eager_parameter.shape)
             gradient = (gradient + step).sin()
-            missing = step == 4 and index == 0
+            # The first modular weight starts receiving gradients only after
+            # warmup, during a non-diagnostic step that requires graph capture.
+            missing = index == 0 and (step < warmup_steps or step == 4)
             eager_parameter.grad = None if missing else gradient.clone()
             graph_parameter.grad = None if missing else gradient.clone()
         eager.step()

@@ -361,3 +361,24 @@ def test_candidate_return_counts_match_simulated_reversal_and_popping() -> None:
     )
     torch.testing.assert_close(numeric[..., 15:17], actual.float() / 8)
     assert numeric[..., 17:].eq(0).all()
+
+
+def test_bf16_policy_and_value_without_autocast() -> None:
+    from ahcrl.contests.ahc072.train_supervised import _action_mask
+
+    model = PPOModel(
+        channels=8, blocks=1, attention_blocks=1, attention_heads=2, history_length=8
+    ).to(dtype=torch.bfloat16)
+    floor = torch.ones(2, 20, 20, dtype=torch.uint8)
+    nests = torch.zeros_like(floor)
+    nests[:, 5, 6] = 2
+    stacks = torch.zeros(2, 8, 20, 20, dtype=torch.uint8)
+    stacks[:, :3, 5, 5] = torch.tensor([1, 2, 3], dtype=torch.uint8)
+    history = torch.full((2, 8), -1, dtype=torch.int32)
+    history[1, 0] = 105 * ACTIONS_PER_SOURCE + 3
+    logits, values = model(
+        floor, nests, stacks, _action_mask(floor, stacks), torch.tensor([105, 105]), history
+    )
+    assert all(torch.isfinite(t).all() for t in (*logits, values))
+    (logits[0].float().sum() + logits[1].float().sum() + values.float().sum()).backward()
+    assert all(p.grad is None or torch.isfinite(p.grad).all() for p in model.parameters())
