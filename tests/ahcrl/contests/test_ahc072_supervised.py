@@ -358,6 +358,10 @@ def test_short_tower_attention_supervised_training(tmp_path: Path, monkeypatch) 
         "cell_stack_sequence_v8_suffix_dot_local_fusion",
         "cell_stack_sequence_v9_suffix_goal_relative",
         "cell_stack_sequence_v10_suffix_goal_bfs",
+        "cell_stack_sequence_v11_candidate_motion",
+        "cell_stack_sequence_v12_candidate_motion_nest",
+        "cell_stack_sequence_v13_candidate_motion_distance",
+        "cell_stack_sequence_v14_candidate_motion_distance_nest",
     ],
 )
 def test_short_grid_tower_attention_supervised_training(
@@ -755,6 +759,13 @@ def test_accumulated_training_counts_optimizer_updates(tmp_path: Path, monkeypat
         ("cell_stack_sequence_v8_suffix_dot_local_fusion", "suffix_dot_local_fusion"),
         ("cell_stack_sequence_v9_suffix_goal_relative", "suffix_goal_relative"),
         ("cell_stack_sequence_v10_suffix_goal_bfs", "suffix_goal_bfs"),
+        ("cell_stack_sequence_v11_candidate_motion", "candidate_motion"),
+        ("cell_stack_sequence_v12_candidate_motion_nest", "candidate_motion_nest"),
+        ("cell_stack_sequence_v13_candidate_motion_distance", "candidate_motion_distance"),
+        (
+            "cell_stack_sequence_v14_candidate_motion_distance_nest",
+            "candidate_motion_distance_nest",
+        ),
     ],
 )
 def test_suffix_bc_checkpoint_loads_into_ppo(

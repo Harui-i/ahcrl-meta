@@ -333,6 +333,10 @@ def test_suffix_encoder_reverses_groups_and_resets_levels() -> None:
         "cell_stack_sequence_v8_suffix_dot_local_fusion",
         "cell_stack_sequence_v9_suffix_goal_relative",
         "cell_stack_sequence_v10_suffix_goal_bfs",
+        "cell_stack_sequence_v11_candidate_motion",
+        "cell_stack_sequence_v12_candidate_motion_nest",
+        "cell_stack_sequence_v13_candidate_motion_distance",
+        "cell_stack_sequence_v14_candidate_motion_distance_nest",
     ],
 )
 def test_suffix_dot_context_joint_logits_and_shared_gradients(architecture: str) -> None:
@@ -388,6 +392,10 @@ def test_suffix_dot_context_joint_logits_and_shared_gradients(architecture: str)
     if architecture in {
         "cell_stack_sequence_v9_suffix_goal_relative",
         "cell_stack_sequence_v10_suffix_goal_bfs",
+        "cell_stack_sequence_v11_candidate_motion",
+        "cell_stack_sequence_v12_candidate_motion_nest",
+        "cell_stack_sequence_v13_candidate_motion_distance",
+        "cell_stack_sequence_v14_candidate_motion_distance_nest",
     }:
         assert model.value.encoder.goal_relative is not None
         assert encoder.goal_relative is not None
@@ -400,6 +408,16 @@ def test_suffix_dot_context_joint_logits_and_shared_gradients(architecture: str)
             assert module is not None
             for parameter in module.parameters():
                 assert parameter.grad is not None and parameter.grad.abs().sum() > 0
+
+    if "candidate_motion" in architecture:
+        from ahcrl.contests.ahc072.model import _CandidateActionBias
+
+        bias = model.policy.candidate_bias
+        assert isinstance(bias, _CandidateActionBias)
+        for parameter in bias.parameters():
+            assert parameter.grad is not None and torch.isfinite(parameter.grad).all()
+        grad = bias.numeric_input.weight.grad
+        assert grad is not None and grad.abs().sum() > 0
 
 
 def test_suffix_source_bias_survives_zero_destination_keys() -> None:
@@ -488,3 +506,44 @@ def test_bfs_sequence_suffix_reversal_matches_board_encoding() -> None:
     for module in (encoder.goal_distance, encoder.goal_relative):
         assert module is not None
         assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in module.parameters())
+
+
+def test_candidate_features_ablation_sign_and_nest_endpoints() -> None:
+    from ahcrl.contests.ahc072.model import CANDIDATE_ARCHITECTURES, _CandidateActionBias
+
+    distances = torch.full((1, 12, 400), 400, dtype=torch.int16)
+    distances[0, 0, 105] = 3
+    distances[0, 0, 106] = 2
+    distances[0, 1, 105] = 4
+    distances[0, 1, 106] = 5
+    nests = torch.zeros(1, 400, dtype=torch.uint8)
+    nests[0, 105] = 1
+    nests[0, 106] = 2
+    modules = []
+    for mode in CANDIDATE_ARCHITECTURES:
+        torch.manual_seed(123)
+        module = _CandidateActionBias(8, 16, mode)
+        modules.append(module)
+        values = module.numeric_features(
+            torch.tensor([[105]]),
+            torch.tensor([[2]]),
+            torch.tensor([[0]]),
+            torch.tensor([[1]]),
+            distances,
+            nests,
+        )[0, 0]
+        torch.testing.assert_close(values[:3], torch.tensor([2 / 8, 0, 1 / 20]))
+        if module.use_distance:
+            torch.testing.assert_close(values[3:5], torch.tensor([-1 / 20, 1 / 20]))
+            assert values[5:15].eq(0).all()  # absent nests have zero delta
+        else:
+            assert values[3:15].eq(0).all()
+        if module.use_nest:
+            assert values[15] == 1  # source is nest of color 1
+            assert values[28] == 1  # destination is nest of color 2
+            assert values[15:].sum() == 2
+        else:
+            assert values[15:].eq(0).all()
+    for module in modules[1:]:
+        for key, value in modules[0].state_dict().items():
+            torch.testing.assert_close(module.state_dict()[key], value)

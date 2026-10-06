@@ -392,3 +392,28 @@ GPUからの床・巣の転送は必要。PyTorch custom operatorとfake実装�
 BC設定は `supervised_bc_suffix_goal_bfs_4096.toml`、PPO継続設定は
 `ppo_bc_suffix_goal_bfs_4096.toml`。BCのデータ・split・aux loss・BF16・4回accum・
 学習率・評価条件はv9と同じ。
+
+### v11–v14: 候補ごとのMLP補正
+
+v10のdot積headとsource biasを維持し、選択したsourceの144候補に
+候補MLPの補正logitを加える。入力は出発セル特徴、反転移動系列の表現、
+k/8、Δrow/20、Δcol/20、および以下の候補特徴。
+
+| architecture / config suffix | 追加する候補特徴 |
+| --- | --- |
+| `cell_stack_sequence_v11_candidate_motion` / `candidate_motion` | 移動量のみ |
+| `cell_stack_sequence_v12_candidate_motion_nest` / `candidate_motion_nest` | 移動量＋全12色の出発点・行き先の巣フラグ |
+| `cell_stack_sequence_v13_candidate_motion_distance` / `candidate_motion_distance` | 移動量＋全12色のBFS距離差 |
+| `cell_stack_sequence_v14_candidate_motion_distance_nest` / `candidate_motion_distance_nest` | 上記の全部 |
+
+距離差は(行き先−出発点)/20。未存在・到達不能の巣の距離差は0。
+候補MLPはセル・系列をchannel幅へ投影したものと、39個の数値特徴をchannel幅へ
+投影したものを加算し、GELU→Linear→GELU→Readoutで補正を出す。
+数値入力は移動量3、距離差12、巣フラグ24で全構成共通。
+使わない候補特徴の枠はゼロにするため、4構成のパラメータ数・初期値は同じ。
+系列の投影はkごとに一度だけ行い、144候補へ展開する。
+Criticはv10のまま。BC・PPO双方の通常推論・cached推論・joint logitsに対応する。
+
+BC設定は `supervised_bc_<config suffix>_4096.toml`、PPO設定は
+`ppo_bc_<config suffix>_4096.toml`。BCはv10と同じデータ・split・aux loss・
+BF16・4回accum・学習率・seed 0–99評価で、各5000 optimizer steps。

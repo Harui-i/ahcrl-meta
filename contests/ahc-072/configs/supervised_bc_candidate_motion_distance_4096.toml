@@ -1,0 +1,54 @@
+[training]
+dataset = "contests/ahc-072/artifacts/teacher/rulebase2_insertion_5m_seed10000.bin"
+artifact_dir = "contests/ahc-072/artifacts/supervised"
+split_manifest = "contests/ahc-072/artifacts/supervised/run_20261005_235718/split.json"
+epochs = 5
+max_steps = 5000
+batch_size = 1024
+gradient_accumulation_steps = 4
+precision = "bf16"
+log_interval_steps = 100
+validation_interval_steps = 1000
+validation_fraction = 0.1
+seed = 0
+split_seed = 0
+data_seed = 0
+exclude_eval_seeds = true
+device = "auto"
+num_workers = 0
+optimizer = "modula"
+lr = 0.005
+weight_decay = 0.0
+modula_momentum = 0.95
+modula_nesterov = false
+modula_diagnostics_interval = 10
+modula_initialize = true
+modula_project = false
+max_grad_norm = 0.5
+auxiliary_tasks = ["terrain", "height", "top", "bottom", "color_count"]
+auxiliary_loss_weight = 1.0
+
+[evaluation]
+enabled = true
+seed_start = 0
+seed_num = 100
+seed_stride = 1
+temperature = 1.0
+max_operations = 4096
+num_envs = 100
+env_workers = 0
+
+[model]
+architecture = "cell_stack_sequence_v13_candidate_motion_distance"
+channels = 64
+blocks = 2
+attention_blocks = 2
+attention_heads = 4
+history_length = 8
+
+[wandb]
+enabled = true
+mode = "online"
+project = "ahcrl-meta-ahc072"
+name = "ahc072-bc-candidate-motion-distance-rulebase2-h8-4096"
+tags = ["ahc072", "supervised", "imitation", "grid-tower-attention", "action-history", "operations-4096"]

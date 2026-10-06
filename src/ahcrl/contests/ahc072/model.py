@@ -30,6 +30,12 @@ SUFFIX_DOT_ARCHITECTURE = "cell_stack_sequence_v7_suffix_dot"
 SUFFIX_DOT_FUSION_ARCHITECTURE = "cell_stack_sequence_v8_suffix_dot_local_fusion"
 SUFFIX_GOAL_ARCHITECTURE = "cell_stack_sequence_v9_suffix_goal_relative"
 SUFFIX_BFS_ARCHITECTURE = "cell_stack_sequence_v10_suffix_goal_bfs"
+CANDIDATE_ARCHITECTURES = (
+    "cell_stack_sequence_v11_candidate_motion",
+    "cell_stack_sequence_v12_candidate_motion_nest",
+    "cell_stack_sequence_v13_candidate_motion_distance",
+    "cell_stack_sequence_v14_candidate_motion_distance_nest",
+)
 POOLING_MODES = ("mean", "sum", "max", "mean+max", "sum+max")
 FEATURE_STAGES = ("tower", "cell", "spatial")
 
@@ -991,6 +997,68 @@ class _SuffixDotActionHead(nn.Module):
         ].float()
 
 
+class _CandidateActionBias(nn.Module):
+    """Add a candidate MLP to v10; all ablations have identical parameter shapes."""
+
+    def __init__(self, channels: int, suffix_channels: int, mode: str) -> None:
+        super().__init__()
+        self.use_distance = mode in CANDIDATE_ARCHITECTURES[2:]
+        self.use_nest = mode in (CANDIDATE_ARCHITECTURES[1], CANDIDATE_ARCHITECTURES[3])
+        self.context_input = ModularLinear(channels + suffix_channels, channels, bias=False)
+        self.numeric_input = ModularLinear(3 + MAX_COLORS * 3, channels)
+        self.readout = nn.Sequential(
+            UnitGELU(),
+            ModularLinear(channels, channels),
+            UnitGELU(),
+            ModularReadoutLinear(channels, 1, bias=False),
+        )
+
+    def numeric_features(
+        self,
+        sources: torch.Tensor,
+        retained: torch.Tensor,
+        delta_rows: torch.Tensor,
+        delta_cols: torch.Tensor,
+        distances: torch.Tensor,
+        nests: torch.Tensor,
+    ) -> torch.Tensor:
+        # Shapes broadcast to (batch, candidate). Out-of-board candidates are masked later.
+        rows = sources // MAX_BOARD_SIZE + delta_rows
+        cols = sources % MAX_BOARD_SIZE + delta_cols
+        destinations = rows.clamp(0, MAX_BOARD_SIZE - 1) * MAX_BOARD_SIZE + cols.clamp(
+            0, MAX_BOARD_SIZE - 1
+        )
+        sources = sources.expand_as(destinations)
+        retained = retained.expand_as(destinations)
+        motion = torch.stack(
+            (
+                retained.float() / MAX_STACK_HEIGHT,
+                delta_rows.expand_as(destinations).float() / MAX_BOARD_SIZE,
+                delta_cols.expand_as(destinations).float() / MAX_BOARD_SIZE,
+            ),
+            -1,
+        )
+        batch, candidates = destinations.shape
+        difference = torch.zeros(batch, candidates, MAX_COLORS, device=sources.device)
+        flags = torch.zeros(batch, candidates, MAX_COLORS * 2, device=sources.device)
+        if self.use_distance:
+            before = distances.gather(2, sources[:, None].expand(-1, MAX_COLORS, -1))
+            after = distances.gather(2, destinations[:, None].expand(-1, MAX_COLORS, -1))
+            reachable = before.lt(MAX_BOARD_SIZE**2) & after.lt(MAX_BOARD_SIZE**2)
+            difference = (
+                torch.where(reachable, after - before, 0).float().transpose(1, 2) / MAX_BOARD_SIZE
+            )
+        if self.use_nest:
+            colors = torch.arange(1, MAX_COLORS + 1, device=sources.device)
+            source_nest = nests.gather(1, sources)[..., None].eq(colors)
+            destination_nest = nests.gather(1, destinations)[..., None].eq(colors)
+            flags = torch.cat((source_nest, destination_nest), -1).float()
+        return torch.cat((motion, difference, flags), -1)
+
+    def forward(self, hidden: torch.Tensor, numeric: torch.Tensor) -> torch.Tensor:
+        return self.readout(hidden + self.numeric_input(numeric)).squeeze(-1).float()
+
+
 class _GridCellTokenEmbedding(nn.Module):
     """Add learned embeddings for grid-cell type, position, and route relation."""
 
@@ -1129,6 +1197,7 @@ class _TowerActor(nn.Module):
         local_fusion: bool = False,
         goal_relative: bool = False,
         goal_bfs: bool = False,
+        candidate_mode: str | None = None,
     ) -> None:
         super().__init__()
         self.all_cells = all_cells
@@ -1159,6 +1228,11 @@ class _TowerActor(nn.Module):
             _SuffixDotActionHead(channels, self.encoder.tower_channels)
             if suffix_dot
             else _TowerActionHead(channels)
+        )
+        self.candidate_bias = (
+            _CandidateActionBias(channels, self.encoder.tower_channels, candidate_mode)
+            if candidate_mode is not None
+            else None
         )
         self.auxiliary_heads = nn.ModuleDict()
         coords = torch.stack(
@@ -1339,6 +1413,8 @@ class _TowerActor(nn.Module):
                 suffix_context = (*suffix_context, self.encoder.goal_positions(nests))
             if distances is not None:
                 suffix_context = (*suffix_context, distances.flatten(2))
+            if self.candidate_bias is not None:
+                suffix_context = (*suffix_context, nests.flatten(1))
             return suffix_context
         return context
 
@@ -1364,9 +1440,30 @@ class _TowerActor(nn.Module):
                 if self.encoder.goal_distance is not None
                 else None,
             )
-            return context[0], cast(_SuffixDotActionHead, self.head)(
-                cells, suffixes, source_ids, keys
-            )
+            head = cast(_SuffixDotActionHead, self.head)
+            logits = head(cells, suffixes, source_ids, keys)
+            if self.candidate_bias is not None:
+                retained = cast(torch.Tensor, head.retained)
+                local_context = torch.cat(
+                    (
+                        cells.gather(
+                            1, source_ids[:, None, None].expand(-1, 1, cells.shape[-1])
+                        ).expand(-1, MAX_STACK_HEIGHT, -1),
+                        suffixes,
+                    ),
+                    -1,
+                )
+                hidden = self.candidate_bias.context_input(local_context)[:, retained]
+                numeric = self.candidate_bias.numeric_features(
+                    source_ids[:, None],
+                    retained[None],
+                    cast(torch.Tensor, head.delta_rows)[None],
+                    cast(torch.Tensor, head.delta_cols)[None],
+                    context[10],
+                    context[11],
+                )
+                logits = logits + self.candidate_bias(hidden, numeric)
+            return context[0], logits
         source_logits, cells, nest_tokens, global_token, nest_ids, top_colors, heights = context
         return source_logits, self.head(
             cells, nest_tokens, nest_ids, top_colors, heights, source_ids
@@ -1403,9 +1500,21 @@ class _TowerActor(nn.Module):
         dest_rows = sources // MAX_BOARD_SIZE + cast(torch.Tensor, head.delta_rows)[local]
         dest_cols = sources % MAX_BOARD_SIZE + cast(torch.Tensor, head.delta_cols)[local]
         keys = context[8][rows, dest_rows * MAX_BOARD_SIZE + dest_cols]
-        return (head.query(features) * keys).sum(-1).float() * head.scale + head.source_bias(
+        logits = (head.query(features) * keys).sum(-1).float() * head.scale + head.source_bias(
             features
         ).squeeze(-1).float()
+        if self.candidate_bias is not None:
+            hidden = self.candidate_bias.context_input(torch.cat((source, suffix), -1))[:, None]
+            numeric = self.candidate_bias.numeric_features(
+                sources[:, None],
+                retained[:, None],
+                cast(torch.Tensor, head.delta_rows)[local, None],
+                cast(torch.Tensor, head.delta_cols)[local, None],
+                context[10][rows],
+                context[11][rows],
+            )
+            logits = logits + self.candidate_bias(hidden, numeric).squeeze(-1)
+        return logits
 
     def forward(
         self,
@@ -1545,6 +1654,7 @@ class PPOModel(nn.Module):
             SUFFIX_DOT_FUSION_ARCHITECTURE,
             SUFFIX_GOAL_ARCHITECTURE,
             SUFFIX_BFS_ARCHITECTURE,
+            *CANDIDATE_ARCHITECTURES,
         }:
             raise ValueError(f"unsupported AHC072 architecture: {architecture}")
         if context not in {"none", "attention"}:
@@ -1560,6 +1670,7 @@ class PPOModel(nn.Module):
                 SUFFIX_DOT_FUSION_ARCHITECTURE,
                 SUFFIX_GOAL_ARCHITECTURE,
                 SUFFIX_BFS_ARCHITECTURE,
+                *CANDIDATE_ARCHITECTURES,
             }
         ):
             raise ValueError("action history requires grid tower attention architecture")
@@ -1586,6 +1697,7 @@ class PPOModel(nn.Module):
             SUFFIX_DOT_FUSION_ARCHITECTURE,
             SUFFIX_GOAL_ARCHITECTURE,
             SUFFIX_BFS_ARCHITECTURE,
+            *CANDIDATE_ARCHITECTURES,
         }:
             self.policy = _TowerActor(
                 channels,
@@ -1600,15 +1712,19 @@ class PPOModel(nn.Module):
                     SUFFIX_DOT_FUSION_ARCHITECTURE,
                     SUFFIX_GOAL_ARCHITECTURE,
                     SUFFIX_BFS_ARCHITECTURE,
+                    *CANDIDATE_ARCHITECTURES,
                 },
                 local_fusion=architecture
                 in {
                     SUFFIX_DOT_FUSION_ARCHITECTURE,
                     SUFFIX_GOAL_ARCHITECTURE,
                     SUFFIX_BFS_ARCHITECTURE,
+                    *CANDIDATE_ARCHITECTURES,
                 },
-                goal_relative=architecture in {SUFFIX_GOAL_ARCHITECTURE, SUFFIX_BFS_ARCHITECTURE},
-                goal_bfs=architecture == SUFFIX_BFS_ARCHITECTURE,
+                goal_relative=architecture
+                in {SUFFIX_GOAL_ARCHITECTURE, SUFFIX_BFS_ARCHITECTURE, *CANDIDATE_ARCHITECTURES},
+                goal_bfs=architecture in {SUFFIX_BFS_ARCHITECTURE, *CANDIDATE_ARCHITECTURES},
+                candidate_mode=architecture if architecture in CANDIDATE_ARCHITECTURES else None,
             )
         else:
             self.policy = _TowerActor(channels, spatial_blocks, attention_blocks, attention_heads)
@@ -1626,6 +1742,7 @@ class PPOModel(nn.Module):
                 SUFFIX_DOT_FUSION_ARCHITECTURE,
                 SUFFIX_GOAL_ARCHITECTURE,
                 SUFFIX_BFS_ARCHITECTURE,
+                *CANDIDATE_ARCHITECTURES,
             }
             else 16,
             top_passthrough=architecture
@@ -1634,9 +1751,11 @@ class PPOModel(nn.Module):
                 SUFFIX_DOT_FUSION_ARCHITECTURE,
                 SUFFIX_GOAL_ARCHITECTURE,
                 SUFFIX_BFS_ARCHITECTURE,
+                *CANDIDATE_ARCHITECTURES,
             },
-            goal_relative=architecture in {SUFFIX_GOAL_ARCHITECTURE, SUFFIX_BFS_ARCHITECTURE},
-            goal_bfs=architecture == SUFFIX_BFS_ARCHITECTURE,
+            goal_relative=architecture
+            in {SUFFIX_GOAL_ARCHITECTURE, SUFFIX_BFS_ARCHITECTURE, *CANDIDATE_ARCHITECTURES},
+            goal_bfs=architecture in {SUFFIX_BFS_ARCHITECTURE, *CANDIDATE_ARCHITECTURES},
         )
 
     def forward(

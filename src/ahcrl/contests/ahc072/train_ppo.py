@@ -48,6 +48,7 @@ from ahcrl.training.ppo import policy_surrogate, tensor_range
 from .encoder import ACTIONS_PER_SOURCE, COMPACT_ACTION_MASK_SIZE, MAX_BOARD_SIZE
 from .evaluation_metrics import completion_metrics
 from .model import (
+    CANDIDATE_ARCHITECTURES,
     CNN_ARCHITECTURE,
     GRID_TOWER_ATTENTION_ARCHITECTURE,
     SUFFIX_BFS_ARCHITECTURE,
@@ -2010,6 +2011,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         SUFFIX_DOT_FUSION_ARCHITECTURE,
         SUFFIX_GOAL_ARCHITECTURE,
         SUFFIX_BFS_ARCHITECTURE,
+        *CANDIDATE_ARCHITECTURES,
     }:
         raise ValueError("unsupported AHC072 model architecture")
     if config["model_context"] not in {"none", "attention"}:
@@ -2025,6 +2027,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             SUFFIX_DOT_FUSION_ARCHITECTURE,
             SUFFIX_GOAL_ARCHITECTURE,
             SUFFIX_BFS_ARCHITECTURE,
+            *CANDIDATE_ARCHITECTURES,
         }
     ):
         raise ValueError("model_history_length requires grid tower attention architecture")
@@ -2045,6 +2048,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             SUFFIX_DOT_FUSION_ARCHITECTURE,
             SUFFIX_GOAL_ARCHITECTURE,
             SUFFIX_BFS_ARCHITECTURE,
+            *CANDIDATE_ARCHITECTURES,
         }
         or config["model_context"] == "attention"
     ):
