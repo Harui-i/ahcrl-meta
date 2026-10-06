@@ -375,3 +375,20 @@ uv run python3 -m ahcrl.contests.ahc072.train_gumbel \
 途中の実環境と履歴は保存せず、新しいエピソードから収集を再開する。
 再開時に変更できるのは終了ラウンド数、device、出力先、worker数、推論分割、
 checkpoint間隔、推論compile・profile・進捗表示とW&Bの有効化・名前・mode。
+
+
+### v10: 巣へのBFS距離
+
+`cell_stack_sequence_v10_suffix_goal_bfs` はv9に、四近傍の床グラフでの巣への
+最短距離を追加する。各スライムの系列入力にはその色の巣への距離、セル入力には
+全12色の巣への距離をMLP経由で加える。距離は20で割り、到達可能フラグも渡す。
+壁・未存在の巣・非連結セルは距離0と到達可能フラグ0で表す。
+盤面系列と反転移動系列は同じ距離MLPを共有する。ActorとCriticの両方に適用する。
+
+床と巣だけをキーにCPUのBFS結果をキャッシュするため、塔の変化では再計算しない。
+GPUからの床・巣の転送は必要。PyTorch custom operatorとfake実装で
+`torch.compile`のグラフ内からも利用できる。
+
+BC設定は `supervised_bc_suffix_goal_bfs_4096.toml`、PPO継続設定は
+`ppo_bc_suffix_goal_bfs_4096.toml`。BCのデータ・split・aux loss・BF16・4回accum・
+学習率・評価条件はv9と同じ。

@@ -11,6 +11,7 @@ from torch import nn
 from ahcrl.nn.fusion_blocks import SequenceStack, SpatialStack, UnitGELU
 from ahcrl.nn.modula import ModularEmbedding, ModularLinear, ModularReadoutLinear
 
+from .bfs import bfs_distances, distance_features
 from .encoder import (
     ACTION_COUNT,
     ACTIONS_PER_SOURCE,
@@ -28,6 +29,7 @@ GRID_TOWER_ATTENTION_ARCHITECTURE = "cell_stack_sequence_v6_grid_tower_attention
 SUFFIX_DOT_ARCHITECTURE = "cell_stack_sequence_v7_suffix_dot"
 SUFFIX_DOT_FUSION_ARCHITECTURE = "cell_stack_sequence_v8_suffix_dot_local_fusion"
 SUFFIX_GOAL_ARCHITECTURE = "cell_stack_sequence_v9_suffix_goal_relative"
+SUFFIX_BFS_ARCHITECTURE = "cell_stack_sequence_v10_suffix_goal_bfs"
 POOLING_MODES = ("mean", "sum", "max", "mean+max", "sum+max")
 FEATURE_STAGES = ("tower", "cell", "spatial")
 
@@ -79,6 +81,7 @@ class _BoardEncoder(nn.Module):
         sequence_blocks: int = 2,
         sequence_channels: int = 16,
         goal_relative: bool = False,
+        goal_bfs: bool = False,
     ) -> None:
         super().__init__()
         if pooling not in POOLING_MODES:
@@ -104,6 +107,24 @@ class _BoardEncoder(nn.Module):
                 ModularLinear(sequence_channels, sequence_channels, bias=False),
             )
             if goal_relative
+            else None
+        )
+        self.goal_distance = (
+            nn.Sequential(
+                ModularLinear(2, sequence_channels, bias=False),
+                UnitGELU(),
+                ModularLinear(sequence_channels, sequence_channels, bias=False),
+            )
+            if goal_bfs
+            else None
+        )
+        self.cell_goal_distance = (
+            nn.Sequential(
+                ModularLinear(MAX_COLORS * 2, channels, bias=False),
+                UnitGELU(),
+                ModularLinear(channels, channels, bias=False),
+            )
+            if goal_bfs
             else None
         )
         self.stack_sequence = SequenceStack(sequence_channels, blocks=sequence_blocks)
@@ -133,6 +154,7 @@ class _BoardEncoder(nn.Module):
         colors: torch.Tensor,
         valid: torch.Tensor,
         goal_deltas: torch.Tensor | None = None,
+        goal_distances: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Encode bottom-to-top color sequences with local, reset level positions."""
         levels = cast(torch.Tensor, self.levels)[None]
@@ -141,6 +163,10 @@ class _BoardEncoder(nn.Module):
             if goal_deltas is None:
                 raise ValueError("goal-relative sequences require per-slime goal deltas")
             features = features + self.goal_relative(goal_deltas.float() / MAX_BOARD_SIZE)
+        if self.goal_distance is not None:
+            if goal_distances is None:
+                raise ValueError("BFS sequences require per-slime goal distances")
+            features = features + self.goal_distance(distance_features(goal_distances))
         features = self.stack_sequence(features, valid)
         masked = features * valid.unsqueeze(-1).to(features.dtype)
         total = masked.sum(dim=1)
@@ -160,6 +186,7 @@ class _BoardEncoder(nn.Module):
         colors: torch.Tensor,
         heights: torch.Tensor,
         goal_deltas: torch.Tensor | None = None,
+        goal_distances: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return one encoded reversed flying group for each retained count k."""
         batch = colors.shape[0]
@@ -176,10 +203,16 @@ class _BoardEncoder(nn.Module):
             )
             suffix_deltas = reversed_deltas[:, None].expand(-1, MAX_STACK_HEIGHT, -1, -1)
             suffix_deltas = suffix_deltas.reshape(-1, MAX_STACK_HEIGHT, 2)
+        suffix_distances = None
+        if goal_distances is not None:
+            reversed_distances = goal_distances.gather(1, indices.clamp_min(0))
+            suffix_distances = reversed_distances[:, None].expand(-1, MAX_STACK_HEIGHT, -1)
+            suffix_distances = suffix_distances.reshape(-1, MAX_STACK_HEIGHT)
         encoded = self.encode_sequence(
             sequences.reshape(-1, MAX_STACK_HEIGHT),
             valid.reshape(-1, MAX_STACK_HEIGHT),
             suffix_deltas,
+            suffix_distances,
         )
         return encoded.reshape(batch, MAX_STACK_HEIGHT, -1)
 
@@ -197,6 +230,14 @@ class _BoardEncoder(nn.Module):
         goals = positions.gather(1, colors.long()[..., None].expand(-1, -1, 2))
         origins = torch.stack((sources // self.board_size, sources % self.board_size), -1)
         return (goals - origins[:, None]) * colors.gt(0)[..., None]
+
+    def sequence_goal_distances(
+        self, distances: torch.Tensor, colors: torch.Tensor, sources: torch.Tensor
+    ) -> torch.Tensor:
+        per_color = distances.gather(2, sources[:, None, None].expand(-1, MAX_COLORS, 1)).squeeze(
+            -1
+        )
+        return per_color.gather(1, (colors.long() - 1).clamp_min(0))
 
     @staticmethod
     def _infer_height(stacks: torch.Tensor, action_mask: torch.Tensor) -> torch.Tensor:
@@ -229,9 +270,15 @@ class _BoardEncoder(nn.Module):
         nests: torch.Tensor,
         stacks: torch.Tensor,
         action_mask: torch.Tensor,
+        goal_bfs_distances: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         features, heights, valid = self.forward_features(
-            floor, nests, stacks, stage="spatial", action_mask=action_mask
+            floor,
+            nests,
+            stacks,
+            stage="spatial",
+            action_mask=action_mask,
+            goal_bfs_distances=goal_bfs_distances,
         )
         return (
             features.transpose(1, 2).reshape(floor.shape[0], -1, self.board_size, self.board_size),
@@ -247,6 +294,7 @@ class _BoardEncoder(nn.Module):
         *,
         stage: str = "spatial",
         action_mask: torch.Tensor | None = None,
+        goal_bfs_distances: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Read one stage as (batch, cell, channel), without prediction shortcuts."""
         if stage not in FEATURE_STAGES:
@@ -283,9 +331,17 @@ class _BoardEncoder(nn.Module):
             ids = torch.arange(floor_area, device=device)
             origins = torch.stack((ids // board_size, ids % board_size), -1)
             goal_deltas = (goals - origins[None, :, None]).reshape(-1, MAX_STACK_HEIGHT, 2)
-        stack_features = self.encode_sequence(sequence_colors, sequence_mask, goal_deltas).reshape(
-            batch, floor_area, -1
-        )
+        sequence_distances = None
+        if self.goal_distance is not None:
+            if goal_bfs_distances is None:
+                goal_bfs_distances = bfs_distances(floor, nests)
+            assert goal_bfs_distances is not None
+            distances = goal_bfs_distances.reshape(batch, MAX_COLORS, floor_area)
+            sequence_distances = distances.gather(1, (colors - 1).clamp_min(0))
+            sequence_distances = sequence_distances.permute(0, 2, 1).reshape(-1, MAX_STACK_HEIGHT)
+        stack_features = self.encode_sequence(
+            sequence_colors, sequence_mask, goal_deltas, sequence_distances
+        ).reshape(batch, floor_area, -1)
         feature_dtype = stack_features.dtype
 
         top_index = (heights - 1).clamp_min(0).unsqueeze(1)
@@ -337,6 +393,12 @@ class _BoardEncoder(nn.Module):
         remaining_count = heights.sum(dim=1, keepdim=True).to(cell_input.dtype) / BOARD_AREA
         global_features = self.global_encoder(torch.cat((remaining, remaining_count), dim=-1))
         cells = self.cell_encoder(cell_input) + global_features[:, None, :]
+        if self.cell_goal_distance is not None:
+            assert goal_bfs_distances is not None
+            cell_distances = goal_bfs_distances.reshape(batch, MAX_COLORS, floor_area).transpose(
+                1, 2
+            )
+            cells = cells + self.cell_goal_distance(distance_features(cell_distances).flatten(2))
         if stage == "cell":
             return cells, heights_grid, valid
         spatial = cells.transpose(1, 2).reshape(batch, -1, board_size, board_size)
@@ -354,7 +416,15 @@ class _BoardEncoder(nn.Module):
         if stage != "spatial":
             unused.append("spatial")
         if stage == "tower":
-            unused.extend(("floor_embedding", "nest_embedding", "cell_encoder", "global_encoder"))
+            unused.extend(
+                (
+                    "floor_embedding",
+                    "nest_embedding",
+                    "cell_encoder",
+                    "global_encoder",
+                    "cell_goal_distance",
+                )
+            )
         for name in unused:
             delattr(self, name)
 
@@ -722,9 +792,16 @@ class _AttentionBoardEncoder(_BoardEncoder):
             args[0], attention_blocks, attention_heads, attention_scaling
         )
 
-    def forward_features(self, floor, nests, stacks, *, stage="spatial", action_mask=None):
+    def forward_features(
+        self, floor, nests, stacks, *, stage="spatial", action_mask=None, goal_bfs_distances=None
+    ):
         features, heights, valid = super().forward_features(
-            floor, nests, stacks, stage=stage, action_mask=action_mask
+            floor,
+            nests,
+            stacks,
+            stage=stage,
+            action_mask=action_mask,
+            goal_bfs_distances=goal_bfs_distances,
         )
         if stage == "spatial":
             features = self.context(features, valid.flatten(1).bool())
@@ -1051,6 +1128,7 @@ class _TowerActor(nn.Module):
         suffix_dot: bool = False,
         local_fusion: bool = False,
         goal_relative: bool = False,
+        goal_bfs: bool = False,
     ) -> None:
         super().__init__()
         self.all_cells = all_cells
@@ -1062,6 +1140,7 @@ class _TowerActor(nn.Module):
             sequence_channels=channels if suffix_dot else 16,
             top_passthrough=not suffix_dot,
             goal_relative=goal_relative,
+            goal_bfs=goal_bfs,
         )
         self.token_input = nn.Sequential(ModularLinear(channels + 4, channels), UnitGELU())
         self.cell_token_input = (
@@ -1098,8 +1177,11 @@ class _TowerActor(nn.Module):
         stacks: torch.Tensor,
         action_mask: torch.Tensor,
         history: torch.Tensor | None = None,
+        goal_bfs_distances: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        spatial, heights_grid, valid_grid = self.encoder(floor, nests, stacks, action_mask)
+        spatial, heights_grid, valid_grid = self.encoder(
+            floor, nests, stacks, action_mask, goal_bfs_distances
+        )
         batch, channels = spatial.shape[:2]
         cells = spatial.flatten(2).transpose(1, 2)
         heights = heights_grid.flatten(1)
@@ -1233,8 +1315,9 @@ class _TowerActor(nn.Module):
         action_mask: torch.Tensor,
         history: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ...]:
+        distances = bfs_distances(floor, nests) if self.encoder.goal_distance is not None else None
         cells, nest_tokens, global_token, nest_ids, top_colors = self._context(
-            floor, nests, stacks, action_mask, history
+            floor, nests, stacks, action_mask, history, distances
         )
         heights = stacks.reshape(stacks.shape[0], MAX_STACK_HEIGHT, BOARD_AREA).ne(0).sum(1)
         context = (
@@ -1253,7 +1336,9 @@ class _TowerActor(nn.Module):
                 cast(_SuffixDotActionHead, self.head).key(cells),
             )
             if self.encoder.goal_relative is not None:
-                return (*suffix_context, self.encoder.goal_positions(nests))
+                suffix_context = (*suffix_context, self.encoder.goal_positions(nests))
+            if distances is not None:
+                suffix_context = (*suffix_context, distances.flatten(2))
             return suffix_context
         return context
 
@@ -1274,6 +1359,9 @@ class _TowerActor(nn.Module):
                 heights.gather(1, source_ids[:, None]).squeeze(1),
                 self.encoder.sequence_goal_deltas(context[9], colors, source_ids)
                 if self.encoder.goal_relative is not None
+                else None,
+                self.encoder.sequence_goal_distances(context[10], colors, source_ids)
+                if self.encoder.goal_distance is not None
                 else None,
             )
             return context[0], cast(_SuffixDotActionHead, self.head)(
@@ -1303,6 +1391,9 @@ class _TowerActor(nn.Module):
             valid,
             self.encoder.sequence_goal_deltas(context[9][rows], sequence_colors, sources)
             if self.encoder.goal_relative is not None
+            else None,
+            self.encoder.sequence_goal_distances(context[10][rows], sequence_colors, sources)
+            if self.encoder.goal_distance is not None
             else None,
         )
         source = context[1][rows, sources]
@@ -1373,6 +1464,7 @@ class _Critic(nn.Module):
         sequence_channels: int = 16,
         top_passthrough: bool = True,
         goal_relative: bool = False,
+        goal_bfs: bool = False,
     ) -> None:
         super().__init__()
         self.encoder = (
@@ -1386,6 +1478,7 @@ class _Critic(nn.Module):
                 sequence_channels=sequence_channels,
                 top_passthrough=top_passthrough,
                 goal_relative=goal_relative,
+                goal_bfs=goal_bfs,
             )
             if context == "attention"
             else _BoardEncoder(
@@ -1395,6 +1488,7 @@ class _Critic(nn.Module):
                 sequence_channels=sequence_channels,
                 top_passthrough=top_passthrough,
                 goal_relative=goal_relative,
+                goal_bfs=goal_bfs,
             )
         )
         self.head = nn.Sequential(
@@ -1450,6 +1544,7 @@ class PPOModel(nn.Module):
             SUFFIX_DOT_ARCHITECTURE,
             SUFFIX_DOT_FUSION_ARCHITECTURE,
             SUFFIX_GOAL_ARCHITECTURE,
+            SUFFIX_BFS_ARCHITECTURE,
         }:
             raise ValueError(f"unsupported AHC072 architecture: {architecture}")
         if context not in {"none", "attention"}:
@@ -1464,6 +1559,7 @@ class PPOModel(nn.Module):
                 SUFFIX_DOT_ARCHITECTURE,
                 SUFFIX_DOT_FUSION_ARCHITECTURE,
                 SUFFIX_GOAL_ARCHITECTURE,
+                SUFFIX_BFS_ARCHITECTURE,
             }
         ):
             raise ValueError("action history requires grid tower attention architecture")
@@ -1489,6 +1585,7 @@ class PPOModel(nn.Module):
             SUFFIX_DOT_ARCHITECTURE,
             SUFFIX_DOT_FUSION_ARCHITECTURE,
             SUFFIX_GOAL_ARCHITECTURE,
+            SUFFIX_BFS_ARCHITECTURE,
         }:
             self.policy = _TowerActor(
                 channels,
@@ -1502,10 +1599,16 @@ class PPOModel(nn.Module):
                     SUFFIX_DOT_ARCHITECTURE,
                     SUFFIX_DOT_FUSION_ARCHITECTURE,
                     SUFFIX_GOAL_ARCHITECTURE,
+                    SUFFIX_BFS_ARCHITECTURE,
                 },
                 local_fusion=architecture
-                in {SUFFIX_DOT_FUSION_ARCHITECTURE, SUFFIX_GOAL_ARCHITECTURE},
-                goal_relative=architecture == SUFFIX_GOAL_ARCHITECTURE,
+                in {
+                    SUFFIX_DOT_FUSION_ARCHITECTURE,
+                    SUFFIX_GOAL_ARCHITECTURE,
+                    SUFFIX_BFS_ARCHITECTURE,
+                },
+                goal_relative=architecture in {SUFFIX_GOAL_ARCHITECTURE, SUFFIX_BFS_ARCHITECTURE},
+                goal_bfs=architecture == SUFFIX_BFS_ARCHITECTURE,
             )
         else:
             self.policy = _TowerActor(channels, spatial_blocks, attention_blocks, attention_heads)
@@ -1518,15 +1621,22 @@ class PPOModel(nn.Module):
             attention_heads=attention_heads,
             sequence_channels=channels
             if architecture
-            in {SUFFIX_DOT_ARCHITECTURE, SUFFIX_DOT_FUSION_ARCHITECTURE, SUFFIX_GOAL_ARCHITECTURE}
+            in {
+                SUFFIX_DOT_ARCHITECTURE,
+                SUFFIX_DOT_FUSION_ARCHITECTURE,
+                SUFFIX_GOAL_ARCHITECTURE,
+                SUFFIX_BFS_ARCHITECTURE,
+            }
             else 16,
             top_passthrough=architecture
             not in {
                 SUFFIX_DOT_ARCHITECTURE,
                 SUFFIX_DOT_FUSION_ARCHITECTURE,
                 SUFFIX_GOAL_ARCHITECTURE,
+                SUFFIX_BFS_ARCHITECTURE,
             },
-            goal_relative=architecture == SUFFIX_GOAL_ARCHITECTURE,
+            goal_relative=architecture in {SUFFIX_GOAL_ARCHITECTURE, SUFFIX_BFS_ARCHITECTURE},
+            goal_bfs=architecture == SUFFIX_BFS_ARCHITECTURE,
         )
 
     def forward(

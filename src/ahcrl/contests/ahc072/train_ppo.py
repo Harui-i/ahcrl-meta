@@ -50,6 +50,7 @@ from .evaluation_metrics import completion_metrics
 from .model import (
     CNN_ARCHITECTURE,
     GRID_TOWER_ATTENTION_ARCHITECTURE,
+    SUFFIX_BFS_ARCHITECTURE,
     SUFFIX_DOT_ARCHITECTURE,
     SUFFIX_DOT_FUSION_ARCHITECTURE,
     SUFFIX_GOAL_ARCHITECTURE,
@@ -2008,6 +2009,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         SUFFIX_DOT_ARCHITECTURE,
         SUFFIX_DOT_FUSION_ARCHITECTURE,
         SUFFIX_GOAL_ARCHITECTURE,
+        SUFFIX_BFS_ARCHITECTURE,
     }:
         raise ValueError("unsupported AHC072 model architecture")
     if config["model_context"] not in {"none", "attention"}:
@@ -2022,6 +2024,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             SUFFIX_DOT_ARCHITECTURE,
             SUFFIX_DOT_FUSION_ARCHITECTURE,
             SUFFIX_GOAL_ARCHITECTURE,
+            SUFFIX_BFS_ARCHITECTURE,
         }
     ):
         raise ValueError("model_history_length requires grid tower attention architecture")
@@ -2041,6 +2044,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             SUFFIX_DOT_ARCHITECTURE,
             SUFFIX_DOT_FUSION_ARCHITECTURE,
             SUFFIX_GOAL_ARCHITECTURE,
+            SUFFIX_BFS_ARCHITECTURE,
         }
         or config["model_context"] == "attention"
     ):

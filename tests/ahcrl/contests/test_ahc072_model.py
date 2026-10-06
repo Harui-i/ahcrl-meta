@@ -332,6 +332,7 @@ def test_suffix_encoder_reverses_groups_and_resets_levels() -> None:
         "cell_stack_sequence_v7_suffix_dot",
         "cell_stack_sequence_v8_suffix_dot_local_fusion",
         "cell_stack_sequence_v9_suffix_goal_relative",
+        "cell_stack_sequence_v10_suffix_goal_bfs",
     ],
 )
 def test_suffix_dot_context_joint_logits_and_shared_gradients(architecture: str) -> None:
@@ -384,11 +385,21 @@ def test_suffix_dot_context_joint_logits_and_shared_gradients(architecture: str)
     specs = build_modula_parameter_specs(model)
     assert len(specs) == len(list(model.parameters()))
     assert len({spec.name for spec in specs}) == len(specs)
-    if architecture == "cell_stack_sequence_v9_suffix_goal_relative":
+    if architecture in {
+        "cell_stack_sequence_v9_suffix_goal_relative",
+        "cell_stack_sequence_v10_suffix_goal_bfs",
+    }:
         assert model.value.encoder.goal_relative is not None
         assert encoder.goal_relative is not None
         for parameter in encoder.goal_relative.parameters():
             assert parameter.grad is not None and parameter.grad.abs().sum() > 0
+
+    if architecture == "cell_stack_sequence_v10_suffix_goal_bfs":
+        assert model.value.encoder.goal_distance is not None
+        for module in (encoder.goal_distance, encoder.cell_goal_distance):
+            assert module is not None
+            for parameter in module.parameters():
+                assert parameter.grad is not None and parameter.grad.abs().sum() > 0
 
 
 def test_suffix_source_bias_survives_zero_destination_keys() -> None:
@@ -421,3 +432,59 @@ def test_local_context_fusion_keeps_local_path_when_context_is_constant() -> Non
     assert local.grad is not None and local.grad.abs().sum() > 0
     assert fusion.project.weight.grad is not None
     assert fusion.local_norm.weight.grad is not None
+
+
+def test_bfs_maze_distances_reachability_and_cache() -> None:
+    from ahcrl.contests.ahc072.bfs import (
+        UNREACHABLE,
+        _board_distances,
+        bfs_distances,
+        distance_features,
+    )
+
+    floor = torch.ones(1, 5, 5, dtype=torch.uint8)
+    floor[:, :4, 2] = 0
+    floor[:, 0, 0] = 1
+    floor[:, 0, 1] = 0
+    floor[:, 1, 0] = 0
+    nests = torch.zeros_like(floor)
+    nests[:, 0, 3] = 1
+    nests[:, 0, 0] = 2  # isolated by walls
+    _board_distances.cache_clear()
+    distances = bfs_distances(floor, nests)
+    assert distances[0, 0, 2, 1] == 8  # Manhattan distance is only 4
+    assert distances[0, 0, 0, 0] == UNREACHABLE
+    assert distances[0, 1, 0, 0] == 0
+    assert distances[0, 2].eq(UNREACHABLE).all()  # missing nest
+    features = distance_features(distances)
+    assert features[0, 0, 2, 1, 0] == 8 / 20
+    assert features[0, 0, 0, 0].eq(0).all()
+    torch.testing.assert_close(bfs_distances(floor, nests), distances)
+    assert _board_distances.cache_info().hits == 1
+    nests[:, 0, 3] = 3
+    assert bfs_distances(floor, nests)[0, 0].eq(UNREACHABLE).all()
+
+
+def test_bfs_sequence_suffix_reversal_matches_board_encoding() -> None:
+    from ahcrl.contests.ahc072.model import _BoardEncoder
+
+    encoder = _BoardEncoder(
+        8, 1, sequence_channels=8, top_passthrough=False, goal_relative=True, goal_bfs=True
+    )
+    colors = torch.tensor([[1, 2, 3, 0, 0, 0, 0, 0]])
+    heights = torch.tensor([3])
+    deltas = torch.randn(1, 8, 2)
+    distances = torch.tensor([[5, 12, 400, 0, 0, 0, 0, 0]])
+    actual = encoder.reversed_suffixes(colors, heights, deltas, distances)
+    reversed_colors = torch.tensor([[3, 2, 1, 0, 0, 0, 0, 0]])
+    valid = torch.tensor([[True, True, True, False, False, False, False, False]])
+    reversed_deltas = deltas.clone()
+    reversed_deltas[:, :3] = deltas[:, :3].flip(1)
+    expected = encoder.encode_sequence(
+        reversed_colors, valid, reversed_deltas, torch.tensor([[400, 12, 5, 0, 0, 0, 0, 0]])
+    )
+    torch.testing.assert_close(actual[:, 0], expected)
+    actual.sum().backward()
+    for module in (encoder.goal_distance, encoder.goal_relative):
+        assert module is not None
+        assert all(p.grad is not None and p.grad.abs().sum() > 0 for p in module.parameters())
