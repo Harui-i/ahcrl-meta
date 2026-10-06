@@ -394,12 +394,15 @@ def test_suffix_encoder_reverses_groups_and_resets_levels() -> None:
     assert actual[0, 3:].eq(0).all() and actual[1, 1:].eq(0).all()
 
 
-def test_suffix_dot_context_joint_logits_and_shared_gradients() -> None:
-    from ahcrl.contests.ahc072.model import SUFFIX_DOT_ARCHITECTURE
+@pytest.mark.parametrize(
+    "architecture",
+    ["cell_stack_sequence_v7_suffix_dot", "cell_stack_sequence_v8_suffix_dot_local_fusion"],
+)
+def test_suffix_dot_context_joint_logits_and_shared_gradients(architecture: str) -> None:
     from ahcrl.contests.ahc072.train_supervised import _action_mask
 
     model = PPOModel(
-        architecture=SUFFIX_DOT_ARCHITECTURE,
+        architecture=architecture,
         channels=8,
         blocks=1,
         attention_blocks=1,
@@ -462,3 +465,18 @@ def test_suffix_source_bias_survives_zero_destination_keys() -> None:
     logits.sum().backward()
     assert head.source_bias.weight.grad is not None
     assert head.source_bias.weight.grad.abs().sum() > 0
+
+
+def test_local_context_fusion_keeps_local_path_when_context_is_constant() -> None:
+    from ahcrl.contests.ahc072.model import _LocalContextFusion
+
+    fusion = _LocalContextFusion(8)
+    local = torch.randn(2, 3, 8, requires_grad=True)
+    context = torch.zeros_like(local)
+    output = fusion(local, context)
+    changed = fusion(local.flip(-1), context)
+    assert not torch.allclose(output, changed)
+    output.square().sum().backward()
+    assert local.grad is not None and local.grad.abs().sum() > 0
+    assert fusion.project.weight.grad is not None
+    assert fusion.local_norm.weight.grad is not None

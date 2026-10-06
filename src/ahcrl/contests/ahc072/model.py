@@ -34,6 +34,7 @@ CNN_ARCHITECTURE = "cell_stack_sequence_v4_source_conditioned"
 TOWER_ATTENTION_ARCHITECTURE = "cell_stack_sequence_v5_tower_attention"
 GRID_TOWER_ATTENTION_ARCHITECTURE = "cell_stack_sequence_v6_grid_tower_attention"
 SUFFIX_DOT_ARCHITECTURE = "cell_stack_sequence_v7_suffix_dot"
+SUFFIX_DOT_FUSION_ARCHITECTURE = "cell_stack_sequence_v8_suffix_dot_local_fusion"
 POOLING_MODES = ("mean", "sum", "max", "mean+max", "sum+max")
 FEATURE_STAGES = ("tower", "cell", "spatial")
 
@@ -1192,6 +1193,33 @@ class _ActionHistoryAttention(nn.Module):
         return ModulaGraphNode("sequence", (embeddings, projections, node("output")))
 
 
+class _LocalContextFusion(nn.Module):
+    """Preserve local cell information alongside the attended context."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.local_norm = nn.LayerNorm(channels)
+        self.context_norm = nn.LayerNorm(channels)
+        self.project = ModularLinear(channels * 2, channels)
+
+    def forward(self, local: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
+        return self.project(torch.cat((self.local_norm(local), self.context_norm(context)), -1))
+
+    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
+        def node(name: str) -> ModulaGraphNode:
+            return module_to_modula_graph(
+                getattr(self, name), f"{prefix}.{name}" if prefix else name
+            )
+
+        return ModulaGraphNode(
+            "sequence",
+            (
+                ModulaGraphNode("parallel", (node("local_norm"), node("context_norm"))),
+                node("project"),
+            ),
+        )
+
+
 class _TowerActor(nn.Module):
     def __init__(
         self,
@@ -1203,10 +1231,12 @@ class _TowerActor(nn.Module):
         all_cells: bool = False,
         history_length: int = 0,
         suffix_dot: bool = False,
+        local_fusion: bool = False,
     ) -> None:
         super().__init__()
         self.all_cells = all_cells
         self.suffix_dot = suffix_dot
+        self.local_context_fusion = _LocalContextFusion(channels) if local_fusion else None
         self.encoder = _BoardEncoder(
             channels,
             spatial_blocks,
@@ -1303,8 +1333,11 @@ class _TowerActor(nn.Module):
                 tokens = tokens + self.history_attention(tokens, history) * token_valid.unsqueeze(
                     -1
                 )
+            context_cells = tokens[:, :BOARD_AREA]
+            if self.local_context_fusion is not None:
+                context_cells = self.local_context_fusion(cells, context_cells)
             return (
-                tokens[:, :BOARD_AREA],
+                context_cells,
                 tokens[:, BOARD_AREA : BOARD_AREA + MAX_COLORS],
                 tokens[:, -1:],
                 nest_ids,
@@ -1533,6 +1566,14 @@ class _TowerActor(nn.Module):
             )
         if include_history and self.history_attention is not None:
             context = ModulaGraphNode("residual", (context, node("history_attention")))
+        if self.local_context_fusion is not None:
+            context = ModulaGraphNode(
+                "sequence",
+                (
+                    ModulaGraphNode("parallel", (ModulaGraphNode("bond"), context)),
+                    node("local_context_fusion"),
+                ),
+            )
         heads = ModulaGraphNode(
             "parallel",
             (
@@ -1659,6 +1700,7 @@ class PPOModel(nn.Module):
             TOWER_ATTENTION_ARCHITECTURE,
             GRID_TOWER_ATTENTION_ARCHITECTURE,
             SUFFIX_DOT_ARCHITECTURE,
+            SUFFIX_DOT_FUSION_ARCHITECTURE,
         }:
             raise ValueError(f"unsupported AHC072 architecture: {architecture}")
         if context not in {"none", "attention"}:
@@ -1667,7 +1709,12 @@ class PPOModel(nn.Module):
             raise ValueError("cell attention context requires CNN architecture")
         if history_length < 0 or (
             history_length
-            and architecture not in {GRID_TOWER_ATTENTION_ARCHITECTURE, SUFFIX_DOT_ARCHITECTURE}
+            and architecture
+            not in {
+                GRID_TOWER_ATTENTION_ARCHITECTURE,
+                SUFFIX_DOT_ARCHITECTURE,
+                SUFFIX_DOT_FUSION_ARCHITECTURE,
+            }
         ):
             raise ValueError("action history requires grid tower attention architecture")
         if blocks is not None:
@@ -1687,7 +1734,11 @@ class PPOModel(nn.Module):
                 attention_blocks=attention_blocks,
                 attention_heads=attention_heads,
             )
-        elif architecture in {GRID_TOWER_ATTENTION_ARCHITECTURE, SUFFIX_DOT_ARCHITECTURE}:
+        elif architecture in {
+            GRID_TOWER_ATTENTION_ARCHITECTURE,
+            SUFFIX_DOT_ARCHITECTURE,
+            SUFFIX_DOT_FUSION_ARCHITECTURE,
+        }:
             self.policy = _TowerActor(
                 channels,
                 spatial_blocks,
@@ -1695,7 +1746,9 @@ class PPOModel(nn.Module):
                 attention_heads,
                 all_cells=True,
                 history_length=history_length,
-                suffix_dot=architecture == SUFFIX_DOT_ARCHITECTURE,
+                suffix_dot=architecture
+                in {SUFFIX_DOT_ARCHITECTURE, SUFFIX_DOT_FUSION_ARCHITECTURE},
+                local_fusion=architecture == SUFFIX_DOT_FUSION_ARCHITECTURE,
             )
         else:
             self.policy = _TowerActor(channels, spatial_blocks, attention_blocks, attention_heads)
@@ -1706,8 +1759,11 @@ class PPOModel(nn.Module):
             context=context,
             attention_blocks=attention_blocks,
             attention_heads=attention_heads,
-            sequence_channels=channels if architecture == SUFFIX_DOT_ARCHITECTURE else 16,
-            top_passthrough=architecture != SUFFIX_DOT_ARCHITECTURE,
+            sequence_channels=channels
+            if architecture in {SUFFIX_DOT_ARCHITECTURE, SUFFIX_DOT_FUSION_ARCHITECTURE}
+            else 16,
+            top_passthrough=architecture
+            not in {SUFFIX_DOT_ARCHITECTURE, SUFFIX_DOT_FUSION_ARCHITECTURE},
         )
         validate_modula_graph(self.modula_graph())
 

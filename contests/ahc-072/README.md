@@ -178,6 +178,34 @@ PPO継続には `configs/ppo_bc_suffix_dot_4096.toml` と、同構成の
 `--init-checkpoint <run>/checkpoints/policy_best_score.pt` を使う。
 このPPO設定はcritic warmup 8更新を含む50M steps。
 
+### 局所セル特徴とAttention文脈の融合
+
+`cell_stack_sequence_v8_suffix_dot_local_fusion` はv7の内積head・source bias・
+塔の幅・上端shortcut除去を維持し、Attentionと履歴処理後のセル特徴に
+局所特徴を融合する。空間CNN後・token embedding前のセル特徴をlocal、
+Attentionと履歴処理後をcontextとして、
+`final_cell = Linear(concat(LayerNorm(local), LayerNorm(context)))` を使う。
+aux・source head・着地点key・queryの出発点特徴は同じfinal_cellを参照する。
+巣/global tokenと反転suffixの処理はv7のまま。
+
+比較設定は `supervised_bc_suffix_dot_local_fusion_4096.toml`、PPO継続設定は
+`ppo_bc_suffix_dot_local_fusion_4096.toml`。データ・split・学習条件はv7と揃え、
+新規初期化で実行する。v7/v8はarchitectureを分けてcheckpointの取り違えを防ぐ。
+
+### Modulaの更新配分を無効にする比較
+
+`[training] modula_mass_allocation = false` は各パラメータの更新係数を1にし、
+mass比率と後段sensitivityによるスケーリングを無効にする。層ごとのgeometry・
+初期化・勾配変換・momentumは維持する。zero-massによる凍結は維持し、graphは
+パラメータ分類・検査に使う。graph由来のtarget norm overridesとの併用は拒否する。
+
+`supervised_bc_suffix_dot_local_fusion_no_mass_4096.toml` はv8と同じデータ・split・
+aux・BF16・accumulation 4・10000更新で、新規初期化から比較する。
+配分を外すと更新スケールが変わるため、LRは0.5から0.005に変更する。
+従来のaux headの実効係数0.5 × 0.01351 ≈ 0.00676に近い大きさに設定している。
+PPO継続用の `ppo_bc_suffix_dot_local_fusion_no_mass_4096.toml` も同じ配分設定を使い、
+`modula_history_separate_allocation` は無効にする。
+
 ## PPO教師によるBC比較とcritic warmup
 
 job 550の500万行動データを使う比較設定は次の5組。BC/PPOとも履歴8手、

@@ -351,7 +351,12 @@ def test_short_tower_attention_supervised_training(tmp_path: Path, monkeypatch) 
 
 
 @pytest.mark.parametrize(
-    "architecture", [GRID_TOWER_ATTENTION_ARCHITECTURE, "cell_stack_sequence_v7_suffix_dot"]
+    "architecture",
+    [
+        GRID_TOWER_ATTENTION_ARCHITECTURE,
+        "cell_stack_sequence_v7_suffix_dot",
+        "cell_stack_sequence_v8_suffix_dot_local_fusion",
+    ],
 )
 def test_short_grid_tower_attention_supervised_training(
     tmp_path: Path, monkeypatch, architecture: str
@@ -741,15 +746,23 @@ def test_accumulated_training_counts_optimizer_updates(tmp_path: Path, monkeypat
     assert all(torch.isfinite(value).all() for value in saved["policy"].values())
 
 
-def test_suffix_bc_checkpoint_loads_into_ppo(tmp_path: Path) -> None:
-    from ahcrl.contests.ahc072.model import SUFFIX_DOT_ARCHITECTURE
+@pytest.mark.parametrize(
+    "architecture,config_label",
+    [
+        ("cell_stack_sequence_v7_suffix_dot", "suffix_dot"),
+        ("cell_stack_sequence_v8_suffix_dot_local_fusion", "suffix_dot_local_fusion"),
+    ],
+)
+def test_suffix_bc_checkpoint_loads_into_ppo(
+    tmp_path: Path, architecture: str, config_label: str
+) -> None:
     from ahcrl.contests.ahc072.train_ppo import parse_args as ppo_args
     from ahcrl.contests.ahc072.train_supervised import save_policy_checkpoint
 
     args = parse_args(
         [
             "--config",
-            "contests/ahc-072/configs/supervised_bc_suffix_dot_4096.toml",
+            f"contests/ahc-072/configs/supervised_bc_{config_label}_4096.toml",
             "--model-channels",
             "8",
             "--model-blocks",
@@ -763,16 +776,16 @@ def test_suffix_bc_checkpoint_loads_into_ppo(tmp_path: Path) -> None:
     ppo_config = ppo_args(
         [
             "--config",
-            "contests/ahc-072/configs/ppo_bc_suffix_dot_4096.toml",
+            f"contests/ahc-072/configs/ppo_bc_{config_label}_4096.toml",
             "--init-checkpoint",
             str(tmp_path / "policy_best_score.pt"),
         ]
     )
-    assert ppo_config.model_architecture == args.model_architecture == SUFFIX_DOT_ARCHITECTURE
+    assert ppo_config.model_architecture == args.model_architecture == architecture
     model = PolicyNetwork(
         8,
         1,
-        architecture=SUFFIX_DOT_ARCHITECTURE,
+        architecture=architecture,
         attention_blocks=1,
         attention_heads=2,
         history_length=8,
@@ -791,7 +804,7 @@ def test_suffix_bc_checkpoint_loads_into_ppo(tmp_path: Path) -> None:
     ppo = PPOModel(
         channels=8,
         blocks=1,
-        architecture=SUFFIX_DOT_ARCHITECTURE,
+        architecture=architecture,
         attention_blocks=1,
         attention_heads=2,
         history_length=8,
@@ -802,7 +815,7 @@ def test_suffix_bc_checkpoint_loads_into_ppo(tmp_path: Path) -> None:
         device=torch.device("cpu"),
         model_channels=8,
         model_blocks=1,
-        model_architecture=SUFFIX_DOT_ARCHITECTURE,
+        model_architecture=architecture,
         model_attention_blocks=1,
         model_attention_heads=2,
         model_history_length=8,

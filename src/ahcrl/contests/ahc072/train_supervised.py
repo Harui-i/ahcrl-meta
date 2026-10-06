@@ -38,6 +38,7 @@ from .model import (
     CNN_ARCHITECTURE,
     GRID_TOWER_ATTENTION_ARCHITECTURE,
     SUFFIX_DOT_ARCHITECTURE,
+    SUFFIX_DOT_FUSION_ARCHITECTURE,
     TOWER_ATTENTION_ARCHITECTURE,
     PPOModel,
 )
@@ -90,6 +91,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "modula_diagnostics_interval": 10,
     "modula_initialize": True,
     "modula_project": False,
+    "modula_mass_allocation": True,
     "max_grad_norm": 0.5,
     "auxiliary_tasks": list(CLASSIFICATION_TASKS),
     "auxiliary_loss_weight": 1.0,
@@ -590,12 +592,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         TOWER_ATTENTION_ARCHITECTURE,
         GRID_TOWER_ATTENTION_ARCHITECTURE,
         SUFFIX_DOT_ARCHITECTURE,
+        SUFFIX_DOT_FUSION_ARCHITECTURE,
     }:
         raise ValueError("unsupported AHC072 model architecture")
     if config["model_architecture"] in {
         TOWER_ATTENTION_ARCHITECTURE,
         GRID_TOWER_ATTENTION_ARCHITECTURE,
         SUFFIX_DOT_ARCHITECTURE,
+        SUFFIX_DOT_FUSION_ARCHITECTURE,
     } and (config["model_channels"] % config["model_attention_heads"]):
         raise ValueError("attention heads must divide channels")
     if (
@@ -604,7 +608,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         or (
             config["model_history_length"]
             and config["model_architecture"]
-            not in {GRID_TOWER_ATTENTION_ARCHITECTURE, SUFFIX_DOT_ARCHITECTURE}
+            not in {
+                GRID_TOWER_ATTENTION_ARCHITECTURE,
+                SUFFIX_DOT_ARCHITECTURE,
+                SUFFIX_DOT_FUSION_ARCHITECTURE,
+            }
         )
     ):
         raise ValueError("model history requires grid tower attention architecture")

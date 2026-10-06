@@ -52,6 +52,7 @@ from .model import (
     CNN_ARCHITECTURE,
     GRID_TOWER_ATTENTION_ARCHITECTURE,
     SUFFIX_DOT_ARCHITECTURE,
+    SUFFIX_DOT_FUSION_ARCHITECTURE,
     TOWER_ATTENTION_ARCHITECTURE,
     PPOModel,
     compact_action_mask,
@@ -84,6 +85,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "modula_diagnostics_interval": 100,
     "modula_initialize": True,
     "modula_project": False,
+    "modula_mass_allocation": True,
     "modula_target_kl": 0.03,
     "gamma": 0.995,
     "gae_lambda": 0.95,
@@ -2014,6 +2016,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         TOWER_ATTENTION_ARCHITECTURE,
         GRID_TOWER_ATTENTION_ARCHITECTURE,
         SUFFIX_DOT_ARCHITECTURE,
+        SUFFIX_DOT_FUSION_ARCHITECTURE,
     }:
         raise ValueError("unsupported AHC072 model architecture")
     if config["model_context"] not in {"none", "attention"}:
@@ -2023,7 +2026,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if config["model_history_length"] < 0 or (
         config["model_history_length"]
         and config["model_architecture"]
-        not in {GRID_TOWER_ATTENTION_ARCHITECTURE, SUFFIX_DOT_ARCHITECTURE}
+        not in {
+            GRID_TOWER_ATTENTION_ARCHITECTURE,
+            SUFFIX_DOT_ARCHITECTURE,
+            SUFFIX_DOT_FUSION_ARCHITECTURE,
+        }
     ):
         raise ValueError("model_history_length requires grid tower attention architecture")
     if config["modula_history_separate_allocation"] and (
@@ -2044,6 +2051,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             TOWER_ATTENTION_ARCHITECTURE,
             GRID_TOWER_ATTENTION_ARCHITECTURE,
             SUFFIX_DOT_ARCHITECTURE,
+            SUFFIX_DOT_FUSION_ARCHITECTURE,
         }
         or config["model_context"] == "attention"
     ):

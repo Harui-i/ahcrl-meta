@@ -40,6 +40,60 @@ def _model() -> nn.Module:
     return ModularSequential(ModularLinear(3, 4), nn.LayerNorm(4), ModularLinear(4, 2))
 
 
+def test_disabled_mass_allocation_uses_unit_geometry_updates() -> None:
+    model = _model()
+    master = FP32MasterWeights(model)
+    config = _config() | {
+        "modula_mass_allocation": False,
+        "modula_momentum": 0.0,
+        "weight_decay": 0.0,
+    }
+    optimizer = build_optimizer(model=model, master_weights=master, config=config)
+    assert isinstance(optimizer, HybridModularOptimizer)
+    assert all(spec.target_norm == 1.0 for spec in optimizer.specs)
+    spec = next(spec for spec in optimizer.specs if spec.role == "modular")
+    assert spec.geometry is not None
+    parameter = dict(master.named_parameters())[spec.name]
+    before = parameter.detach().clone()
+    parameter.grad = torch.ones_like(parameter)
+    expected_update = spec.geometry.dualize(parameter.grad, target_norm=1.0)
+    optimizer.step()
+    torch.testing.assert_close(parameter, before - optimizer.lr * expected_update)
+
+
+def test_disabled_mass_allocation_preserves_zero_mass_freeze() -> None:
+    model = ModularSequential(ModularLinear(3, 4, mass=0.0), ModularLinear(4, 2))
+    master = FP32MasterWeights(model)
+    optimizer = build_optimizer(
+        model=model, master_weights=master, config=_config() | {"modula_mass_allocation": False}
+    )
+    assert isinstance(optimizer, HybridModularOptimizer)
+    targets = {spec.name: spec.target_norm for spec in optimizer.specs}
+    assert targets["0.weight"] == 0.0
+    assert targets["1.weight"] == 1.0
+
+
+def test_mass_allocation_flag_requires_boolean() -> None:
+    model = _model()
+    with pytest.raises(ValueError, match="modula_mass_allocation must be a boolean"):
+        build_optimizer(
+            model=model,
+            master_weights=FP32MasterWeights(model),
+            config=_config() | {"modula_mass_allocation": "false"},
+        )
+
+
+def test_disabled_mass_allocation_rejects_graph_overrides() -> None:
+    model = _model()
+    with pytest.raises(ValueError, match="overrides require enabled Modula mass allocation"):
+        build_optimizer(
+            model=model,
+            master_weights=FP32MasterWeights(model),
+            config=_config() | {"modula_mass_allocation": False},
+            target_norm_overrides={"0.weight": 0.1},
+        )
+
+
 def _take_step(
     model: nn.Module, master: FP32MasterWeights, optimizer: HybridModularOptimizer
 ) -> None:

@@ -549,6 +549,17 @@ def build_optimizer(
     if optimizer_name != "modula":
         raise ValueError(f"unknown optimizer: {optimizer_name}")
     specs = build_modula_parameter_specs(model)
+    mass_allocation = config.get("modula_mass_allocation", True)
+    if not isinstance(mass_allocation, bool):
+        raise ValueError("modula_mass_allocation must be a boolean")
+    if not mass_allocation and target_norm_overrides is not None:
+        raise ValueError("target norm overrides require enabled Modula mass allocation")
+    if not mass_allocation:
+        # Keep each layer's geometry and zero-mass freezes, but remove the
+        # graph's relative mass and downstream-sensitivity update scaling.
+        specs = tuple(
+            replace(spec, target_norm=1.0 if spec.target_norm > 0 else 0.0) for spec in specs
+        )
     if target_norm_overrides is not None:
         unknown = set(target_norm_overrides) - {spec.name for spec in specs}
         if unknown:
