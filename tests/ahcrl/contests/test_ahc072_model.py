@@ -273,6 +273,41 @@ def test_action_history_adapter_preserves_initial_logits_and_learns() -> None:
     assert policy.history_attention.source.weight.grad.abs().sum() > 0
 
 
+def test_goal_relative_suffixes_follow_colors_and_ignore_padding() -> None:
+    encoder = _BoardEncoder(8, 1, sequence_channels=8, top_passthrough=False, goal_relative=True)
+    colors = torch.tensor([[1, 2, 3, 0, 0, 0, 0, 0]])
+    nests = torch.zeros(1, 20, 20, dtype=torch.uint8)
+    nests[0, 3, 4], nests[0, 5, 8], nests[0, 7, 4] = 1, 2, 3
+    deltas = encoder.sequence_goal_deltas(
+        encoder.goal_positions(nests), colors, torch.tensor([105])
+    )
+    torch.testing.assert_close(deltas[0, :3], torch.tensor([[-2, -1], [0, 3], [2, -1]]))
+    actual = encoder.reversed_suffixes(colors, torch.tensor([3]), deltas)
+    reference = torch.tensor([[3, 2, 1, 0, 0, 0, 0, 0], [3, 2, 0, 0, 0, 0, 0, 0]])
+    positions = encoder.goal_positions(nests).expand(2, -1, -1)
+    expected_deltas = encoder.sequence_goal_deltas(positions, reference, torch.tensor([105, 105]))
+    expected = encoder.encode_sequence(reference, reference.ne(0), expected_deltas)
+    torch.testing.assert_close(actual[0, :2], expected)
+    changed = expected_deltas.clone()
+    changed[reference.eq(0)] = 1000
+    torch.testing.assert_close(
+        expected, encoder.encode_sequence(reference, reference.ne(0), changed)
+    )
+    assert actual[0, 3:].eq(0).all()
+    tower = encoder.forward_features(
+        torch.ones_like(nests),
+        nests,
+        colors.T.reshape(1, 8, 1, 1).expand(1, 8, 20, 20),
+        stage="tower",
+    )[0]
+    torch.testing.assert_close(tower[:, 105], encoder.encode_sequence(colors, colors.ne(0), deltas))
+    moved_positions = positions + torch.tensor([1, 2])
+    torch.testing.assert_close(
+        expected_deltas,
+        encoder.sequence_goal_deltas(moved_positions, reference, torch.tensor([127, 127])),
+    )
+
+
 def test_suffix_encoder_reverses_groups_and_resets_levels() -> None:
     encoder = _BoardEncoder(8, 1, sequence_channels=8, top_passthrough=False)
     colors = torch.tensor([[1, 2, 3, 0, 0, 0, 0, 0], [4, 0, 0, 0, 0, 0, 0, 0]])
@@ -293,7 +328,11 @@ def test_suffix_encoder_reverses_groups_and_resets_levels() -> None:
 
 @pytest.mark.parametrize(
     "architecture",
-    ["cell_stack_sequence_v7_suffix_dot", "cell_stack_sequence_v8_suffix_dot_local_fusion"],
+    [
+        "cell_stack_sequence_v7_suffix_dot",
+        "cell_stack_sequence_v8_suffix_dot_local_fusion",
+        "cell_stack_sequence_v9_suffix_goal_relative",
+    ],
 )
 def test_suffix_dot_context_joint_logits_and_shared_gradients(architecture: str) -> None:
     from ahcrl.contests.ahc072.train_supervised import _action_mask
@@ -345,6 +384,11 @@ def test_suffix_dot_context_joint_logits_and_shared_gradients(architecture: str)
     specs = build_modula_parameter_specs(model)
     assert len(specs) == len(list(model.parameters()))
     assert len({spec.name for spec in specs}) == len(specs)
+    if architecture == "cell_stack_sequence_v9_suffix_goal_relative":
+        assert model.value.encoder.goal_relative is not None
+        assert encoder.goal_relative is not None
+        for parameter in encoder.goal_relative.parameters():
+            assert parameter.grad is not None and parameter.grad.abs().sum() > 0
 
 
 def test_suffix_source_bias_survives_zero_destination_keys() -> None:

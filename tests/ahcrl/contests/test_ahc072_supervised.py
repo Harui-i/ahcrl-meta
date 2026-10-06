@@ -356,6 +356,7 @@ def test_short_tower_attention_supervised_training(tmp_path: Path, monkeypatch) 
         GRID_TOWER_ATTENTION_ARCHITECTURE,
         "cell_stack_sequence_v7_suffix_dot",
         "cell_stack_sequence_v8_suffix_dot_local_fusion",
+        "cell_stack_sequence_v9_suffix_goal_relative",
     ],
 )
 def test_short_grid_tower_attention_supervised_training(
@@ -751,6 +752,7 @@ def test_accumulated_training_counts_optimizer_updates(tmp_path: Path, monkeypat
     [
         ("cell_stack_sequence_v7_suffix_dot", "suffix_dot"),
         ("cell_stack_sequence_v8_suffix_dot_local_fusion", "suffix_dot_local_fusion"),
+        ("cell_stack_sequence_v9_suffix_goal_relative", "suffix_goal_relative"),
     ],
 )
 def test_suffix_bc_checkpoint_loads_into_ppo(

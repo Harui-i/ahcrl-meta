@@ -186,6 +186,20 @@ aux・source head・着地点key・queryの出発点特徴は同じfinal_cellを
 `ppo_bc_suffix_dot_local_fusion_4096.toml`。データ・split・学習条件はv7と揃え、
 新規初期化で実行する。v7/v8はarchitectureを分けてcheckpointの取り違えを防ぐ。
 
+### 系列の各色に巣への相対位置を渡す比較
+
+`cell_stack_sequence_v9_suffix_goal_relative` はv8の系列入力に
+`MLP((その色の巣座標 - 塔の出発点座標) / 20)` を加算する。
+色・局所level embeddingと相対位置特徴を加算してから共有SequenceStackへ渡す。
+盤面の全塔とkごとの反転飛翔系列で同じ相対位置MLPを使い、反転時は色と巣の位置の
+対応を維持する。criticの盤面Encoderも同じ入力方式を使う。
+上端色だけの直接参照は追加せず、内積head・source bias・局所融合はv8のまま。
+候補移動量を使う位置スコアMLPはこの比較には追加しない。
+
+BC設定は `supervised_bc_suffix_goal_relative_4096.toml`、PPO継続設定は
+`ppo_bc_suffix_goal_relative_4096.toml`。BCはjob 570と同じrulebase2データ・split・
+lr=0.005・aux5タスク・BF16・accumulation 4・10000更新で新規初期化から学習する。
+
 ### Modulaの配分廃止と既存比較設定
 
 全Modula設定でmass/sensitivity配分を廃止した。geometry・初期化・勾配変換・momentumは
@@ -195,6 +209,11 @@ aux・source head・着地点key・queryの出発点特徴は同じfinal_cellを
 `ppo_bc_suffix_dot_local_fusion_no_mass_4096.toml`は、配分なしで調整済みのlr=0.005を維持する。
 ファイル名の`no_mass`は既存比較の識別用として残す。他の設定のlrはモデル構成ごとに
 旧更新RMSへ合わせて換算し、全config/defaultのweight_decayを0にした。
+
+`supervised_bc_b0_no_mass_4096.toml` はB0（v6・64ch・CNN2・Attention2・履歴8）を
+job 570と同じrulebase2データ・split・lr=0.005・aux5タスク・BF16・accumulation 4・
+10000更新で新規初期化から学習する比較設定。既存B0設定の換算lrは使わず、
+v8との比較では学習条件を揃える。
 
 Gumbelの新規開始時はconfigの`lr`または`--lr`を必ず指定する。
 初期checkpointからlr・weight_decayは引き継がない。`gumbel_train.toml`には
