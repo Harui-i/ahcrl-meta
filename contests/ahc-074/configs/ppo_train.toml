@@ -1,8 +1,8 @@
 [training]
 env_workers = 0
-num_envs = 256
+num_envs = 512
 total_steps = 20000000
-rollout_steps = 128
+rollout_steps = 1024
 seed_start = 0
 seed_stride = 1
 device = "cuda"
@@ -11,8 +11,15 @@ artifact_dir = "contests/ahc-074/artifacts/ppo"
 checkpoint_interval_updates = 40
 
 [ppo]
-lr = 0.0003
-gamma = 0.99
+optimizer = "modula"
+lr = 0.0005
+weight_decay = 0.0
+modula_momentum = 0.95
+modula_nesterov = false
+modula_initialize = true
+modula_project = false
+modula_diagnostics_interval = 100
+gamma = 1.0
 gae_lambda = 0.95
 clip = 0.2
 epochs = 1
@@ -20,15 +27,33 @@ minibatch_size = 1024
 entropy_coef = 0.001
 value_coef = 0.5
 max_grad_norm = 0.5
+target_kl = 0.03
+max_abs_log_ratio = 10.0
 proximal_ewma = true
 proximal_ewma_com = 256.0
+reward_scale = true
+
+[contest]
+paper_design = "frequent_four"
+shaping_coef = 1.0
+max_moves_per_order = 384
+
+[model]
+width = 32
+layers = 2
+dot_dim = 16
+
+[evaluation]
+enabled = true
+seed_start = 1000000
+seed_num = 4
+seed_stride = 1
+num_envs = 4
+temperature = 0.0
+interval_updates = 40
 
 [wandb]
 enabled = true
 project = "ahcrl-meta-ahc074"
-name = "ahc074-ppo-ewma-com256"
-tags = ["ahc074", "ppo-ewma", "ewma"]
-
-[model]
-channels = 128
-blocks = 4
+name = "ahc074-ppo-modula"
+tags = ["ahc074", "ppo", "modula"]

@@ -1,34 +1,56 @@
 [training]
-env_workers = 0
+env_workers = 1
 num_envs = 4
-total_steps = 4096
-rollout_steps = 32
+total_steps = 256
+rollout_steps = 16
 seed_start = 0
 seed_stride = 1
 device = "cpu"
 compile = false
-artifact_dir = "contests/ahc-074/artifacts/ppo"
+artifact_dir = "contests/ahc-074/artifacts/smoke"
 checkpoint_interval_updates = 1
 
 [ppo]
-lr = 0.0003
-gamma = 0.99
+optimizer = "modula"
+lr = 0.0005
+weight_decay = 0.0
+modula_momentum = 0.95
+modula_nesterov = false
+modula_initialize = true
+modula_project = false
+modula_diagnostics_interval = 100
+gamma = 1.0
 gae_lambda = 0.95
 clip = 0.2
 epochs = 1
 minibatch_size = 32
-entropy_coef = 0.01
+entropy_coef = 0.001
 value_coef = 0.5
 max_grad_norm = 0.5
 proximal_ewma = true
 proximal_ewma_com = 256.0
 
+[contest]
+paper_design = "frequent_four"
+shaping_coef = 1.0
+# Short legal per-order cap for pipeline verification; not a score benchmark.
+max_moves_per_order = 4
+
+[model]
+width = 32
+layers = 2
+dot_dim = 16
+
+[evaluation]
+enabled = true
+seed_start = 1000000
+seed_num = 1
+num_envs = 1
+temperature = 0.0
+interval_updates = 4
+
 [wandb]
 enabled = false
 project = "ahcrl-meta-ahc074"
-name = "ahc074-ppo-ewma-smoke-com256"
-tags = ["ahc074", "ppo-ewma", "ewma", "smoke"]
-
-[model]
-channels = 32
-blocks = 2
+name = "ahc074-ppo-smoke"
+tags = ["ahc074", "ppo", "modula", "smoke"]
