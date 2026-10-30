@@ -38,29 +38,48 @@ make contest-init ahc068 TOOLS_URL="https://example.invalid/tools.zip"
 
 ## Torch Modula実験
 
-PPOの既定optimizerは従来どおりAdamWです。AHC061/063で、モデルに宣言された自然な
+AHC061/063のPPOの既定optimizerはAdamWです。モデルに宣言された自然な
 重み幾何を使うhybrid optimizerを試すには、設定の`[training]`で次を指定します。
 
 ```toml
 optimizer = "modula"
-weight_decay = 0.01
+weight_decay = 0.0
 modula_momentum = 0.95
-modula_nesterov = true
+modula_nesterov = false
 modula_diagnostics_interval = 100
 modula_initialize = true
-modula_project = true
+modula_project = false
 ```
 
 `modula_initialize`と`modula_project`は独立に切り替えられます。Modula weightには
-Muon型のmomentumとJiachengの固定six-step Newton--Schulz dualizationを適用します。
+[Hello GPT](https://docs.modula.systems/examples/hello-gpt/) と同じEMA momentum
+`m = beta * m + (1 - beta) * gradient`を使い、`dualize(m)`を更新方向にします。
+既定ではNesterovと更新後の重み再投影を無効にし、
+`weight = (1 - lr * weight_decay) * weight - lr * dualize(m)`で更新します。
+全学習config/defaultのweight decayは0です。初期化時の投影は引き続き有効です。
+`modula_nesterov = true`では`(1 - beta) * gradient + beta * m`をdualizeし、
+`modula_project = true`では更新後のModula weightを再投影できます。
+dualizationにはJiachengの固定six-step Newton--Schulzを適用します。
 反復回数は設定項目ではありません。bias、normalizationのaffine parameter、LayerScaleは
 Adamのmomentで方向を推定し、RMS自然ノルムへ正規化して同じglobal learning rateで
-更新します。通常Convはgroupごとにkernelを
+更新します。これらbounded parameterの範囲への投影は、`modula_project`によらず
+常に有効です。通常Convはgroupごとにkernelを
 行列化し、depthwise Convはchannelごとのfilterとして扱います。このConv幾何は空間を
 含む厳密な畳み込み作用素ノルムではなく、最適化実験用のkernel-matrix近似です。
 高コストな直交性・spectral norm診断は`modula_diagnostics_interval` optimizer stepごとに
 計算します。
 
-新しいtrainable layerを追加する場合は`ModularLinear`などの意味付きModuleを使うか、
-AdamW対象として明示的に登録する必要があります。未分類のtrainable parameterがある
-モデルではModula optimizerの構築が失敗します。
+Modula optimizerの保存形式はv6です。mass/sensitivity配分を廃止したv6では、
+v5以前のoptimizer stateはresumeできません。旧checkpointはモデル重みのみ読み込み、
+新しいoptimizerで学習を開始してください。モデルのパラメータ名・形状は維持しています。
+
+新しいtrainable layerには`ModularLinear`などの意味付きModuleを使うか、
+`mark_bounded_rms_parameter` / `mark_bounded_diagonal_parameter`でgeometryを宣言します。
+未分類のtrainable parameterがあるモデルではModula optimizerの構築が失敗します。
+共有パラメータは一度だけ登録し、`requires_grad=False`のパラメータは更新しません。
+
+mass/sensitivityによる配分と接続graphは廃止しました。`nn.Sequential`、`ModuleDict`、
+`ModuleList`、独自の複合Moduleを通常どおり使えます。各層のgeometryが返す単位方向を
+同じglobal lrで更新します。既存Modula config/defaultのlrは参照方向でのモデル全体の
+更新RMSに合わせて換算済みです。算定方法と全換算値は
+[lr移行記録](docs/modula_lr_migration.md)を参照してください。

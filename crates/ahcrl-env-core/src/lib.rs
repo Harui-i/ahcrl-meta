@@ -121,6 +121,13 @@ pub struct StepOutcome {
 }
 
 pub trait ContestEnv: Send {
+    /// Independent scratch state for tree search; normal environments need not support it.
+    fn fork_for_search(&self) -> Result<Self, String>
+    where
+        Self: Sized,
+    {
+        Err("tree search is unsupported for this environment".to_owned())
+    }
     fn validate_action(&self, action: u32) -> Result<(), String>;
     /// Returns the values reported immediately after constructing or resetting this environment.
     fn initial_outcome(&self) -> StepOutcome;
@@ -131,6 +138,24 @@ pub trait ContestEnv: Send {
         Ok(())
     }
     fn write_observation(&self, name: &str, destination: &mut [u8]) -> Result<(), String>;
+    /// Pack a U8 boolean observation into little-endian bits for search IPC.
+    fn write_packed_observation(
+        &self,
+        name: &str,
+        elements: usize,
+        destination: &mut [u8],
+    ) -> Result<(), String> {
+        if destination.len() != elements.div_ceil(8) {
+            return Err("packed observation size mismatch".to_owned());
+        }
+        let mut mask = vec![0_u8; elements];
+        self.write_observation(name, &mut mask)?;
+        destination.fill(0);
+        for (index, &legal) in mask.iter().enumerate() {
+            destination[index / 8] |= u8::from(legal != 0) << (index % 8);
+        }
+        Ok(())
+    }
     fn write_metric(&self, name: &str, destination: &mut [u8]) -> Result<(), String>;
 
     fn visualizer_data(&self) -> Result<VisualizerData, String> {
@@ -598,6 +623,7 @@ where
     let mut server: Option<VecEnvServer<F>> = None;
     let mut shared_batch: Option<MmapMut> = None;
     let mut generation = 0_u64;
+    let mut search_nodes: Vec<F::Env> = Vec::new();
     loop {
         let mut line = String::new();
         let read = reader
@@ -614,6 +640,175 @@ where
         let mut parts = line.split_whitespace();
         let command = parts.next().unwrap_or_default();
         match command {
+            "SEARCH_BEGIN" => {
+                let Some(server) = server.as_ref() else {
+                    send_error(&mut writer, "INIT must be sent first")?;
+                    continue;
+                };
+                server.require_initialized()?;
+                match server
+                    .envs
+                    .iter()
+                    .map(ContestEnv::fork_for_search)
+                    .collect()
+                {
+                    Ok(nodes) => search_nodes = nodes,
+                    Err(error) => {
+                        send_error(&mut writer, &error)?;
+                        continue;
+                    }
+                }
+                writeln!(writer, "OK_SEARCH_BEGIN {}", search_nodes.len())
+                    .and_then(|()| writer.flush())
+                    .map_err(|error| error.to_string())?;
+            }
+            "SEARCH_END" => {
+                search_nodes.clear();
+                writer
+                    .write_all(b"OK_SEARCH_END\n")
+                    .and_then(|()| writer.flush())
+                    .map_err(|error| error.to_string())?;
+            }
+            "SEARCH_EXPAND" | "SEARCH_EXPAND_PACKED" => {
+                let packed = command == "SEARCH_EXPAND_PACKED";
+                let Some(count) = parse_single_usize(parts).filter(|&count| count > 0) else {
+                    send_error(&mut writer, "SEARCH_EXPAND requires a positive row count")?;
+                    continue;
+                };
+                let Some(server) = server.as_ref() else {
+                    send_error(&mut writer, "INIT must be sent first")?;
+                    continue;
+                };
+                let mut payload = vec![0_u8; count.checked_mul(8).ok_or("search batch too large")?];
+                reader
+                    .read_exact(&mut payload)
+                    .map_err(|error| error.to_string())?;
+                let requests: Vec<(usize, u32)> = payload
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|row| {
+                        (
+                            u32::from_le_bytes(row[..4].try_into().unwrap()) as usize,
+                            u32::from_le_bytes(row[4..].try_into().unwrap()),
+                        )
+                    })
+                    .collect();
+                if requests
+                    .iter()
+                    .any(|&(parent, _)| parent >= search_nodes.len())
+                {
+                    send_error(&mut writer, "invalid search parent handle")?;
+                    continue;
+                }
+                let forks = requests
+                    .iter()
+                    .map(|&(parent, action)| {
+                        search_nodes[parent]
+                            .fork_for_search()
+                            .map(|env| (env, action))
+                    })
+                    .collect::<Vec<_>>();
+                let results = server.pool.install(|| {
+                    forks
+                        .into_par_iter()
+                        .map(|fork| {
+                            let (mut env, action) = fork?;
+                            env.validate_action(action)?;
+                            let outcome = env.step(action)?;
+                            env.prepare_observation()?;
+                            Ok((env, outcome))
+                        })
+                        .collect::<Vec<Result<_, String>>>()
+                });
+                let mut expanded = match collect_ordered(results) {
+                    Ok(expanded) => expanded,
+                    Err(error) => {
+                        send_error(&mut writer, &error)?;
+                        continue;
+                    }
+                };
+                let packed_mask = |spec: &TensorSpec| {
+                    packed
+                        && spec.dtype == DType::U8
+                        && matches!(spec.name.as_str(), "action_mask" | "mask")
+                };
+                let mut batch_size = server.spec.batch_bytes(count)?;
+                for spec in &server.spec.observations {
+                    if packed_mask(spec) {
+                        let size = spec.bytes_per_env()?;
+                        batch_size -= (size - size.div_ceil(8)) * count;
+                    }
+                }
+                let mut bytes = vec![0_u8; batch_size];
+                let mut offset = 0;
+                for spec in &server.spec.observations {
+                    let size = spec.bytes_per_env()?;
+                    if packed_mask(spec) {
+                        let packed_size = size.div_ceil(8);
+                        let output = &mut bytes[offset..offset + packed_size * count];
+                        let results = server.pool.install(|| {
+                            expanded
+                                .par_iter_mut()
+                                .zip(output.par_chunks_mut(packed_size))
+                                .map(|((env, _), destination)| {
+                                    env.write_packed_observation(&spec.name, size, destination)
+                                })
+                                .collect::<Vec<_>>()
+                        });
+                        collect_ordered(results)?;
+                        offset += packed_size * count;
+                        continue;
+                    }
+                    let output = &mut bytes[offset..offset + size * count];
+                    let results = server.pool.install(|| {
+                        expanded
+                            .par_iter_mut()
+                            .zip(output.par_chunks_mut(size))
+                            .map(|((env, _), destination)| {
+                                env.write_observation(&spec.name, destination)
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    collect_ordered(results)?;
+                    offset += size * count;
+                }
+                for (_, outcome) in &expanded {
+                    bytes[offset..offset + 4].copy_from_slice(&outcome.reward.to_le_bytes());
+                    offset += 4;
+                }
+                for (_, outcome) in &expanded {
+                    bytes[offset] = u8::from(outcome.done);
+                    offset += 1;
+                }
+                for (_, outcome) in &expanded {
+                    bytes[offset..offset + 8].copy_from_slice(&outcome.score.to_le_bytes());
+                    offset += 8;
+                }
+                for spec in &server.spec.metrics {
+                    let size = spec.bytes_per_env()?;
+                    for (env, _) in &expanded {
+                        env.write_metric(&spec.name, &mut bytes[offset..offset + size])?;
+                        offset += size;
+                    }
+                }
+                writeln!(
+                    writer,
+                    "{} {} {}",
+                    if packed {
+                        "OK_SEARCH_PACKED"
+                    } else {
+                        "OK_SEARCH_BATCH"
+                    },
+                    search_nodes.len(),
+                    bytes.len()
+                )
+                .and_then(|()| writer.write_all(&bytes))
+                .and_then(|()| writer.write_all(b"\n"))
+                .and_then(|()| writer.flush())
+                .map_err(|error| error.to_string())?;
+                search_nodes.extend(expanded.into_iter().map(|(env, _)| env));
+            }
             "INIT" => {
                 if server.is_some() {
                     send_error(&mut writer, "INIT may only be sent once")?;

@@ -25,16 +25,33 @@ def build_completed_episode_score_metrics(
     コンテスト定義スコアである。未終了エピソードの途中経過を混ぜないため、
     ``done`` の位置だけを W&B に記録する。
     """
-    completed_scores = scores.double()[dones.bool()]
-    count = int(completed_scores.numel())
+    score_values = scores.double()
+    weights = dones.bool().to(score_values.dtype)
+    count_tensor = weights.sum()
+    count_float = float(count_tensor.item())
+    count = int(count_float)
     metrics: dict[str, float | int] = {"episode/completed_count": count}
     if count == 0:
         return metrics
+    mean = (score_values * weights).sum() / count_tensor
+    centered = torch.where(dones.bool(), score_values - mean, 0.0)
+    variance = centered.square().sum() / count_tensor
+    minimum = score_values.masked_fill(~dones.bool(), torch.inf).amin()
+    maximum = score_values.masked_fill(~dones.bool(), -torch.inf).amax()
+    mean_value, minimum_value, maximum_value, std_value = (
+        mean,
+        minimum,
+        maximum,
+        variance.sqrt(),
+    )
+    mean_float, minimum_float, maximum_float, std_float = torch.stack(
+        (mean_value, minimum_value, maximum_value, std_value)
+    ).tolist()
     metrics |= {
-        "episode/score_mean": float(completed_scores.mean().item()),
-        "episode/score_min": float(completed_scores.min().item()),
-        "episode/score_max": float(completed_scores.max().item()),
-        "episode/score_std": float(completed_scores.std(unbiased=False).item()),
+        "episode/score_mean": mean_float,
+        "episode/score_min": minimum_float,
+        "episode/score_max": maximum_float,
+        "episode/score_std": std_float,
     }
     return metrics
 
@@ -55,23 +72,81 @@ def build_standard_ppo_metrics(
     advantages = rollout["advantages"].float()
     returns = rollout["returns"].float()
     masks = rollout.get("masks")
-    explained_variance = calculate_explained_variance(values, returns)
-    valid_action_fraction = 1.0 if masks is None else float(masks.float().mean().item())
+    float_values = values.float()
+    float_returns = returns.float()
+    return_variance = float_returns.var(unbiased=False)
+    explained_variance_tensor = 1.0 - (float_returns - float_values).var(
+        unbiased=False
+    ) / return_variance.clamp_min(1e-8)
+    if "valid_action_fraction" in rollout:
+        # Compressed masks may retain only the sampled conditional branch.
+        valid_action_fraction = float(rollout["valid_action_fraction"].item())
+    else:
+        valid_action_fraction = (
+            1.0 if masks is None else int(masks.count_nonzero().item()) / masks.numel()
+        )
+    score_summaries: tuple[torch.Tensor, ...] = ()
+    scores = rollout.get("scores")
+    if scores is not None:
+        score_values = scores.double()
+        score_weights = dones.bool().to(score_values.dtype)
+        score_count = score_weights.sum()
+        score_mean = (score_values * score_weights).sum() / score_count.clamp_min(1)
+        centered = torch.where(dones.bool(), score_values - score_mean, 0.0)
+        score_variance = centered.square().sum() / score_count.clamp_min(1)
+        score_minimum = score_values.masked_fill(~dones.bool(), torch.inf).amin()
+        score_maximum = score_values.masked_fill(~dones.bool(), -torch.inf).amax()
+        score_summaries = (
+            score_count,
+            score_mean,
+            score_minimum,
+            score_maximum,
+            score_variance.sqrt(),
+        )
+    summary_tensors = [
+        rewards.mean(),
+        rewards.sum(),
+        scaled_rewards.mean(),
+        dones.sum(),
+        float_values.mean(),
+        float_returns.mean(),
+        return_variance,
+        explained_variance_tensor,
+        advantages.mean(),
+        advantages.std(unbiased=False),
+        *score_summaries,
+    ]
+    summary_values = torch.stack(summary_tensors).tolist()
+    (
+        mean_reward,
+        sum_reward,
+        mean_scaled_reward,
+        done_count,
+        mean_value,
+        mean_return,
+        return_variance_value,
+        explained_variance,
+        mean_advantage,
+        std_advantage,
+        *score_values,
+    ) = summary_values
+    if return_variance_value <= 1e-8:
+        explained_variance = float("nan")
 
     metrics: dict[str, float | int] = {
         "summary/cumulative_env_steps": global_step,
         "summary/updates": update,
         "summary/elapsed_sec": elapsed,
         "summary/fps": global_step / max(elapsed, 1e-6),
-        "train/mean_reward": float(rewards.mean().item()),
-        "train/sum_reward": float(rewards.sum().item()),
-        "train/mean_scaled_reward": float(scaled_rewards.mean().item()),
-        "train/done_count": int(dones.sum().item()),
-        "train/mean_value": float(values.mean().item()),
-        "train/mean_return": float(returns.mean().item()),
+        "train/mean_reward": mean_reward,
+        "train/sum_reward": sum_reward,
+        "train/mean_scaled_reward": mean_scaled_reward,
+        "train/done_count": int(done_count),
+        "train/mean_value": mean_value,
+        "train/mean_return": mean_return,
         "train/explained_variance": explained_variance,
-        "train/mean_advantage": float(advantages.mean().item()),
-        "train/std_advantage": float(advantages.std(unbiased=False).item()),
+        "train/mean_advantage": mean_advantage,
+        "train/std_advantage": std_advantage,
         "train/valid_action_fraction": valid_action_fraction,
         "loss/policy": update_stats["policy_loss"],
         "loss/value": update_stats["value_loss"],
@@ -83,9 +158,16 @@ def build_standard_ppo_metrics(
         "train/clip_fraction": update_stats["clip_frac"],
         "model/grad_norm": update_stats["grad_norm"],
     }
-    scores = rollout.get("scores")
     if scores is not None:
-        metrics |= build_completed_episode_score_metrics(scores, dones)
+        score_count, score_mean, score_minimum, score_maximum, score_std = score_values
+        metrics["episode/completed_count"] = int(score_count)
+        if score_count > 0:
+            metrics |= {
+                "episode/score_mean": score_mean,
+                "episode/score_min": score_minimum,
+                "episode/score_max": score_maximum,
+                "episode/score_std": score_std,
+            }
     optional_stats = {
         "current_behavior_approx_kl": "train/current_behavior_approx_kl",
         "max_abs_log_ratio": "train/max_abs_log_ratio",

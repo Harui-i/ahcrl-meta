@@ -12,15 +12,7 @@ from ahcrl.nn.fusion_blocks import (
     SpatialStack,
     UnitGELU,
 )
-from ahcrl.nn.modula import (
-    ModulaGraphNode,
-    ModularEmbedding,
-    ModularLinear,
-    ModularReadoutLinear,
-    ModularSequential,
-    module_to_modula_graph,
-    validate_modula_graph,
-)
+from ahcrl.nn.modula import ModularEmbedding, ModularLinear, ModularReadoutLinear
 
 from .encoder import (
     ACTION_COUNT,
@@ -47,17 +39,17 @@ class _TokenEncoder(nn.Module):
         numeric_dim = 14
         input_dim = 16 + numeric_dim
         self.branches = ConvexFusion(
-            ModularSequential(
+            nn.Sequential(
                 ModularLinear(input_dim, channels * 2),
                 UnitGELU(),
                 ModularLinear(channels * 2, channels),
             ),
-            ModularSequential(
+            nn.Sequential(
                 ModularLinear(input_dim, channels * 2),
                 UnitGELU(),
                 ModularLinear(channels * 2, channels),
             ),
-            ModularSequential(
+            nn.Sequential(
                 ModularLinear(input_dim, channels * 2),
                 UnitGELU(),
                 ModularLinear(channels * 2, channels),
@@ -145,14 +137,14 @@ class _SpatialEncoder(nn.Module):
     def __init__(self, sequence_channels: int, spatial_channels: int, spatial_blocks: int) -> None:
         super().__init__()
         self.food_embedding = ModularEmbedding(MAX_COLORS + 1, 32)
-        self.food_branch = ModularSequential(
+        self.food_branch = nn.Sequential(
             ModularLinear(32 + BOARD_FEATURE_COUNT, spatial_channels * 2),
             UnitGELU(),
             ModularLinear(spatial_channels * 2, spatial_channels),
         )
         self.sequence_projection = ModularLinear(sequence_channels, spatial_channels)
         self.global_embedding = ModularEmbedding(ACTION_COUNT + 1, 16)
-        self.global_branch = ModularSequential(
+        self.global_branch = nn.Sequential(
             ModularLinear(GLOBAL_FEATURE_COUNT + 16, spatial_channels),
             UnitGELU(),
             ModularLinear(spatial_channels, spatial_channels),
@@ -402,16 +394,6 @@ class PPOModel(nn.Module):
             spatial_blocks,
             head_channels,
             head_blocks,
-        )
-        validate_modula_graph(self.modula_graph())
-
-    def modula_graph(self) -> ModulaGraphNode:
-        return ModulaGraphNode(
-            "parallel",
-            (
-                module_to_modula_graph(self.policy, "policy"),
-                module_to_modula_graph(self.value, "value"),
-            ),
         )
 
     def forward(

@@ -148,6 +148,87 @@ class RustVecEnv:
         self.obs = result.obs
         return result
 
+    def begin_search(self) -> np.ndarray:
+        """Fork each real environment and return its root handle."""
+        self._send_line("SEARCH_BEGIN")
+        header = self._readline()
+        self._raise_if_error(header)
+        if header != f"OK_SEARCH_BEGIN {self.num_envs}":
+            raise RuntimeError(f"unexpected search response: {header!r}")
+        return np.arange(self.num_envs, dtype=np.uint32)
+
+    def end_search(self) -> None:
+        self._send_line("SEARCH_END")
+        header = self._readline()
+        self._raise_if_error(header)
+        if header != "OK_SEARCH_END":
+            raise RuntimeError(f"unexpected search response: {header!r}")
+
+    def search_expand(
+        self, parents: np.ndarray, actions: np.ndarray, *, packed: bool = True
+    ) -> tuple[np.ndarray, StepResult]:
+        """Expand an arbitrary batch of scratch nodes without changing ``obs``.
+
+        Unlike step observations, these arrays own an immutable response buffer
+        and remain valid after subsequent environment commands.
+        """
+        parents, actions = np.asarray(parents), np.asarray(actions)
+        if parents.ndim != 1 or parents.size == 0 or actions.shape != parents.shape:
+            raise ValueError("search parents and actions must be nonempty equal-length vectors")
+        for values in (parents, actions):
+            if not np.issubdtype(values.dtype, np.integer):
+                raise TypeError("search handles and actions must be integers")
+            if int(values.min()) < 0 or int(values.max()) > np.iinfo(np.uint32).max:
+                raise ValueError("search handles and actions must fit in uint32")
+        count = parents.size
+        payload = np.stack((parents, actions), axis=1).astype("<u4")
+        command = "SEARCH_EXPAND_PACKED" if packed else "SEARCH_EXPAND"
+        self._send_line(f"{command} {count}", payload.view(np.uint8))
+        header = self._readline()
+        self._raise_if_error(header)
+        parts = header.split()
+        response = "OK_SEARCH_PACKED" if packed else "OK_SEARCH_BATCH"
+        if len(parts) != 3 or parts[0] != response:
+            raise RuntimeError(f"unexpected search batch response: {header!r}")
+        start, size = int(parts[1]), int(parts[2])
+        expected = self._batch_size // self.num_envs * count
+        if packed:
+            expected -= sum(
+                (spec.bytes_per_env - (spec.bytes_per_env + 7) // 8) * count
+                for spec in self.observation_specs
+                if spec.name in {"action_mask", "mask"} and spec.dtype == np.dtype("u1")
+            )
+        if size != expected:
+            raise RuntimeError("search batch size mismatch")
+        buffer = self._read_exact(size)
+        if self._read_exact(1) != b"\n":
+            raise RuntimeError("search batch terminator missing")
+        offset = 0
+
+        def array(dtype: np.dtype, shape: tuple[int, ...]) -> np.ndarray:
+            nonlocal offset
+            length = int(np.prod(shape))
+            value = np.frombuffer(buffer, dtype=dtype, count=length, offset=offset).reshape(shape)
+            offset += length * dtype.itemsize
+            return value
+
+        obs = {}
+        for spec in self.observation_specs:
+            if packed and spec.name in {"action_mask", "mask"} and spec.dtype == np.dtype("u1"):
+                encoded = array(spec.dtype, (count, (spec.elements_per_env + 7) // 8))
+                obs[spec.name] = np.unpackbits(
+                    encoded, axis=1, count=spec.elements_per_env, bitorder="little"
+                ).reshape(count, *spec.shape)
+            else:
+                obs[spec.name] = array(spec.dtype, (count, *spec.shape))
+        reward = array(np.dtype("<f4"), (count,))
+        done = array(np.dtype("?"), (count,))
+        score = array(np.dtype("<i8"), (count,))
+        metrics = {spec.name: array(spec.dtype, (count, *spec.shape)) for spec in self.metric_specs}
+        return np.arange(start, start + count, dtype=np.uint32), StepResult(
+            obs, reward, done, score, metrics
+        )
+
     def step_mask(self, active: np.ndarray, actions: np.ndarray) -> StepResult:
         """Advance only environments selected by ``active``.
 
@@ -229,8 +310,16 @@ class RustVecEnv:
     def __enter__(self) -> RustVecEnv:
         return self
 
-    def __exit__(self, *_args: object) -> None:
-        self.close()
+    def __exit__(self, exc_type: object, *_args: object) -> None:
+        if exc_type is None:
+            self.close()
+        else:
+            try:
+                self.close()
+            except Exception:
+                # Preserve the original failure/interrupt if child-process
+                # shutdown also fails. close() already terminates on error.
+                pass
 
     def _initialize(
         self, config: dict[str, Any], workers: int

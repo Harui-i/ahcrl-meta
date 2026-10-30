@@ -1,11 +1,11 @@
 [training]
 optimizer = "adamw"
-weight_decay = 0.01
+weight_decay = 0.0
 modula_momentum = 0.95
-modula_nesterov = true
+modula_nesterov = false
 modula_diagnostics_interval = 100
 modula_initialize = true
-modula_project = true
+modula_project = false
 num_envs = 2
 env_workers = 0
 total_steps = 128

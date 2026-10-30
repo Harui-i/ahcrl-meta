@@ -1,0 +1,65 @@
+[
+  {
+    "trainer": "ahcrl.contests.ahc061.train_ppo",
+    "config": "contests/ahc-061/configs/ppo_modula.toml",
+    "old_lr": 0.3,
+    "new_lr": 0.00088296365,
+    "old_direction_energy": 0.19900131034908536,
+    "numel": 5089870,
+    "state_layout_sha256": "35301354de3964fcfff1d90f7ab9e34d8de503b2ce0c4a34ed83ea99aff40c05"
+  },
+  {
+    "trainer": "ahcrl.contests.ahc063.train_ppo",
+    "config": "contests/ahc-063/configs/ppo_modula.toml",
+    "old_lr": 0.3,
+    "new_lr": 0.00049260431,
+    "old_direction_energy": 0.031168665623397176,
+    "numel": 1030146,
+    "state_layout_sha256": "cee7b311d0343fcce568325c37363524d82fe353f3199b3864ce543ceda6f8fc"
+  },
+  {
+    "trainer": "ahcrl.contests.c_league2026_2_open.train_ppo",
+    "config": "contests/c-league2026-2-open/configs/ppo_smoke.toml",
+    "old_lr": 0.3,
+    "new_lr": 0.0010254984,
+    "old_direction_energy": 0.0368984196610051,
+    "numel": 58666,
+    "state_layout_sha256": "e81e7a08af780a93cc6ab1f7ae9f1f0a6c0edced05a8baabaa81dee5b13d2da5"
+  },
+  {
+    "trainer": "ahcrl.contests.c_league2026_2_open.train_ppo",
+    "config": "contests/c-league2026-2-open/configs/ppo_train.toml",
+    "old_lr": 0.3,
+    "new_lr": 0.0010254984,
+    "old_direction_energy": 0.0368984196610051,
+    "numel": 58666,
+    "state_layout_sha256": "e81e7a08af780a93cc6ab1f7ae9f1f0a6c0edced05a8baabaa81dee5b13d2da5"
+  },
+  {
+    "trainer": "ahcrl.contests.c_league2026_2_open.train_ppo",
+    "config": null,
+    "old_lr": 0.3,
+    "new_lr": 0.0010254984,
+    "old_direction_energy": 0.0368984196610051,
+    "numel": 58666,
+    "state_layout_sha256": "e81e7a08af780a93cc6ab1f7ae9f1f0a6c0edced05a8baabaa81dee5b13d2da5"
+  },
+  {
+    "trainer": "ahcrl.contests.c_league2026_2_open.train_supervised",
+    "config": "contests/c-league2026-2-open/configs/supervised_train.toml",
+    "old_lr": 0.3,
+    "new_lr": 0.0017157516,
+    "old_direction_energy": 0.06777091856634754,
+    "numel": 33673,
+    "state_layout_sha256": "a099adf55c3985305850a00d2cca85b40076f2aa30394b48a9d80b1f2b2782e4"
+  },
+  {
+    "trainer": "ahcrl.contests.c_league2026_2_open.train_supervised",
+    "config": null,
+    "old_lr": 0.3,
+    "new_lr": 0.0017157516,
+    "old_direction_energy": 0.06777091856634754,
+    "numel": 33673,
+    "state_layout_sha256": "a099adf55c3985305850a00d2cca85b40076f2aa30394b48a9d80b1f2b2782e4"
+  }
+]

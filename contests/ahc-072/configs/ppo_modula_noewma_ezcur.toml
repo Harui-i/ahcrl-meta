@@ -1,0 +1,55 @@
+[training]
+env_workers = 0
+num_envs = 512
+total_steps = 20000000
+rollout_steps = 512
+seed_start = 0
+seed_stride = 1
+device = "cuda"
+compile = true
+artifact_dir = "contests/ahc-072/artifacts/ppo-ezcur"
+checkpoint_interval_updates = 20
+# ここ512にしたほうがいいな…
+max_operations = 512
+
+[ppo]
+lr = 0.00088473661
+optimizer = "modula"
+weight_decay = 0.0
+modula_momentum = 0.95
+modula_nesterov = false
+modula_diagnostics_interval = 100
+modula_initialize = true
+modula_project = false
+modula_target_kl = 0.03
+gamma = 0.99
+gae_lambda = 0.95
+clip = 0.2
+epochs = 2
+minibatch_size = 1024
+entropy_coef = 0.001
+value_coef = 0.5
+max_grad_norm = 0.5
+proximal_ewma = false
+proximal_ewma_com = 256.0
+
+[wandb]
+enabled = true
+project = "ahcrl-meta-ahc072"
+name = "ahc072-ppo-noewma-ezcur-noewma"
+tags = ["ahc072", "ppo", "noewma", "ezcur"]
+
+[contest]
+fixed_n = 12
+fixed_k = 4
+fixed_rho = 0.12
+fixed_beta = 0.2
+
+[evaluation]
+enabled = true
+temperature = 1.0
+max_operations = 512
+
+[model]
+channels = 64
+blocks = 2

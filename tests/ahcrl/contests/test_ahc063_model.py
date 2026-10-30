@@ -7,8 +7,6 @@ from ahcrl.contests.ahc063.encoder import (
     MAX_SEQUENCE_LENGTH,
 )
 from ahcrl.contests.ahc063.model import PPOModel
-from ahcrl.nn.fusion_blocks import SequenceStack, SpatialStack
-from ahcrl.nn.modula import module_to_modula_graph
 
 
 def observations(batch: int = 2) -> tuple[torch.Tensor, ...]:
@@ -67,13 +65,6 @@ def test_actor_and_critic_do_not_share_parameters() -> None:
     actor = {id(parameter) for parameter in model.policy.parameters()}
     critic = {id(parameter) for parameter in model.value.parameters()}
     assert actor.isdisjoint(critic)
-
-
-def test_modula_stack_tare_preserves_sensitivity_and_mass() -> None:
-    for module in (SequenceStack(8, 2), SpatialStack(8, 2)):
-        graph = module_to_modula_graph(module)
-        assert graph.mass == 5
-        assert graph.sensitivity == 1
 
 
 def test_slot_order_changes_logits() -> None:

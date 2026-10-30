@@ -8,15 +8,7 @@ import torch
 from torch import nn
 
 from ahcrl.nn.fusion_blocks import SequenceStack, UnitGELU
-from ahcrl.nn.modula import (
-    ModulaGraphNode,
-    ModularEmbedding,
-    ModularLinear,
-    ModularReadoutLinear,
-    ModularSequential,
-    module_to_modula_graph,
-    validate_modula_graph,
-)
+from ahcrl.nn.modula import ModularEmbedding, ModularLinear, ModularReadoutLinear
 from ahcrl.nn.trunk import make_trunk
 
 from .encoder import ACTION_COUNT, BOARD_SIZE
@@ -65,7 +57,7 @@ class PolicyNetwork(nn.Module):
         self.action_type_embedding = ModularEmbedding(
             TERMINATE_ACTION_TYPE + 1, ACTION_EMBEDDING_DIM
         )
-        self.head = ModularSequential(
+        self.head = nn.Sequential(
             ModularLinear(channels * 3 + ACTION_EMBEDDING_DIM, channels * 2),
             UnitGELU(),
             ModularReadoutLinear(channels * 2, 1, bias=False),
@@ -136,7 +128,7 @@ class ValueNetwork(nn.Module):
         if blocks < 1:
             raise ValueError("model_blocks must be positive")
         self.encoder = _BoardEncoder(channels, blocks)
-        self.head = ModularSequential(
+        self.head = nn.Sequential(
             ModularLinear(channels, channels * 2),
             UnitGELU(),
             ModularReadoutLinear(channels * 2, 1, bias=False),
@@ -152,16 +144,6 @@ class PPOModel(nn.Module):
         super().__init__()
         self.policy = PolicyNetwork(channels, blocks)
         self.value = ValueNetwork(channels, blocks)
-        validate_modula_graph(self.modula_graph())
-
-    def modula_graph(self) -> ModulaGraphNode:
-        return ModulaGraphNode(
-            "parallel",
-            (
-                module_to_modula_graph(self.policy, "policy"),
-                module_to_modula_graph(self.value, "value"),
-            ),
-        )
 
     def forward(
         self, target: torch.Tensor, occupied: torch.Tensor

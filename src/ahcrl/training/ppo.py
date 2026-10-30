@@ -57,17 +57,25 @@ def policy_surrogate(
         current_proximal_log_ratio = new_logprob - proximal_logprob
         proximal_behavior_log_ratio = proximal_logprob - behavior_logprob
         log_ratios.extend((current_proximal_log_ratio, proximal_behavior_log_ratio))
-    for name, log_ratio in zip(
-        ("current/behavior", "current/proximal", "proximal/behavior"),
-        log_ratios,
-        strict=False,
+    ratio_finite_checks = [torch.isfinite(log_ratio).all() for log_ratio in log_ratios]
+    observed_max_abs = torch.stack([log_ratio.abs().max() for log_ratio in log_ratios]).max()
+    if max_abs_log_ratio is not None:
+        pre_exp_values = torch.stack([*ratio_finite_checks, observed_max_abs]).cpu().tolist()
+    else:
+        pre_exp_values = torch.stack(ratio_finite_checks).cpu().tolist()
+    for index, (name, is_finite) in enumerate(
+        zip(
+            ("current/behavior", "current/proximal", "proximal/behavior"),
+            pre_exp_values[: len(log_ratios)],
+            strict=False,
+        )
     ):
-        if not bool(torch.isfinite(log_ratio).all().item()):
+        if not is_finite:
+            log_ratio = log_ratios[index]
             raise FloatingPointError(
                 f"non-finite {name} log-ratio before exp: {tensor_range(log_ratio)}"
             )
-    observed_max_abs = torch.stack([log_ratio.abs().max() for log_ratio in log_ratios]).max()
-    if max_abs_log_ratio is not None and float(observed_max_abs.item()) > max_abs_log_ratio:
+    if max_abs_log_ratio is not None and pre_exp_values[-1] > max_abs_log_ratio:
         return PolicySurrogateResult(
             None,
             None,
@@ -80,14 +88,34 @@ def policy_surrogate(
         )
 
     current_behavior_ratio = current_behavior_log_ratio.exp()
-    if not bool(torch.isfinite(current_behavior_ratio).all().item()):
+    approx_kl = (current_behavior_ratio - 1.0 - current_behavior_log_ratio).mean()
+    clipping_ratio = (
+        current_proximal_log_ratio.exp()
+        if current_proximal_log_ratio is not None
+        else current_behavior_ratio
+    )
+    importance_weight = (
+        proximal_behavior_log_ratio.exp()
+        if proximal_behavior_log_ratio is not None
+        else torch.ones_like(current_behavior_ratio)
+    )
+    post_exp_finite = [torch.isfinite(current_behavior_ratio).all()]
+    if proximal_logprob is not None:
+        post_exp_finite.extend(
+            (torch.isfinite(clipping_ratio).all(), torch.isfinite(importance_weight).all())
+        )
+    post_exp_values = torch.stack([*post_exp_finite, approx_kl.detach()]).cpu().tolist()
+    if not post_exp_values[0]:
         raise FloatingPointError(
             "non-finite current/behavior policy ratio after exp: "
             f"log_ratio_min={current_behavior_log_ratio.min().item():.6g} "
             f"log_ratio_max={current_behavior_log_ratio.max().item():.6g}"
         )
-    approx_kl = (current_behavior_ratio - 1.0 - current_behavior_log_ratio).mean()
-    if target_kl is not None and float(approx_kl.item()) > target_kl:
+    if proximal_logprob is not None and not post_exp_values[1]:
+        raise FloatingPointError("non-finite current/proximal policy ratio after exp")
+    if proximal_logprob is not None and not post_exp_values[2]:
+        raise FloatingPointError("non-finite proximal/behavior importance ratio after exp")
+    if target_kl is not None and post_exp_values[-1] > target_kl:
         return PolicySurrogateResult(
             None,
             None,
@@ -98,19 +126,6 @@ def policy_surrogate(
             observed_max_abs.detach(),
             "target_kl",
         )
-
-    if proximal_logprob is None:
-        clipping_ratio = current_behavior_ratio
-        importance_weight = torch.ones_like(clipping_ratio)
-    else:
-        assert current_proximal_log_ratio is not None
-        assert proximal_behavior_log_ratio is not None
-        clipping_ratio = current_proximal_log_ratio.exp()
-        importance_weight = proximal_behavior_log_ratio.exp()
-        if not bool(torch.isfinite(clipping_ratio).all().item()):
-            raise FloatingPointError("non-finite current/proximal policy ratio after exp")
-        if not bool(torch.isfinite(importance_weight).all().item()):
-            raise FloatingPointError("non-finite proximal/behavior importance ratio after exp")
 
     surrogate = importance_weight * torch.min(
         clipping_ratio * advantages,

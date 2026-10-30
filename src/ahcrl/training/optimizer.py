@@ -12,7 +12,7 @@ from torch import nn
 
 from ahcrl.nn.modula import ModulaParameterSpec, build_modula_parameter_specs
 
-MODULA_OPTIMIZER_FORMAT_VERSION = 4
+MODULA_OPTIMIZER_FORMAT_VERSION = 6
 _BOUNDED_BETA1 = 0.9
 _BOUNDED_BETA2 = 0.999
 _BOUNDED_EPSILON = 1e-8
@@ -56,20 +56,26 @@ class FP32MasterWeights:
 
     @torch.no_grad()
     def copy_master_to_model(self) -> None:
-        for model_parameter, master_parameter in zip(
-            self.model_parameters, self.parameters, strict=True
-        ):
-            model_parameter.copy_(master_parameter.to(dtype=model_parameter.dtype))
+        # foreach_copy also casts fp32 masters into the model dtype without
+        # allocating one temporary tensor and launching one kernel per weight.
+        torch._foreach_copy_(tuple(self.model_parameters), tuple(self.parameters))  # pyright: ignore[reportPrivateImportUsage]
 
     def copy_gradients_from_model(self) -> None:
+        destinations: list[torch.Tensor] = []
+        sources: list[torch.Tensor] = []
         for model_parameter, master_parameter in zip(
             self.model_parameters, self.parameters, strict=True
         ):
-            master_parameter.grad = (
-                None
-                if model_parameter.grad is None
-                else model_parameter.grad.detach().float().clone()
-            )
+            model_gradient = model_parameter.grad
+            if model_gradient is None:
+                master_parameter.grad = None
+            else:
+                if master_parameter.grad is None:
+                    master_parameter.grad = torch.empty_like(master_parameter)
+                destinations.append(master_parameter.grad)
+                sources.append(model_gradient.detach())
+        if destinations:
+            torch._foreach_copy_(destinations, sources)  # pyright: ignore[reportPrivateImportUsage]
 
     def first_nonfinite_gradient(self) -> str | None:
         for name, parameter in self.named_parameters():
@@ -146,6 +152,104 @@ class HybridModularOptimizer:
         # available on every step, not only on diagnostics_interval steps.
         self.last_timing: dict[str, float] = {}
         self._gradients_validated = False
+        self._cuda_graph_enabled = False
+        self._modular_cuda_graph: torch.cuda.CUDAGraph | None = None
+        self._modular_graph_gradients: dict[str, torch.Tensor] = {}
+
+    def enable_cuda_graph(self) -> None:
+        """Use CUDA graph replay for non-diagnostic modular updates on CUDA."""
+
+        if any(parameter.device.type != "cuda" for parameter in self.parameters_by_name.values()):
+            raise ValueError("CUDA graph updates require CUDA parameters")
+        self._cuda_graph_enabled = True
+
+    def _modular_direction(self, gradient: torch.Tensor, buffer: torch.Tensor) -> torch.Tensor:
+        """Accumulate EMA momentum and optionally use its Nesterov lookahead."""
+        buffer.mul_(self.momentum).add_(gradient, alpha=1.0 - self.momentum)
+        if self.nesterov:
+            return gradient.mul(1.0 - self.momentum).add(buffer, alpha=self.momentum)
+        return buffer
+
+    def _apply_modular_graph_updates(self) -> None:
+        for spec in self.specs:
+            if spec.role != "modular" or spec.geometry is None:
+                continue
+            parameter = self.parameters_by_name[spec.name]
+            gradient = self._modular_graph_gradients.get(spec.name)
+            buffer = self.momentum_buffers.get(spec.name)
+            if gradient is None or buffer is None:
+                continue
+            direction = self._modular_direction(gradient, buffer)
+            dualized = spec.geometry.dualize(direction)
+            parameter.mul_(1.0 - self.lr * self.weight_decay).add_(dualized, alpha=-self.lr)
+            if self.project_enabled:
+                parameter.copy_(spec.geometry.project(parameter))
+
+    def _step_modular_cuda_graph(self) -> bool:
+        active_specs = [
+            spec
+            for spec in self.specs
+            if spec.role == "modular"
+            and spec.geometry is not None
+            and self.parameters_by_name[spec.name].grad is not None
+        ]
+        active_names = {spec.name for spec in active_specs}
+        if not active_specs:
+            return False
+        if self._modular_cuda_graph is not None and active_names != set(
+            self._modular_graph_gradients
+        ):
+            self._modular_cuda_graph = None
+            self._modular_graph_gradients.clear()
+        if self._modular_cuda_graph is None:
+            self._modular_graph_gradients = {}
+            for spec in active_specs:
+                gradient = self.parameters_by_name[spec.name].grad
+                assert gradient is not None
+                self._modular_graph_gradients[spec.name] = gradient
+                # Parameters can receive their first gradient after critic-only
+                # warmup, on a step that captures rather than runs eagerly.
+                if spec.name not in self.momentum_buffers:
+                    self.momentum_buffers[spec.name] = torch.zeros_like(
+                        self.parameters_by_name[spec.name]
+                    )
+            snapshots = [
+                (self.parameters_by_name[spec.name], self.parameters_by_name[spec.name].clone())
+                for spec in active_specs
+            ] + [
+                (self.momentum_buffers[spec.name], self.momentum_buffers[spec.name].clone())
+                for spec in active_specs
+            ]
+            torch.cuda.synchronize()
+            warmup_stream = torch.cuda.Stream()
+            warmup_stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(warmup_stream):
+                self._apply_modular_graph_updates()
+            torch.cuda.current_stream().wait_stream(warmup_stream)
+            torch.cuda.synchronize()
+            with torch.no_grad():
+                for destination, snapshot in snapshots:
+                    destination.copy_(snapshot)
+            torch.cuda.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                self._apply_modular_graph_updates()
+            # Capture executes the update as well. Restore before replay so
+            # this optimizer step advances weights and momentum exactly once.
+            for destination, snapshot in snapshots:
+                destination.copy_(snapshot)
+            self._modular_cuda_graph = graph
+            graph.replay()
+            return True
+
+        for spec in active_specs:
+            gradient = self.parameters_by_name[spec.name].grad
+            assert gradient is not None
+            captured_gradient = self._modular_graph_gradients[spec.name]
+            if gradient is not captured_gradient:
+                captured_gradient.copy_(gradient)
+        self._modular_cuda_graph.replay()
+        return True
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         self._gradients_validated = False
@@ -164,7 +268,8 @@ class HybridModularOptimizer:
         if not gradients:
             self._gradients_validated = True
             return 0.0
-        total = torch.linalg.vector_norm(torch.stack([gradient.norm() for gradient in gradients]))
+        norms = torch._foreach_norm(gradients)  # pyright: ignore[reportPrivateImportUsage]
+        total = torch.linalg.vector_norm(torch.stack(norms))
         total_value = float(total.item())
         if not math.isfinite(total_value):
             for name, parameter in self.parameters_by_name.items():
@@ -194,8 +299,16 @@ class HybridModularOptimizer:
         counts: dict[str, int] = {}
         dualize_seconds = 0.0
         project_seconds = 0.0
+        bounded_parameters: list[tuple[str, nn.Parameter]] = []
+        modular_cuda_graph_updated = (
+            self._step_modular_cuda_graph()
+            if self._cuda_graph_enabled and not collect_diagnostics
+            else False
+        )
         for spec in self.specs:
             if spec.role != "modular" or spec.geometry is None:
+                continue
+            if modular_cuda_graph_updated:
                 continue
             parameter = self.parameters_by_name[spec.name]
             gradient = parameter.grad
@@ -205,10 +318,9 @@ class HybridModularOptimizer:
             if buffer is None:
                 buffer = torch.zeros_like(parameter)
                 self.momentum_buffers[spec.name] = buffer
-            buffer.mul_(self.momentum).add_(gradient)
-            direction = gradient.add(buffer, alpha=self.momentum) if self.nesterov else buffer
+            direction = self._modular_direction(gradient, buffer)
             dualize_started = time.perf_counter()
-            dualized = spec.geometry.dualize(direction, target_norm=spec.target_norm)
+            dualized = spec.geometry.dualize(direction)
             dualize_seconds += time.perf_counter() - dualize_started
             parameter.mul_(1.0 - self.lr * self.weight_decay).add_(dualized, alpha=-self.lr)
             projection_displacement_rms = 0.0
@@ -272,7 +384,7 @@ class HybridModularOptimizer:
             second_hat = second / (1.0 - _BOUNDED_BETA2**bounded_step)
             direction = first_hat / (second_hat.sqrt() + _BOUNDED_EPSILON)
             dualize_started = time.perf_counter()
-            dualized = spec.geometry.dualize(direction, target_norm=spec.target_norm)
+            dualized = spec.geometry.dualize(direction)
             dualize_seconds += time.perf_counter() - dualize_started
             parameter.add_(dualized, alpha=-self.lr)
             before_projection = parameter.clone() if collect_diagnostics else None
@@ -285,8 +397,7 @@ class HybridModularOptimizer:
                 projection_displacement_rms = float(
                     (parameter - before_projection).square().mean().sqrt().item()
                 )
-            if not bool(torch.isfinite(parameter).all().item()):
-                raise FloatingPointError(f"non-finite parameter after bounded update: {spec.name}")
+            bounded_parameters.append((spec.name, parameter))
             if not collect_diagnostics:
                 continue
             geometry = spec.geometry.name
@@ -311,6 +422,13 @@ class HybridModularOptimizer:
                 metric = f"optimizer/{geometry}/{key}"
                 totals[metric] = totals.get(metric, 0.0) + value
             counts[geometry] = counts.get(geometry, 0) + 1
+
+        bounded_finite = [torch.isfinite(parameter).all() for _, parameter in bounded_parameters]
+        if bounded_finite and not bool(torch.stack(bounded_finite).all().item()):
+            for name, parameter in bounded_parameters:
+                if not bool(torch.isfinite(parameter).all().item()):
+                    raise FloatingPointError(f"non-finite parameter after bounded update: {name}")
+            raise FloatingPointError("non-finite bounded parameter after bounded update")
 
         self.last_timing = {
             "timing/optimizer_step_seconds": time.perf_counter() - started,
@@ -432,9 +550,8 @@ def build_optimizer(
         )
     if optimizer_name != "modula":
         raise ValueError(f"unknown optimizer: {optimizer_name}")
-    specs = build_modula_parameter_specs(model)
     return HybridModularOptimizer(
-        specs,
+        build_modula_parameter_specs(model),
         dict(master_weights.named_parameters()),
         lr=float(config["lr"]),
         weight_decay=float(config["weight_decay"]),

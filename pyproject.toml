@@ -11,7 +11,7 @@ requires-python = ">=3.11"
 dependencies = [
     "jaxtyping>=0.3.11",
     "numpy>=2.0",
-    "torch>=2.3",
+    "torch>=2.12",
     "wandb>=0.28.0",
 ]
 
@@ -45,6 +45,7 @@ ignore = ["F722", "F821", "UP037"]
 
 [tool.pyright]
 include = ["src", "tests", "contests"]
+exclude = ["**/artifacts/**"]
 pythonVersion = "3.11"
 typeCheckingMode = "basic"
 venvPath = "."

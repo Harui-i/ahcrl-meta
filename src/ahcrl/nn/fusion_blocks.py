@@ -2,37 +2,24 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from typing import cast
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-from ahcrl.nn.modula import (
-    ModulaGraphNode,
-    ModularConv2d,
-    ModularDepthwiseConv2d,
-    ModularLinear,
-    ModularResidual,
-    ModularSequential,
-    ModularTare,
-    module_to_modula_graph,
-)
+from ahcrl.nn.modula import ModularConv2d, ModularDepthwiseConv2d, ModularLinear, ModularResidual
 
 
-class _UnitBond(nn.Module):
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        return ModulaGraphNode("bond", own_sensitivity=1.0)
-
-
-class UnitGELU(_UnitBond):
-    """GELU with Modula's unit-sensitivity normalization."""
+class UnitGELU(nn.Module):
+    """GELU with the established 1.1289 normalization."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return F.gelu(x) / 1.1289
 
 
-class RMSDivide(_UnitBond):
+class RMSDivide(nn.Module):
     def __init__(self, *, eps: float = 1e-6) -> None:
         super().__init__()
         self.eps = eps
@@ -42,18 +29,18 @@ class RMSDivide(_UnitBond):
         return x / rms
 
 
-class MeanSubtract(_UnitBond):
+class MeanSubtract(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return x - x.mean(dim=1, keepdim=True)
 
 
-class Abs(_UnitBond):
+class Abs(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return x.abs()
 
 
 class ConvexFusion(nn.Module):
-    """A parameter-free convex sum with an explicit Modula graph bond."""
+    """A parameter-free convex sum."""
 
     def __init__(self, *branches: nn.Module) -> None:
         super().__init__()
@@ -68,26 +55,13 @@ class ConvexFusion(nn.Module):
             output = output + branch(x) * self.weight
         return output
 
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        children = []
-        for index, branch in enumerate(self.branches):
-            node = module_to_modula_graph(
-                branch, f"{prefix}.branches.{index}" if prefix else f"branches.{index}"
-            )
-            children.append(
-                ModulaGraphNode(
-                    "sequence", (ModulaGraphNode("bond", own_sensitivity=self.weight), node)
-                )
-            )
-        return ModulaGraphNode("parallel", tuple(children))
-
 
 class SequenceResidue(nn.Module):
     """Official Modula ResNet-style bidirectional sequence convolution."""
 
     def __init__(self, channels: int, dilation: int) -> None:
         super().__init__()
-        self.layers = ModularSequential(
+        self.layers = nn.Sequential(
             RMSDivide(),
             ModularConv2d(
                 channels,
@@ -110,17 +84,18 @@ class SequenceStack(nn.Module):
         super().__init__()
         if blocks < 1:
             raise ValueError("sequence stack must contain at least one block")
-        self.stack = ModularTare(
-            ModularSequential(
-                *(
-                    ModularResidual(
-                        SequenceResidue(channels, 2**index),
-                        branch_scale=1.0 / blocks,
+        self.stack = nn.Sequential(
+            OrderedDict(
+                module=nn.Sequential(
+                    *(
+                        ModularResidual(
+                            SequenceResidue(channels, 2**index),
+                            branch_scale=1.0 / blocks,
+                        )
+                        for index in range(blocks)
                     )
-                    for index in range(blocks)
-                )
-            ),
-            absolute_mass=5.0,
+                ),
+            )
         )
 
     def forward(self, x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
@@ -128,12 +103,9 @@ class SequenceStack(nn.Module):
         x = x.transpose(1, 2).unsqueeze(2)
         valid = valid[:, None, None, :].to(dtype=x.dtype)
         x = x * valid
-        for block in cast(ModularSequential, self.stack.module):
+        for block in cast(nn.Sequential, self.stack.module):
             x = block(x) * valid
         return x.squeeze(2).transpose(1, 2)
-
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        return module_to_modula_graph(self.stack, f"{prefix}.stack" if prefix else "stack")
 
 
 class SpatialConvNeXtResidue(nn.Module):
@@ -167,28 +139,26 @@ class SpatialStack(nn.Module):
         super().__init__()
         if blocks < 1:
             raise ValueError("spatial stack must contain at least one block")
-        self.stack = ModularTare(
-            ModularSequential(
-                *(
-                    ModularResidual(
-                        SpatialConvNeXtResidue(channels, 2**index),
-                        branch_scale=1.0 / blocks,
+        self.stack = nn.Sequential(
+            OrderedDict(
+                module=nn.Sequential(
+                    *(
+                        ModularResidual(
+                            SpatialConvNeXtResidue(channels, 2**index),
+                            branch_scale=1.0 / blocks,
+                        )
+                        for index in range(blocks)
                     )
-                    for index in range(blocks)
-                )
-            ),
-            absolute_mass=5.0,
+                ),
+            )
         )
 
     def forward(self, x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
         valid = valid[:, None].to(dtype=x.dtype)
         x = x * valid
-        for block in cast(ModularSequential, self.stack.module):
+        for block in cast(nn.Sequential, self.stack.module):
             x = block(x) * valid
         return x
-
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        return module_to_modula_graph(self.stack, f"{prefix}.stack" if prefix else "stack")
 
 
 class ResidualMLPStack(nn.Module):
@@ -196,28 +166,26 @@ class ResidualMLPStack(nn.Module):
         super().__init__()
         if blocks < 1:
             raise ValueError("MLP stack must contain at least one block")
-        self.stack = ModularTare(
-            ModularSequential(
-                *(
-                    ModularResidual(
-                        ModularSequential(
-                            ModularLinear(channels, channels, bias=False),
-                            UnitGELU(),
-                            ModularLinear(channels, channels, bias=False),
-                        ),
-                        branch_scale=0.5,
+        self.stack = nn.Sequential(
+            OrderedDict(
+                module=nn.Sequential(
+                    *(
+                        ModularResidual(
+                            nn.Sequential(
+                                ModularLinear(channels, channels, bias=False),
+                                UnitGELU(),
+                                ModularLinear(channels, channels, bias=False),
+                            ),
+                            branch_scale=0.5,
+                        )
+                        for _ in range(blocks)
                     )
-                    for _ in range(blocks)
-                )
-            ),
-            absolute_mass=5.0,
+                ),
+            )
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.stack(x)
-
-    def modula_node(self, prefix: str = "") -> ModulaGraphNode:
-        return module_to_modula_graph(self.stack, f"{prefix}.stack" if prefix else "stack")
 
 
 __all__ = [

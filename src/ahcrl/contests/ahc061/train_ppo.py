@@ -13,7 +13,6 @@ from torch import nn
 from torch.distributions import Categorical, kl_divergence
 
 from ahcrl.envs import RustVecEnv, cargo_server_command
-from ahcrl.nn.modula import validate_modula_graph
 from ahcrl.training import (
     FP32MasterWeights,
     HybridModularOptimizer,
@@ -21,6 +20,7 @@ from ahcrl.training import (
     RolloutBuffer,
     RolloutFieldSpec,
     TrainingProgress,
+    TrainingSeedCursor,
     WandbConfig,
     build_optimizer,
     build_standard_ppo_metrics,
@@ -59,12 +59,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "compile": True,
     "lr": 3e-4,
     "optimizer": "adamw",
-    "weight_decay": 0.01,
+    "weight_decay": 0.0,
     "modula_momentum": 0.95,
-    "modula_nesterov": True,
+    "modula_nesterov": False,
     "modula_diagnostics_interval": 100,
     "modula_initialize": True,
-    "modula_project": True,
+    "modula_project": False,
     "modula_target_kl": 0.03,
     "gamma": 0.995,
     "gae_lambda": 0.95,
@@ -363,12 +363,12 @@ def collect_rollout(
     model: nn.Module,
     env: RustVecEnv,
     obs: dict[str, np.ndarray],
-    next_seed_start: int,
+    seed_cursor: TrainingSeedCursor,
     args: argparse.Namespace,
     device: torch.device,
     reward_scaler: RunningRewardScaler | None,
     rollout_buffer: RolloutBuffer | None = None,
-) -> tuple[dict[str, torch.Tensor], dict[str, np.ndarray], int, dict[str, float]]:
+) -> tuple[dict[str, torch.Tensor], dict[str, np.ndarray], dict[str, float]]:
     if rollout_buffer is None:
         rollout_buffer = _make_rollout_buffer(args, device, obs)
     rollout_buffer.reset()
@@ -411,8 +411,9 @@ def collect_rollout(
         )
         obs = result.obs
         if result.done.any():
-            obs = env.reset_done(result.done, next_seed_start, args.seed_stride)
-            next_seed_start += args.num_envs * args.seed_stride
+            obs = env.reset_done(
+                result.done, seed_cursor.allocate_block(args.num_envs), seed_cursor.seed_stride
+            )
 
     next_encoded = _to_model_tensor(obs["planes"], device)
     normalizer = _observation_normalizer(model)
@@ -459,7 +460,6 @@ def collect_rollout(
             "returns": advantages + stacked_values,
         },
         obs,
-        next_seed_start,
         {
             "forward_seconds": forward_seconds,
             "critic_forward_seconds": critic_forward_seconds,
@@ -701,13 +701,12 @@ def main() -> None:
     args = parse_args()
     args.run_dir = prepare_run_dir(artifact_dir=args.artifact_dir, resume_dir=args.resume_dir)
     saved_config = config_for_save(vars(args), runtime_keys=RUNTIME_KEYS)
+    seed_cursor = TrainingSeedCursor(args.seed_start, args.seed_stride)
     torch.manual_seed(args.seed_start)
-    np.random.seed(args.seed_start)
+    np.random.seed(args.seed_start % (1 << 32))
     device = torch.device(args.device)
     raw_model = create_model(args, device)
     print(f"model parameters: {sum(p.numel() for p in raw_model.parameters()):,}")
-    if args.optimizer == "modula":
-        print(f"modula input sensitivity: {validate_modula_graph(raw_model.modula_graph()):g}")
     if args.init_checkpoint is not None:
         load_initial_model(args.init_checkpoint, model=raw_model, device=device)
     master_weights = FP32MasterWeights(raw_model)
@@ -727,12 +726,14 @@ def main() -> None:
     )
     scaler = RunningRewardScaler() if args.reward_scale else None
     global_step = update = 0
-    next_seed_start = args.seed_start + args.num_envs * args.seed_stride
     if args.resume_dir is not None:
         checkpoint = load_latest_training_checkpoint(
             args.resume_dir, model=raw_model, optimizer=optimizer, device=device
         )
         global_step, update = checkpoint.progress.global_step, checkpoint.progress.update
+        seed_cursor = TrainingSeedCursor.from_checkpoint(
+            checkpoint, seed_start=args.seed_start, seed_stride=args.seed_stride
+        )
         master_state = checkpoint.extras.get("master_weights")
         if not isinstance(master_state, (dict, list)):
             raise ValueError("checkpoint extras missing master_weights")
@@ -748,7 +749,6 @@ def main() -> None:
             if not isinstance(scaler_state, dict):
                 raise ValueError("checkpoint reward_scaler state must be an object")
             scaler.load_state_dict(scaler_state)
-        next_seed_start = args.seed_start + (update + 1) * args.num_envs * args.seed_stride
         if args.total_steps <= global_step:
             raise ValueError("total_steps must exceed resumed global_step")
     env = RustVecEnv(
@@ -760,7 +760,7 @@ def main() -> None:
             "pf_particles": args.pf_particles,
         },
         workers=args.env_workers,
-        seed_start=args.seed_start,
+        seed_start=seed_cursor.allocate_block(args.num_envs),
         seed_stride=args.seed_stride,
         cwd=ROOT,
     )
@@ -803,8 +803,8 @@ def main() -> None:
             wandb_run_id=None if wandb_run is None else wandb_run.id,
         )
         while global_step < args.total_steps:
-            rollout, obs, next_seed_start, rollout_timing = collect_rollout(
-                model, env, obs, next_seed_start, args, device, scaler, rollout_buffer
+            rollout, obs, rollout_timing = collect_rollout(
+                model, env, obs, seed_cursor, args, device, scaler, rollout_buffer
             )
             stats = update_model(
                 model,
@@ -835,6 +835,7 @@ def main() -> None:
                     config=saved_config,
                     progress=TrainingProgress(global_step=global_step, update=update),
                     extras={
+                        "seed_cursor": seed_cursor.state_dict(),
                         "reward_scaler": None if scaler is None else scaler.state_dict(),
                         "master_weights": master_weights.state_dict(),
                         "proximal_policy_ewma": (
@@ -871,6 +872,7 @@ def main() -> None:
                 for stat_name, metric_name in ewma_metric_names.items()
                 if stat_name in stats
             }
+            metrics["train/next_seed_start"] = seed_cursor.next_seed_start
             update_run_state(
                 args.run_dir,
                 global_step=global_step,

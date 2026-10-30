@@ -31,6 +31,7 @@ from .optimizer import (
 )
 from .rollout import RolloutBuffer, RolloutFieldSpec
 from .run import get_wandb_run_id, prepare_run_dir, update_run_state, write_config
+from .seed_cursor import TrainingSeedCursor
 from .wandb import WandbConfig, finish_wandb, init_wandb
 
 __all__ = [
@@ -42,6 +43,7 @@ __all__ = [
     "LoadedTrainingCheckpoint",
     "OptimizerLike",
     "TrainingProgress",
+    "TrainingSeedCursor",
     "WandbConfig",
     "append_evaluation_record",
     "build_completed_episode_score_metrics",

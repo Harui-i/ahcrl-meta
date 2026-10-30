@@ -98,7 +98,7 @@ def test_supervised_config_reads_toml_and_cli_overrides(tmp_path: Path) -> None:
     defaults = parse_args([])
     adamw = parse_args(["--optimizer", "adamw", "--lr", "0.001"])
     assert defaults.optimizer == "modula"
-    assert defaults.lr == 0.3
+    assert defaults.lr == 0.0017157516
     assert adamw.optimizer == "adamw"
     assert adamw.lr == 0.001
     assert defaults.log_interval_steps == 100
