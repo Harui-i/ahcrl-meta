@@ -1,127 +1,106 @@
-"""AHC074 observation layout and exact, parameter-free move features.
+"""Compact fixed-paper NNUE observations and local action coordinates.
 
-plates: U8[B,192,64] (hole=0, white=1, black=2)
-positions: I64[B,192], target: U8[B,64], global: F32[B,4].
-Action ID is paper*192+insertion_depth; 36864 means finish the order.
+papers/order: U8[B,16,12], target: U8[B,16] (four-bit values), global: F32[B,4].
+Each group contains four block papers and eight single-window papers.
+Actions are group*144 + paper*12 + local insertion depth; 2304 is Finish.
 """
 
 from __future__ import annotations
 
+import numpy as np
 import torch
 
 N = 64
 K = 192
-FINISH_ACTION = K * K
-OBSERVATION_NAMES = ("plates", "positions", "target", "global")
-PAPER_FEATURES = 16
-MOVE_FEATURES = 16
+GROUPS = 16
+PAPERS = 12
+GROUP_ACTIONS = PAPERS * PAPERS
+FINISH_ACTION = GROUPS * GROUP_ACTIONS
+ACTION_COUNT = FINISH_ACTION + 1
+OBSERVATION_NAMES = ("papers", "order", "target", "global")
+ADJACENCY_FEATURES = 16 * 13 * 13
+NODE_FEATURES = 16 * PAPERS * 25
+GROUP_FEATURE_OFFSET = ADJACENCY_FEATURES + NODE_FEATURES + 16
+VISIBLE_FEATURE_OFFSET = GROUP_FEATURE_OFFSET + GROUPS
+FEATURE_COUNT = VISIBLE_FEATURE_OFFSET + 4 * 2 * PAPERS * 2
+ACTIVE_FEATURES = 13 + PAPERS + 1 + 1 + 4
+PAPER_IDS = np.array(
+    [[4 * g + k for k in range(4)] + [64 + 8 * g + k for k in range(8)] for g in range(GROUPS)]
+)
 
 
-def visibility(plates: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    ranks = torch.where(plates != 0, positions[:, :, None], K)
-    first = ranks.argmin(1)
-    covered = (plates != 0).any(1)
-    colors = plates.gather(1, first[:, None, :]).squeeze(1) == 2
-    exposed = (ranks == ranks.amin(1, keepdim=True)) & (plates != 0)
-    return exposed, colors & covered
-
-
-def paper_features(
-    plates: torch.Tensor, positions: torch.Tensor, target: torch.Tensor
+def encode_observation(
+    papers: torch.Tensor, order: torch.Tensor, target: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    opaque, black = plates != 0, plates == 2
-    exposed, display = visibility(plates, positions)
-    correct = black == target[:, None, :].bool()
-    mismatch = display != target.bool()
+    """31 active feature IDs and exact legal-action mask per group.
 
-    def count(value: torch.Tensor) -> torch.Tensor:
-        return value.float().mean(-1)
-
-    # Ratios, rather than IDs, keep features meaningful across generated inputs.
-    features = torch.stack(
-        (
-            count(opaque),
-            count(black),
-            count(opaque & correct),
-            count(opaque & ~correct),
-            count(exposed),
-            count(exposed & correct),
-            count(exposed & ~correct),
-            count(opaque & mismatch[:, None]),
-            count(opaque & mismatch[:, None] & correct),
-            count(opaque & ~mismatch[:, None] & ~correct),
-            count(exposed & black),
-            count(opaque & ~exposed),
-            positions.float() / (K - 1),
-            (opaque & correct).sum(-1).float() / opaque.sum(-1).clamp_min(1),
-            (exposed & correct).sum(-1).float() / exposed.sum(-1).clamp_min(1),
-            count(opaque & target[:, None].bool()),
-        ),
-        -1,
-    )
-    return features, exposed.any(-1)
-
-
-def move_displays(
-    plates: torch.Tensor, positions: torch.Tensor, paper: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """All 192 resulting displays and selected-paper exposure, without simulation.
-
-    Remove the selected paper, find each window's front remaining paper, and
-    compare its rank to insertion depth. Equality means selected paper is above.
+    Adjacency uses local IDs; node features bind those IDs to their actual
+    patterns. Thus identical patterns with different paper IDs remain distinct.
     """
-    batch = torch.arange(plates.shape[0], device=plates.device)
-    paper = paper.clamp_max(K - 1)  # Finish samples have an unused conditional head.
-    selected = plates[batch, paper]
-    selected_pos = positions[batch, paper]
-    remaining_pos = positions - (positions > selected_pos[:, None]).long()
-    other = torch.arange(K, device=plates.device)[None] != paper[:, None]
-    ranks = torch.where((plates != 0) & other[:, :, None], remaining_pos[:, :, None], K)
-    first_rank, first = ranks.min(1)
-    other_black = (plates.gather(1, first[:, None, :]).squeeze(1) == 2) & (first_rank < K)
-    depth = torch.arange(K, device=plates.device)[None, :, None]
-    new_exposed = (selected[:, None] != 0) & (depth <= first_rank[:, None])
-    display = torch.where(new_exposed, selected[:, None] == 2, other_black[:, None])
-    old_exposed, _ = visibility(plates, positions)
-    return display, new_exposed, old_exposed[batch, paper]
+    order = order.long()
+    target = target.long()
+    boundary = torch.full_like(order[..., :1], PAPERS)
+    left = torch.cat((boundary, order), -1)
+    right = torch.cat((order, boundary), -1)
+    edges = (target[..., None] * 13 + left) * 13 + right
+    local = torch.arange(PAPERS, device=papers.device)
+    nodes = ADJACENCY_FEATURES + (target[..., None] * PAPERS + local) * 25 + papers.long()
+    target_ids = ADJACENCY_FEATURES + NODE_FEATURES + target[..., None]
+
+    codes = papers.gather(-1, order).long()
+    single = 1 << ((codes - 16).clamp(0, 7) // 2)
+    opaque = torch.where(codes < 16, 15, torch.where(codes < 24, single, 0))
+    bits = 1 << torch.arange(4, device=papers.device)
+    covers = (opaque[..., None] & bits) != 0
+    exposed = covers & (covers.long().cumsum(-2) == 1)
+    visible_by_rank = exposed.any(-1)
+    visible = torch.zeros_like(visible_by_rank).scatter(-1, order, visible_by_rank)
+    ranks = order.argsort(-1)
+    depth = torch.arange(PAPERS, device=papers.device)
+    # A move back into the same local position changes no window or local state.
+    legal = visible[..., None] & (ranks[..., None] != depth)
+    group_ids = torch.arange(GROUPS, device=papers.device).view(1, GROUPS, 1).expand_as(target_ids)
+    group_ids = GROUP_FEATURE_OFFSET + group_ids
+    owner_rank = covers.long().argmax(-2)
+    owner = order.gather(-1, owner_rank)
+    owner_code = papers.gather(-1, owner).long()
+    owner_single = ((owner_code - 16).clamp(0, 7) % 2) << ((owner_code - 16).clamp(0, 7) // 2)
+    black = torch.where(owner_code < 16, owner_code, torch.where(owner_code < 24, owner_single, 0))
+    window = torch.arange(4, device=papers.device)
+    wanted = (target[..., None] >> window) & 1
+    shown = (black >> window) & 1
+    visible_ids = VISIBLE_FEATURE_OFFSET + ((window * 2 + wanted) * PAPERS + owner) * 2 + shown
+    features = torch.cat((edges, nodes, target_ids, group_ids, visible_ids), -1)
+    return features, legal.flatten(-2)
 
 
-def move_features(
-    plates: torch.Tensor, positions: torch.Tensor, target: torch.Tensor, paper: torch.Tensor
-) -> torch.Tensor:
-    display, exposed, previous_exposed = move_displays(plates, positions, paper)
-    _, previous = visibility(plates, positions)
-    batch = torch.arange(plates.shape[0], device=plates.device)
-    selected_pos = positions[batch, paper.clamp_max(K - 1)]
-    target = target[:, None].bool()
-    changed = display != previous[:, None]
-    before_wrong = previous[:, None] != target
-    after_wrong = display != target
-    gained = exposed & ~previous_exposed[:, None]
-    lost = previous_exposed[:, None] & ~exposed
-    depth = torch.arange(K, device=plates.device)[None].expand(plates.shape[0], -1)
-
-    def count(value: torch.Tensor) -> torch.Tensor:
-        return value.float().mean(-1)
-
-    return torch.stack(
-        (
-            depth.float() / (K - 1),
-            (depth - selected_pos[:, None]).float() / (K - 1),
-            (depth - selected_pos[:, None]).abs().float() / (K - 1),
-            count(after_wrong),
-            count(before_wrong.expand_as(after_wrong)) - count(after_wrong),
-            count(changed),
-            count(changed & before_wrong),
-            count(changed & ~before_wrong),
-            count(exposed),
-            count(gained),
-            count(lost),
-            count(gained & ~after_wrong),
-            count(lost & before_wrong),
-            count(display),
-            (~after_wrong.any(-1)).float(),
-            (depth == selected_pos[:, None]).float(),
-        ),
-        -1,
+def compact_observation(
+    plates: np.ndarray, positions: np.ndarray, target: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Convert the solver-independent teacher storage to compact NNUE inputs."""
+    windows = np.arange(GROUPS)[:, None, None] * 4 + np.arange(4)
+    local = plates[PAPER_IDS[..., None], windows]
+    powers = 1 << np.arange(4)
+    opaque = ((local != 0) * powers).sum(-1)
+    black = ((local == 2) * powers).sum(-1)
+    single = np.maximum(opaque, 1).astype(np.uint8)
+    bit = np.array([max(0, int(x).bit_length() - 1) for x in single.ravel()]).reshape(
+        GROUPS, PAPERS
     )
+    codes = np.where(opaque == 15, black, np.where(opaque == 0, 24, 16 + 2 * bit + (black != 0)))
+    order = np.argsort(positions[PAPER_IDS], axis=-1)
+    packed_target = (target.reshape(GROUPS, 4) * powers).sum(-1)
+    return codes.astype(np.uint8), order.astype(np.uint8), packed_target.astype(np.uint8)
+
+
+def local_action(raw_action: int, positions: np.ndarray) -> int:
+    """Canonical local action equivalent to a raw official paper/depth move."""
+    if raw_action == K * K:
+        return FINISH_ACTION
+    k, d = divmod(raw_action, K)
+    group = k // 4 if k < 64 else (k - 64) // 8
+    paper = k % 4 if k < 64 else 4 + (k - 64) % 8
+    others = PAPER_IDS[group][PAPER_IDS[group] != k]
+    ranks = positions[others] - (positions[others] > positions[k])
+    depth = int((ranks < d).sum())
+    return group * GROUP_ACTIONS + paper * PAPERS + depth

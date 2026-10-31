@@ -1,140 +1,111 @@
-"""Small dot-product policy and fully independent critic for AHC074."""
+"""Shared NNUE actor for BC/PPO and a fully independent NNUE critic."""
 
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
 from torch import nn
 from torch.distributions import Categorical
 
-from ahcrl.nn.modula import ModularLinear, ModularReadoutLinear
+from ahcrl.nn.modula import ModularEmbedding, ModularLinear, ModularReadoutLinear
 
-from .encoder import MOVE_FEATURES, PAPER_FEATURES, K, move_features, paper_features
+from .encoder import ACTIVE_FEATURES, FEATURE_COUNT, encode_observation
+from .nnue_ops import embedding_sum
+
+ARCHITECTURE = "nnue_v1"
 
 
-def mlp(inputs: int, width: int, layers: int) -> nn.Sequential:
-    modules: list[nn.Module] = []
-    for _ in range(layers):
-        modules.extend((ModularLinear(inputs, width), nn.ReLU()))
-        inputs = width
-    return nn.Sequential(*modules)
+class SparseTower(nn.Module):
+    def __init__(self, accumulator_dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.embedding = ModularEmbedding(FEATURE_COUNT, accumulator_dim)
+        self.projection = ModularLinear(accumulator_dim, hidden_dim)
+        self.scale = 1 / math.sqrt(ACTIVE_FEATURES)
+
+    def accumulate(self, indices: torch.Tensor) -> torch.Tensor:
+        return embedding_sum(self.embedding.weight, indices)
+
+    def hidden(self, accumulator: torch.Tensor) -> torch.Tensor:
+        return self.projection((accumulator * self.scale).clamp(0, 1)).relu()
+
+    def forward(self, indices: torch.Tensor) -> torch.Tensor:
+        return self.hidden(self.accumulate(indices))
+
+
+def select_actions(
+    logits: torch.Tensor, temperature: float = 1.0
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if temperature == 0:
+        actions = logits.argmax(-1)
+        logprob = logits.log_softmax(-1).gather(-1, actions[:, None]).squeeze(-1)
+        return actions, logprob
+    scaled = logits / temperature
+    noise = -torch.empty_like(scaled).exponential_().log()
+    actions = (scaled + noise).argmax(-1)
+    logprob = scaled.log_softmax(-1).gather(-1, actions[:, None]).squeeze(-1)
+    return actions, logprob
 
 
 class Policy(nn.Module):
-    def __init__(self, width: int = 32, layers: int = 2, dot_dim: int = 16) -> None:
+    def __init__(self, accumulator_dim: int = 256, hidden_dim: int = 32) -> None:
         super().__init__()
-        self.encoder = mlp(PAPER_FEATURES, width, layers)
-        self.paper_key = ModularReadoutLinear(width, dot_dim)
-        self.paper_query = ModularReadoutLinear(width + 4, dot_dim)
-        self.finish = ModularReadoutLinear(width + 4, 1)
-        self.move_encoder = mlp(MOVE_FEATURES, width, layers)
-        self.move_key = ModularReadoutLinear(width, dot_dim)
-        self.move_query = ModularReadoutLinear(2 * width + 4, dot_dim)
-        self.scale = math.sqrt(dot_dim)
+        self.tower = SparseTower(accumulator_dim, hidden_dim)
+        self.moves = ModularReadoutLinear(hidden_dim, 144)
+        self.finish = ModularReadoutLinear(hidden_dim + 4, 1)
 
-    def context(
+    def logits_from_cache(
         self,
-        plates: torch.Tensor,
-        positions: torch.Tensor,
-        target: torch.Tensor,
+        hidden: torch.Tensor,
+        moves: torch.Tensor,
+        legal: torch.Tensor,
         global_features: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        features, legal = paper_features(plates, positions, target)
-        encoded = self.encoder(features)
-        context = torch.cat((encoded.mean(1), global_features), -1)
-        logits = (self.paper_key(encoded) * self.paper_query(context)[:, None]).sum(-1) / self.scale
-        logits = logits.masked_fill(~legal, -torch.inf)
-        return torch.cat((logits, self.finish(context)), -1), encoded, context
-
-    def conditional(
-        self,
-        plates: torch.Tensor,
-        positions: torch.Tensor,
-        target: torch.Tensor,
-        paper: torch.Tensor,
-        encoded: torch.Tensor,
-        context: torch.Tensor,
     ) -> torch.Tensor:
-        batch = torch.arange(plates.shape[0], device=plates.device)
-        selected = encoded[batch, paper.clamp_max(K - 1)]
-        query = self.move_query(torch.cat((context, selected), -1))
-        keys = self.move_key(self.move_encoder(move_features(plates, positions, target, paper)))
-        return (keys * query[:, None]).sum(-1) / self.scale
+        moves = moves.masked_fill(~legal, -torch.inf).flatten(1)
+        finish = self.finish(torch.cat((hidden.mean(1), global_features), -1))
+        return torch.cat((moves, finish), -1)
 
-    def forward(
-        self,
-        plates: torch.Tensor,
-        positions: torch.Tensor,
-        target: torch.Tensor,
-        global_features: torch.Tensor,
-        paper: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        logits, encoded, context = self.context(plates, positions, target, global_features)
-        return logits, self.conditional(plates, positions, target, paper, encoded, context)
+    def forward(self, papers, order, target, global_features) -> torch.Tensor:
+        indices, legal = encode_observation(papers, order, target)
+        hidden = self.tower(indices)
+        return self.logits_from_cache(hidden, self.moves(hidden), legal, global_features)
 
-    def sample(
-        self,
-        plates: torch.Tensor,
-        positions: torch.Tensor,
-        target: torch.Tensor,
-        global_features: torch.Tensor,
-        temperature: float = 1.0,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        logits, encoded, context = self.context(plates, positions, target, global_features)
-        source = Categorical(logits=logits / max(temperature, 1e-8))
-        paper = logits.argmax(-1) if temperature == 0 else source.sample()
-        move_logits = self.conditional(plates, positions, target, paper, encoded, context)
-        move = Categorical(logits=move_logits / max(temperature, 1e-8))
-        depth = move_logits.argmax(-1) if temperature == 0 else move.sample()
-        action = torch.where(paper == K, K * K, paper * K + depth)
-        logprob = source.log_prob(paper) + torch.where(paper == K, 0.0, move.log_prob(depth))
-        return action, logprob
+    def sample(self, papers, order, target, global_features, temperature: float = 1.0):
+        return select_actions(self(papers, order, target, global_features), temperature)
 
-    def evaluate_actions(
-        self,
-        plates: torch.Tensor,
-        positions: torch.Tensor,
-        target: torch.Tensor,
-        global_features: torch.Tensor,
-        actions: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        paper, depth = actions // K, actions % K
-        logits, move_logits = self(plates, positions, target, global_features, paper)
-        source, move = Categorical(logits=logits), Categorical(logits=move_logits)
-        logprob = source.log_prob(paper) + torch.where(paper == K, 0.0, move.log_prob(depth))
-        # Unbiased conditional-entropy estimator for sampled source actions.
-        entropy = source.entropy() + torch.where(paper == K, 0.0, move.entropy())
-        return logprob, entropy
+    def evaluate_actions(self, papers, order, target, global_features, actions):
+        distribution = Categorical(
+            logits=self(papers, order, target, global_features), validate_args=False
+        )
+        return distribution.log_prob(actions), distribution.entropy()
 
 
 class Critic(nn.Module):
-    def __init__(self, width: int = 32, layers: int = 2) -> None:
+    def __init__(self, accumulator_dim: int = 256, hidden_dim: int = 32) -> None:
         super().__init__()
-        self.encoder = mlp(PAPER_FEATURES, width, layers)
-        self.head = nn.Sequential(
-            ModularLinear(width * 2 + 4, width),
-            nn.ReLU(),
-            ModularReadoutLinear(width, 1),
-        )
+        self.tower = SparseTower(accumulator_dim, hidden_dim)
+        self.value = ModularReadoutLinear(hidden_dim + 4, 1)
 
-    def forward(
-        self,
-        plates: torch.Tensor,
-        positions: torch.Tensor,
-        target: torch.Tensor,
-        global_features: torch.Tensor,
-    ) -> torch.Tensor:
-        features, _ = paper_features(plates, positions, target)
-        encoded = self.encoder(features)
-        maximum = encoded.float().amax(1).to(encoded.dtype)
-        return self.head(torch.cat((encoded.mean(1), maximum, global_features), -1)).squeeze(-1)
+    def value_from_cache(self, hidden: torch.Tensor, global_features: torch.Tensor) -> torch.Tensor:
+        return self.value(torch.cat((hidden.mean(1), global_features), -1)).squeeze(-1)
+
+    def forward(self, papers, order, target, global_features) -> torch.Tensor:
+        indices, _ = encode_observation(papers, order, target)
+        return self.value_from_cache(self.tower(indices), global_features)
 
 
 class PPOModel(nn.Module):
-    def __init__(self, width: int = 32, layers: int = 2, dot_dim: int = 16) -> None:
+    def __init__(self, accumulator_dim: int = 256, hidden_dim: int = 32) -> None:
         super().__init__()
-        if min(width, layers, dot_dim) < 1:
-            raise ValueError("width, layers and dot_dim must be positive")
-        self.policy = Policy(width, layers, dot_dim)
-        self.critic = Critic(width, layers)
+        if min(accumulator_dim, hidden_dim) < 1:
+            raise ValueError("accumulator_dim and hidden_dim must be positive")
+        self.policy = Policy(accumulator_dim, hidden_dim)
+        self.critic = Critic(accumulator_dim, hidden_dim)
+
+
+def validate_checkpoint(payload: dict[str, Any]) -> None:
+    if payload.get("config", {}).get("model_architecture") != ARCHITECTURE:
+        raise ValueError(
+            "AHC074 requires an nnue_v1 checkpoint; old MLP checkpoints cannot be loaded"
+        )

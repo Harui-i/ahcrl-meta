@@ -1,8 +1,9 @@
-# AHC074 PPO
+# AHC074 NNUE・PPO・模倣学習
 
-固定の紙設計と、CNNを使わない小型MLPの操作方策を学習する。
+固定の紙設計に合わせたNNUEの操作方策を、PPOまたはBehaviour Cloningで学習する。
 actorとcriticはencoderを含め完全に独立し、評価でcriticは実行しない。
-提出用C++への書き出しは今回の実装に含まない。
+旧MLPは削除した。旧checkpointは読み込めないため、NNUEで学習し直す。
+提出用のnative推論・量子化・モデル書き出しは今回の実装に含まない。
 
 ## 学習・再開
 
@@ -41,8 +42,10 @@ weights・EWMA・報酬scale・乱数・seed cursor・累積step/updateを復元
   不一致窓の基本紙を下へ送る。各注文128操作以下で復旧する。
 - 公式toolsのgenerator・State::apply・scoreを使用する。未来の注文は観測しない。
   注文一致で自動終了し、重ね順を維持して次の注文へ進む。全1024注文で終了。
-- `action=paper*192+depth`。終了は36864。露出する紙の全192挿入位置を扱い、
-  現在と同じ位置への合法な移動も残す。終了行動では不一致の注文も諦められる。
+- 行動は `group*144+local_paper*12+local_depth`、終了は2304（計2305行動）。
+  異なる4窓グループの相対順序は表示に影響しないので、各グループ内の12挿入位置へ
+  集約する。Rust環境が公式の紙番号・挿入位置へ復元する。policyは露出する紙だけを
+  動かし、グループ内の順序が変わらない挿入をmaskする。終了では不一致注文も諦められる。
 - 報酬は操作−1、失敗−384に、`shaping_coef*(Phi(next)-Phi(current))`を加える。
   Phiは現在の目標との不一致数の負値、エピソード終端は0。注文境界でも次の
   targetのPhiを使うため、gamma=1で補助報酬の総和は初期状態による定数となる。
@@ -53,18 +56,26 @@ weights・EWMA・報酬scale・乱数・seed cursor・累積step/updateを復元
 
 ## モデル
 
-隠れ幅32、隠れ2層、内積次元16が既定。非学習の特徴計算で色・穴・露出・位置・
-目標との一致状況を16特徴へまとめ、共有MLPで各紙を符号化する。
-その平均と注文進捗からqueryを作り、紙keyとの内積で紙または終了を選ぶ。
-選んだ紙に対して192挿入位置の表示と露出を正確に計算し、一致数の変化や
-新たに見える／隠れる窓の集計を16特徴として別のMLPと内積で評価する。
-二段階の対数確率を合算してPPOへ渡す。
+既定は `architecture="nnue_v1"`、`accumulator_dim=256`、`hidden_dim=32`。
+観測は各グループの紙模様・並び（各U8[16,12]）、目標（U8[16]）、
+全体特徴（F32[4]）の計416 bytes。未来の注文は使わない。
 
-criticは独立した紙encoder、mean/max集約、value headを持つ。
-max集約はFP32で行う。モデルのパラメータはFP32。
-`compile=true`ではPPO更新のactorとcritic、およびrolloutのcriticをInductorでcompileし、
-actorのrollout samplingはeagerで行う。小さいモデルでも観測転送・特徴計算・
-候補評価が負荷になり得るため、学習と固定seed評価の時間内訳を記録する。
+各4窓グループを31個の疎な特徴IDへ変換する。目標で条件付けた隣接紙の組、
+紙IDと模様、目標、グループID、各窓の見えている紙・色を使う。特徴語彙は7728。
+Embeddingを加算し、`1/sqrt(31)`でscale、[0,1]へclampしてから、
+小さい256→32→144 headでそのグループの全操作を採点する。
+16グループの2304 logitsと、hiddenの平均・全体特徴から作るFinish logitを合わせ、
+単一のCategorical分布を作る。BCもPPOも同じ分布を使用する。
+
+actorとcriticはEmbeddingから独立。criticは同じ特徴構成のtowerと独自のvalue headを持つ。
+パラメータとaccumulatorはFP32。学習時は毎回全特徴を計算し、CUDAではTritonの
+疎なEmbedding集約・backwardを使う。`compile=true`で学習と推論の特徴・head等をcompileする。
+
+rollout・評価ではEmbedding和、hidden、グループ別logitsをcacheする。
+並べ替えでは消えた特徴を引き、新しい特徴を加え、変化したグループだけheadを更新する。
+目標や紙の変更は対象グループを全再計算し、optimizer更新後はcacheを破棄する。
+CUDAの差分更新とheadはTritonで融合。CPUにも同じ計算の差分経路があるが、
+PyTorch実装の速度は実験用native C++のµs測定値とは異なる。
 
 ## 評価
 
@@ -83,7 +94,8 @@ uv run python3 -m ahcrl.contests.ahc074.evaluate \
   --output-dir contests/ahc-074/artifacts/eval/frequent_four
 ```
 
-評価はgreedyが既定。`--temperature`でsamplingへ変更できる。
+評価は差分cache付きバッチ推論で、greedyが既定。
+実行中は固定batchを保ち、完了済み環境のactionは無視する。`--temperature`でsamplingへ変更できる。
 checkpoint評価は紙設計・操作上限をcheckpointから引き継ぐ。
 基本紙の比較方策を`--baseline --checkpoint ...`で評価すると、同じ設定で比較できる。
 
@@ -105,3 +117,21 @@ make contest-check CONTEST=ahc-074
 
 Pythonテストには実際のInductor compiled backwardと、短い学習・resumeを含む。
 Rustテストでは全1024注文の比較方策を公式scorerでも採点して照合する。
+Pythonでは差分推論と全計算の一致、独立actor/criticの勾配、compiled backward、
+BCの保存・再開と教師観測の環境再生も検証する。
+
+## 固定紙の模倣学習
+
+Rustのルールベース教師・教師データ生成・教師あり学習とアーキテクチャ比較は
+[模倣学習ガイド](SUPERVISED.md)を参照。既存PPOと同じpolicyを学習し、
+checkpointをPPOの初期重みや既存評価に利用できる。
+
+## 推論速度の調査
+
+CPU/GPU、compile、局所NNUE型試作の速度比較と150seed評価の結果は
+[推論速度の調査](experiments/PERFORMANCE.md)を参照。
+
+NNUE型のCPU/GPU throughputとbatch 8192までの追加測定は
+[NNUE scaling調査](experiments/NNUE_SCALING.md)にまとめた。
+
+これらの速度調査は移行前の試作を測定した履歴で、本番NNUEの性能保証ではない。

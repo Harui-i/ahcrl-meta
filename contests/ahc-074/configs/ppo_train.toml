@@ -39,9 +39,9 @@ shaping_coef = 1.0
 max_moves_per_order = 384
 
 [model]
-width = 32
-layers = 2
-dot_dim = 16
+architecture = "nnue_v1"
+accumulator_dim = 256
+hidden_dim = 32
 
 [evaluation]
 enabled = true

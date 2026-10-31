@@ -1,3 +1,5 @@
+pub mod teacher;
+
 use ahcrl_env_core::{
     write_f32_slice, write_i64_slice, ContestEnv, DType, EnvFactory, EnvSpec, StepOutcome,
     TensorSpec, VisualizerData, PROTOCOL_VERSION,
@@ -8,7 +10,42 @@ use tools::{Action, Input, Plate, State};
 
 pub const N: usize = 64;
 pub const K: usize = 192;
-pub const FINISH: u32 = (K * K) as u32;
+pub const GROUPS: usize = 16;
+pub const LOCAL: usize = 12;
+pub const FINISH: u32 = (GROUPS * LOCAL * LOCAL) as u32;
+
+fn group_of(k: usize) -> usize {
+    if k < 64 {
+        k / 4
+    } else {
+        (k - 64) / 8
+    }
+}
+fn local_of(k: usize) -> usize {
+    if k < 64 {
+        k % 4
+    } else {
+        4 + (k - 64) % 8
+    }
+}
+fn paper_id(group: usize, local: usize) -> usize {
+    if local < 4 {
+        group * 4 + local
+    } else {
+        64 + group * 8 + local - 4
+    }
+}
+pub fn encode_move(order: &[usize], k: usize, d: usize) -> u32 {
+    let group = group_of(k);
+    let depth = order
+        .iter()
+        .copied()
+        .filter(|&p| p != k)
+        .take(d)
+        .filter(|&p| group_of(p) == group)
+        .count();
+    (group * LOCAL * LOCAL + local_of(k) * LOCAL + depth) as u32
+}
 
 pub struct Ahc074Factory {
     config: Ahc074EnvConfig,
@@ -85,6 +122,7 @@ pub fn design(input: &Input, name: &str) -> Vec<Plate> {
 pub struct Ahc074Env {
     input: Input,
     state: State,
+    paper_codes: [[u8; LOCAL]; GROUPS],
     config: Ahc074EnvConfig,
     order_moves: usize,
     inference_calls: usize,
@@ -110,9 +148,9 @@ impl EnvFactory for Ahc074Factory {
         EnvSpec {
             protocol_version: PROTOCOL_VERSION,
             observations: vec![
-                spec("plates", DType::U8, &[K, N]),
-                spec("positions", DType::I64, &[K]),
-                spec("target", DType::U8, &[N]),
+                spec("papers", DType::U8, &[GROUPS, LOCAL]),
+                spec("order", DType::U8, &[GROUPS, LOCAL]),
+                spec("target", DType::U8, &[GROUPS]),
                 spec("global", DType::F32, &[4]),
             ],
             metrics: vec![spec("counts", DType::I64, &[4])],
@@ -134,6 +172,7 @@ impl Ahc074Env {
         let mut env = Self {
             state: State::new(&input),
             input,
+            paper_codes: [[0; LOCAL]; GROUPS],
             config: config.clone(),
             order_moves: 0,
             inference_calls: 0,
@@ -155,8 +194,114 @@ impl Ahc074Env {
             env.output.push_str(&format!("{text}\n"));
             env.apply(Action::Design(p))?;
         }
+        for (k, p) in env.state.plates.iter().enumerate() {
+            let g = group_of(k);
+            let opaque = (p.opaque >> (g * 4)) & 15;
+            let black = (p.black >> (g * 4)) & 15;
+            env.paper_codes[g][local_of(k)] = match opaque {
+                0 => 24,
+                15 => black as u8,
+                _ => 16 + 2 * opaque.trailing_zeros() as u8 + u8::from(black != 0),
+            };
+        }
         env.finish_matching()?;
         Ok(env)
+    }
+    pub fn teacher_plan(&self) -> Vec<u32> {
+        let mut order = self.state.order.clone();
+        teacher::plan(&self.state.plates, &order, self.target())
+            .into_iter()
+            .map(|(k, d)| {
+                let action = encode_move(&order, k, d);
+                let pos = order.iter().position(|&p| p == k).unwrap();
+                order.remove(pos);
+                order.insert(d, k);
+                action
+            })
+            .collect()
+    }
+    pub fn decode_move(&self, action: u32) -> Result<(usize, usize), String> {
+        if action >= FINISH {
+            return Err("move action out of range".into());
+        }
+        let group = action as usize / (LOCAL * LOCAL);
+        let paper = paper_id(group, action as usize / LOCAL % LOCAL);
+        let depth = action as usize % LOCAL;
+        let ranks: Vec<usize> = self
+            .state
+            .order
+            .iter()
+            .copied()
+            .filter(|&p| p != paper)
+            .enumerate()
+            .filter(|&(_, p)| group_of(p) == group)
+            .map(|(rank, _)| rank)
+            .collect();
+        let d = if depth == 0 {
+            ranks[0]
+        } else {
+            ranks[depth - 1] + 1
+        };
+        Ok((paper, d))
+    }
+    pub fn completed_orders(&self) -> usize {
+        self.state.completed
+    }
+    pub fn write_teacher_observation(
+        &self,
+        name: &str,
+        destination: &mut [u8],
+    ) -> Result<(), String> {
+        match name {
+            "plates" => {
+                if destination.len() != K * N {
+                    return Err("plates size mismatch".into());
+                }
+                for (k, p) in self.state.plates.iter().enumerate() {
+                    for j in 0..N {
+                        destination[k * N + j] = if p.opaque & (1 << j) == 0 {
+                            0
+                        } else {
+                            1 + u8::from(p.black & (1 << j) != 0)
+                        };
+                    }
+                }
+                Ok(())
+            }
+            "positions" => {
+                let mut positions = vec![0; K];
+                for (pos, &k) in self.state.order.iter().enumerate() {
+                    positions[k] = pos as i64;
+                }
+                write_i64_slice(&positions, destination)
+            }
+            "target" => {
+                if destination.len() != N {
+                    return Err("target size mismatch".into());
+                }
+                for (j, value) in destination.iter_mut().enumerate() {
+                    *value = ((self.target() >> j) & 1) as u8;
+                }
+                Ok(())
+            }
+            "global" => write_f32_slice(
+                &[
+                    self.state.completed as f32 / self.input.R as f32,
+                    self.order_moves as f32 / (2 * K) as f32,
+                    if self.done() {
+                        0.0
+                    } else {
+                        self.mismatch() as f32 / N as f32
+                    },
+                    self.config
+                        .max_moves_per_order
+                        .saturating_sub(self.order_moves) as f32
+                        / (2 * K) as f32,
+                ],
+                destination,
+            ),
+            _ => Err(format!("unknown observation: {name}")),
+        }
     }
     fn apply(&mut self, action: Action) -> Result<(), String> {
         self.state.apply(&self.input, &action)?;
@@ -223,7 +368,7 @@ impl ContestEnv for Ahc074Env {
         if action > FINISH {
             return Err("action out of range".into());
         }
-        let k = action as usize / K;
+        let (k, _) = self.decode_move(action)?;
         if self.state.display().1[k] == 0 {
             return Err("paper is not visible".into());
         }
@@ -240,7 +385,7 @@ impl ContestEnv for Ahc074Env {
         if action == FINISH {
             self.finish()?;
         } else {
-            let (k, d) = (action as usize / K, action as usize % K);
+            let (k, d) = self.decode_move(action)?;
             self.apply(Action::Move(k, d))?;
             self.order_output.push((k, d));
             self.order_moves += 1;
@@ -255,53 +400,43 @@ impl ContestEnv for Ahc074Env {
     }
     fn write_observation(&self, name: &str, destination: &mut [u8]) -> Result<(), String> {
         match name {
-            "plates" => {
-                if destination.len() != K * N {
-                    return Err("plates size mismatch".into());
+            "papers" => {
+                if destination.len() != GROUPS * LOCAL {
+                    return Err("papers size mismatch".into());
                 }
-                for (k, p) in self.state.plates.iter().enumerate() {
-                    for j in 0..N {
-                        destination[k * N + j] = if p.opaque & (1 << j) == 0 {
-                            0
-                        } else {
-                            1 + u8::from(p.black & (1 << j) != 0)
-                        };
-                    }
+                for (row, codes) in destination
+                    .as_chunks_mut::<LOCAL>()
+                    .0
+                    .iter_mut()
+                    .zip(&self.paper_codes)
+                {
+                    row.copy_from_slice(codes);
                 }
                 Ok(())
             }
-            "positions" => {
-                let mut positions = vec![0; K];
-                for (pos, &k) in self.state.order.iter().enumerate() {
-                    positions[k] = pos as i64;
+            "order" => {
+                if destination.len() != GROUPS * LOCAL {
+                    return Err("order size mismatch".into());
                 }
-                write_i64_slice(&positions, destination)
+                let mut counts = [0; GROUPS];
+                for &k in &self.state.order {
+                    let g = group_of(k);
+                    destination[g * LOCAL + counts[g]] = local_of(k) as u8;
+                    counts[g] += 1;
+                }
+                Ok(())
             }
             "target" => {
-                if destination.len() != N {
+                if destination.len() != GROUPS {
                     return Err("target size mismatch".into());
                 }
-                for (j, value) in destination.iter_mut().enumerate() {
-                    *value = ((self.target() >> j) & 1) as u8;
+                let target = self.target();
+                for (g, value) in destination.iter_mut().enumerate() {
+                    *value = ((target >> (4 * g)) & 15) as u8;
                 }
                 Ok(())
             }
-            "global" => write_f32_slice(
-                &[
-                    self.state.completed as f32 / self.input.R as f32,
-                    self.order_moves as f32 / (2 * K) as f32,
-                    if self.done() {
-                        0.0
-                    } else {
-                        self.mismatch() as f32 / N as f32
-                    },
-                    self.config
-                        .max_moves_per_order
-                        .saturating_sub(self.order_moves) as f32
-                        / (2 * K) as f32,
-                ],
-                destination,
-            ),
+            "global" => self.write_teacher_observation(name, destination),
             _ => Err(format!("unknown observation: {name}")),
         }
     }
@@ -336,11 +471,11 @@ mod tests {
     fn baseline(env: &Ahc074Env) -> u32 {
         let (display, exposed) = env.state.display();
         if let Some(k) = (0..64).find(|&k| exposed[k] != 0) {
-            return (k * K + K - 1) as u32;
+            return encode_move(&env.state.order, k, K - 1);
         }
         let j = (display ^ env.target()).trailing_zeros() as usize;
         let k = (64 + 2 * j..66 + 2 * j).find(|&k| exposed[k] != 0).unwrap();
-        (k * K + K - 1) as u32
+        encode_move(&env.state.order, k, K - 1)
     }
     #[test]
     fn baseline_reaches_all_targets_and_official_score_matches() {
@@ -379,12 +514,23 @@ mod tests {
         let mut env = Ahc074Env::from_seed(1, &config).unwrap();
         assert!(env.validate_action(FINISH + 1).is_err());
         let hidden = env.state.display().1.iter().position(|&e| e == 0).unwrap();
-        assert!(env.validate_action((hidden * K) as u32).is_err());
+        assert!(env
+            .validate_action(encode_move(&env.state.order, hidden, 0))
+            .is_err());
         let visible = env.state.display().1.iter().position(|&e| e != 0).unwrap();
-        let result = env.step((visible * K + K - 1) as u32).unwrap();
+        let result = env
+            .step(encode_move(&env.state.order, visible, K - 1))
+            .unwrap();
         assert_eq!(result.reward, -385.0);
         assert_eq!(env.state.completed, 1);
-        assert_eq!(env.state.order[K - 1], visible);
+        assert_eq!(
+            *env.state
+                .order
+                .iter()
+                .rfind(|&&k| group_of(k) == group_of(visible))
+                .unwrap(),
+            visible
+        );
         assert!(!result.done);
         env.step(FINISH).unwrap();
         assert_eq!(env.state.completed, 2);

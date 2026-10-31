@@ -40,7 +40,8 @@ from ahcrl.training.ppo import policy_surrogate
 
 from .encoder import OBSERVATION_NAMES
 from .evaluate import ROOT, Observation, evaluate, make_env, observation_tensors
-from .model import PPOModel
+from .inference import NNUEInference
+from .model import ARCHITECTURE, PPOModel, validate_checkpoint
 from .ppo_state import PolicyEWMA, RewardScaler
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -79,9 +80,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "paper_design": "frequent_four",
     "shaping_coef": 1.0,
     "max_moves_per_order": 384,
-    "model_width": 32,
-    "model_layers": 2,
-    "model_dot_dim": 16,
+    "model_architecture": ARCHITECTURE,
+    "model_accumulator_dim": 256,
+    "model_hidden_dim": 32,
     "eval_enabled": True,
     "eval_seed_start": 1000000,
     "eval_seed_num": 4,
@@ -145,9 +146,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "checkpoint_interval_updates",
         "epochs",
         "minibatch_size",
-        "model_width",
-        "model_layers",
-        "model_dot_dim",
+        "model_accumulator_dim",
+        "model_hidden_dim",
         "eval_seed_num",
         "eval_seed_stride",
         "eval_num_envs",
@@ -182,6 +182,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError("unknown paper_design")
     if config["max_moves_per_order"] > 384:
         raise ValueError("max_moves_per_order must not exceed 384")
+    if config["model_architecture"] != ARCHITECTURE:
+        raise ValueError("model_architecture must be nnue_v1")
     return argparse.Namespace(**config, resume_dir=resume, init_checkpoint=initial)
 
 
@@ -234,7 +236,7 @@ def main(argv: list[str] | None = None) -> Path:
     torch.manual_seed(args.seed_start)
     np.random.seed(args.seed_start % (2**32))
     device = torch.device(args.device)
-    model = PPOModel(args.model_width, args.model_layers, args.model_dot_dim).to(device)
+    model = PPOModel(args.model_accumulator_dim, args.model_hidden_dim).to(device)
     masters = FP32MasterWeights(model)
     optimizer = build_optimizer(model=model, master_weights=masters, config=config)
     assert isinstance(optimizer, HybridModularOptimizer)
@@ -242,8 +244,12 @@ def main(argv: list[str] | None = None) -> Path:
         optimizer.initialize_modular_parameters()
         masters.copy_master_to_model()
     if args.init_checkpoint:
+        validate_checkpoint(
+            torch.load(args.init_checkpoint, map_location="cpu", weights_only=False)
+        )
         load_initial_model(args.init_checkpoint, model=model, device=device)
         masters.copy_model_to_master()
+    runtime = NNUEInference(model.policy, model.critic, compile=args.compile)
     scaler = RewardScaler()
     cursor = TrainingSeedCursor(args.seed_start, args.seed_stride)
     global_step = update = 0
@@ -351,8 +357,8 @@ def main(argv: list[str] | None = None) -> Path:
                 for step in range(args.rollout_steps):
                     tensors = observation_tensors(env.obs, device)
                     with torch.no_grad():
-                        actions, logprob = model.policy.sample(*tensors)
-                        values = critic_forward(*tensors)
+                        actions, logprob, values = runtime.sample(*tensors)
+                        assert values is not None
                     if not torch.isfinite(logprob).all() or not torch.isfinite(values).all():
                         raise FloatingPointError("nonfinite rollout outputs")
                     result = env.step(actions.cpu().numpy())
@@ -449,6 +455,7 @@ def main(argv: list[str] | None = None) -> Path:
                         )
                     if stop_reason:
                         break
+                runtime.reset()
                 global_step += args.rollout_steps * args.num_envs
                 update += 1
                 metrics: dict[str, Any] = {

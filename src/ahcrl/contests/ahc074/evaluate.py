@@ -15,8 +15,9 @@ from ahcrl.envs import RustVecEnv, cargo_server_command
 from ahcrl.envs.rust_vec_env import StepResult
 from ahcrl.training import FixedSeedEvaluation, evaluate_fixed_seeds
 
-from .encoder import FINISH_ACTION, OBSERVATION_NAMES, K
-from .model import Policy, PPOModel
+from .encoder import FINISH_ACTION, GROUP_ACTIONS, GROUPS, OBSERVATION_NAMES, PAPERS
+from .inference import NNUEInference
+from .model import Policy, PPOModel, validate_checkpoint
 
 ROOT = Path(__file__).resolve().parents[4]
 MANIFEST = ROOT / "contests/ahc-074/rl-tools/Cargo.toml"
@@ -52,22 +53,34 @@ def env_config(config: dict[str, Any]) -> dict[str, Any]:
 
 
 def baseline_actions(obs: dict[str, np.ndarray]) -> np.ndarray:
-    plates, positions, targets = (obs[key] for key in OBSERVATION_NAMES[:3])
-    actions = np.full(len(plates), FINISH_ACTION, dtype=np.int64)
-    for i in range(len(plates)):
-        ranks = np.where(plates[i] != 0, positions[i, :, None], K)
-        first = ranks.argmin(0)
-        exposed = ((ranks == ranks.min(0)) & (plates[i] != 0)).any(1)
-        extras = np.flatnonzero(exposed[:64])
-        if extras.size:
-            paper = int(extras[0])
-        else:
-            display = plates[i, first, np.arange(64)] == 2
-            wrong = np.flatnonzero(display != targets[i])
-            if not wrong.size:
-                continue
-            paper = int(first[wrong[0]])
-        actions[i] = paper * K + K - 1
+    papers, order, targets = (obs[name] for name in OBSERVATION_NAMES[:3])
+    actions = np.full(len(papers), FINISH_ACTION, dtype=np.int64)
+    for b in range(len(papers)):
+        candidates = []
+        wrong = []
+        for g in range(GROUPS):
+            covered = 0
+            for k in order[b, g]:
+                code = int(papers[b, g, k])
+                opaque = 15 if code < 16 else 0 if code == 24 else 1 << ((code - 16) // 2)
+                black = (
+                    code
+                    if code < 16
+                    else 0
+                    if code == 24
+                    else ((code - 16) % 2) << ((code - 16) // 2)
+                )
+                exposed = opaque & ~covered
+                if exposed:
+                    if k < 4:
+                        candidates.append((g, int(k)))
+                    if (black ^ int(targets[b, g])) & exposed:
+                        wrong.append((g, int(k)))
+                covered |= opaque
+        available = candidates or wrong
+        if available:
+            g, k = available[0]
+            actions[b] = g * GROUP_ACTIONS + k * PAPERS + PAPERS - 1
     return actions
 
 
@@ -80,6 +93,9 @@ def evaluate(
     baseline: bool = False,
 ) -> tuple[FixedSeedEvaluation, dict[str, Any]]:
     counts: dict[int, list[int]] = {}
+    runtime = (
+        None if policy is None else NNUEInference(policy, compile=config.get("compile", False))
+    )
     inference_seconds = 0.0
     env_seconds = 0.0
 
@@ -115,20 +131,19 @@ def evaluate(
         nonlocal inference_seconds
         del seeds
         start = time.perf_counter()
-        subset = {key: value[active] for key, value in obs.items()}
         if baseline:
-            chosen = baseline_actions(subset)
+            chosen = baseline_actions(obs)
         else:
-            assert policy is not None
+            assert runtime is not None
             chosen = (
-                policy.sample(
-                    *observation_tensors(subset, device), temperature=config["eval_temperature"]
+                runtime.sample(
+                    *observation_tensors(obs, device), temperature=config["eval_temperature"]
                 )[0]
                 .cpu()
                 .numpy()
             )
         actions = np.full(len(active), FINISH_ACTION, dtype=np.int64)
-        actions[active] = chosen
+        actions[active] = chosen[active]
         inference_seconds += time.perf_counter() - start
         return actions
 
@@ -185,10 +200,9 @@ def main() -> None:
     step = 0
     if args.checkpoint:
         saved = torch.load(args.checkpoint, map_location=device, weights_only=False)
+        validate_checkpoint(saved)
         config.update(saved["config"])
-        model = PPOModel(config["model_width"], config["model_layers"], config["model_dot_dim"]).to(
-            device
-        )
+        model = PPOModel(config["model_accumulator_dim"], config["model_hidden_dim"]).to(device)
         model.load_state_dict(saved["model"])
         policy = model.policy.eval()
         step = saved["progress"]["global_step"]

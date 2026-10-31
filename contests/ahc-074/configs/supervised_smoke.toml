@@ -1,0 +1,23 @@
+[training]
+dataset = "contests/ahc-074/artifacts/teacher_smoke.bin"
+artifact_dir = "contests/ahc-074/artifacts/supervised_smoke"
+device = "cpu"
+compile = false
+epochs = 1
+steps_per_epoch = 2
+batch_size = 8
+validation_batches = 1
+
+[contest]
+# Pipeline verification only; use 384 for architecture comparisons.
+max_moves_per_order = 1
+
+[model]
+architecture = "nnue_v1"
+accumulator_dim = 32
+hidden_dim = 16
+
+[evaluation]
+enabled = true
+seed_num = 1
+num_envs = 1

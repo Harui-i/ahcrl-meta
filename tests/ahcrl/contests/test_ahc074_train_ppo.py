@@ -51,7 +51,7 @@ def test_config_and_rejected_overrides() -> None:
         ["--gamma", "0.99"],
         ["--lr", "nan"],
         ["--max-moves-per-order", "385"],
-        ["--model-layers", "0"],
+        ["--model-hidden-dim", "0"],
     ):
         with pytest.raises(ValueError):
             parse_args(flags)
