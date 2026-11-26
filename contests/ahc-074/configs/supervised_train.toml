@@ -1,0 +1,39 @@
+[training]
+dataset = "contests/ahc-074/artifacts/teacher.bin"
+artifact_dir = "contests/ahc-074/artifacts/supervised"
+device = "auto"
+compile = true
+# このプログラムで1epochはデータ1周の意味ではない(!!!)
+epochs = 20
+steps_per_epoch = 5000
+batch_size = 256
+log_interval_steps = 50
+validation_batches = 32
+validation_fraction = 0.1
+seed = 58
+optimizer = "modula"
+lr = 0.0005
+
+[contest]
+design_iterations = 40000
+design_beam_depth = 4
+max_moves_per_order = 384
+
+[model]
+architecture = "staircase_local_nnue_v1"
+accumulator_dim = 256
+hidden_dim = 32
+
+[evaluation]
+enabled = true
+seed_start = 1000000
+seed_num = 300
+num_envs = 300
+temperature = 0.0
+interval_epochs = 1
+
+[wandb]
+enabled = true
+project = "ahcrl-meta-ahc074"
+name = "ahc074-supervised"
+tags = ["ahc074", "supervised", "nnue"]
