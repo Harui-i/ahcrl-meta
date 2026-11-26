@@ -31,13 +31,14 @@ proximal_ewma = true
 proximal_ewma_com = 256.0
 
 [contest]
-paper_design = "frequent_four"
+design_iterations = 32
+design_beam_depth = 0
 shaping_coef = 1.0
 # Short legal per-order cap for pipeline verification; not a score benchmark.
 max_moves_per_order = 4
 
 [model]
-architecture = "nnue_v1"
+architecture = "staircase_local_nnue_v1"
 accumulator_dim = 32
 hidden_dim = 16
 

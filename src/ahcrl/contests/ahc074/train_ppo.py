@@ -42,6 +42,7 @@ from .encoder import OBSERVATION_NAMES
 from .evaluate import ROOT, Observation, evaluate, make_env, observation_tensors
 from .inference import NNUEInference
 from .model import ARCHITECTURE, PPOModel, validate_checkpoint
+from .ppo_metrics import PolicyMetrics, value_metrics
 from .ppo_state import PolicyEWMA, RewardScaler
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -73,11 +74,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "value_coef": 0.5,
     "max_grad_norm": 0.5,
     "target_kl": 0.03,
-    "max_abs_log_ratio": 10.0,
+    "max_abs_log_ratio": 20.0,
     "proximal_ewma": True,
     "proximal_ewma_com": 256.0,
     "reward_scale": True,
-    "paper_design": "frequent_four",
+    "design_iterations": 40_000,
+    "design_beam_depth": 4,
     "shaping_coef": 1.0,
     "max_moves_per_order": 384,
     "model_architecture": ARCHITECTURE,
@@ -121,7 +123,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 option, action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS
             )
         elif isinstance(default, list):
-            parser.add_argument(option, nargs="+", default=argparse.SUPPRESS)
+            parser.add_argument(option, nargs="*", default=argparse.SUPPRESS)
         else:
             kind = str if default is None else type(default)
             parser.add_argument(option, type=kind, default=argparse.SUPPRESS)
@@ -178,12 +180,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             raise ValueError(f"{key} must be finite and nonnegative")
     if not 0 <= config["modula_momentum"] < 1 or not 0 <= config["gae_lambda"] <= 1:
         raise ValueError("invalid momentum or gae_lambda")
-    if config["paper_design"] not in ("basic", "frequent_four"):
-        raise ValueError("unknown paper_design")
     if config["max_moves_per_order"] > 384:
         raise ValueError("max_moves_per_order must not exceed 384")
+    if type(config["design_iterations"]) is not int or config["design_iterations"] < 0:
+        raise ValueError("design_iterations must be nonnegative")
+    if type(config["design_beam_depth"]) is not int or not 0 <= config["design_beam_depth"] <= 4:
+        raise ValueError("design_beam_depth must be in 0..=4")
     if config["model_architecture"] != ARCHITECTURE:
-        raise ValueError("model_architecture must be nnue_v1")
+        raise ValueError("model_architecture must be staircase_local_nnue_v1")
+    if not isinstance(config["wandb_tags"], list) or any(
+        not isinstance(tag, str) for tag in config["wandb_tags"]
+    ):
+        raise ValueError("wandb_tags must be a list of strings")
     return argparse.Namespace(**config, resume_dir=resume, init_checkpoint=initial)
 
 
@@ -346,10 +354,19 @@ def main(argv: list[str] | None = None) -> Path:
                 ("values", torch.float32),
                 ("rewards", torch.float32),
                 ("dones", torch.bool),
+                ("valid", torch.bool),
             ):
                 fields[name] = RolloutFieldSpec((), dtype, torch.device("cpu"))
             buffer = RolloutBuffer(args.rollout_steps, args.num_envs, fields)
+            pending_reset = np.zeros(args.num_envs, dtype=np.bool_)
             while global_step < args.total_steps:
+                reset_start = time.perf_counter()
+                if pending_reset.any():
+                    env.reset_done(
+                        pending_reset, cursor.allocate_block(args.num_envs), cursor.seed_stride
+                    )
+                reset_seconds = time.perf_counter() - reset_start
+                active = np.ones(args.num_envs, dtype=np.bool_)
                 buffer.reset()
                 collection_start = time.perf_counter()
                 completed_scores: list[int] = []
@@ -361,29 +378,35 @@ def main(argv: list[str] | None = None) -> Path:
                         assert values is not None
                     if not torch.isfinite(logprob).all() or not torch.isfinite(values).all():
                         raise FloatingPointError("nonfinite rollout outputs")
-                    result = env.step(actions.cpu().numpy())
+                    result = env.step_mask(active, actions.cpu().numpy())
                     buffer.store(
                         step,
                         **dict(zip(OBSERVATION_NAMES, (t.cpu() for t in tensors), strict=True)),
                         actions=actions.cpu(),
                         logprob=logprob.cpu(),
                         values=values.cpu(),
-                        rewards=torch.from_numpy(result.reward),
-                        dones=torch.from_numpy(result.done),
+                        rewards=torch.from_numpy(np.where(active, result.reward, 0.0)),
+                        dones=torch.from_numpy(result.done | ~active),
+                        valid=torch.from_numpy(active),
                     )
-                    for index in np.flatnonzero(result.done):
+                    for index in np.flatnonzero(active & result.done):
                         completed_scores.append(int(result.score[index]))
                         completed_counts.append(result.metrics["counts"][index].tolist())
-                    if result.done.any():
-                        env.reset_done(
-                            result.done, cursor.allocate_block(args.num_envs), cursor.seed_stride
-                        )
+                    active &= ~result.done
+                    if not active.any():
+                        break
+                pending_reset = ~active
                 collection_seconds = time.perf_counter() - collection_start
-                stored = buffer.as_dict()
+                stored = buffer.as_dict(step + 1)
+                valid = stored["valid"]
                 with torch.no_grad():
                     bootstrap = critic_forward(*observation_tensors(env.obs, device)).cpu()
-                rewards = (
-                    scaler.scale(stored["rewards"]) if args.reward_scale else stored["rewards"]
+                bootstrap[torch.from_numpy(pending_reset)] = 0
+                rewards = torch.zeros_like(stored["rewards"])
+                rewards[valid] = (
+                    scaler.scale(stored["rewards"][valid])
+                    if args.reward_scale
+                    else stored["rewards"][valid]
                 )
                 advantages, returns = advantages_and_returns(
                     rewards,
@@ -392,15 +415,22 @@ def main(argv: list[str] | None = None) -> Path:
                     bootstrap,
                     args.gae_lambda,
                 )
-                advantages = advantages.flatten()
+                advantages = advantages[valid]
                 advantages = (advantages - advantages.mean()) / advantages.std(
                     unbiased=False
                 ).clamp_min(1e-8)
-                returns = returns.flatten()
-                flat = {name: tensor.flatten(0, 1) for name, tensor in stored.items()}
-                losses: list[tuple[float, float, float]] = []
+                returns = returns[valid]
+                flat = {name: tensor[valid] for name, tensor in stored.items()}
+                policy_losses: list[tuple[float, float]] = []
+                value_losses: list[float] = []
+                policy_stats = PolicyMetrics(args.clip)
+                rollout_value_stats = value_metrics(flat["values"], returns)
+                trained_samples = 0
+                actor_trained_samples = 0
+                optimizer_steps_before = optimizer.step_count
                 update_start = time.perf_counter()
                 stop_reason = None
+                stop_metrics: dict[str, float] = {}
                 for _ in range(args.epochs):
                     indices = torch.randperm(len(advantages))
                     for offset in range(0, len(indices), args.minibatch_size):
@@ -409,29 +439,40 @@ def main(argv: list[str] | None = None) -> Path:
                             Observation,
                             tuple(flat[name][ids].to(device) for name in OBSERVATION_NAMES),
                         )
-                        acts = flat["actions"][ids].to(device)
-                        new_logprob, entropy = actor_forward(*obs, acts)
-                        with torch.no_grad():
-                            proximal = proximal_forward(*obs, acts)[0] if proximal_forward else None
-                        surrogate = policy_surrogate(
-                            new_logprob=new_logprob,
-                            behavior_logprob=flat["logprob"][ids].to(device),
-                            advantages=advantages[ids].to(device),
-                            clip=args.clip,
-                            proximal_logprob=proximal,
-                            max_abs_log_ratio=args.max_abs_log_ratio,
-                            target_kl=args.target_kl,
-                        )
-                        if surrogate.loss is None:
-                            stop_reason = surrogate.stop_reason
-                            break
+                        actor_loss = None
+                        if stop_reason is None:
+                            acts = flat["actions"][ids].to(device)
+                            behavior_logprob = flat["logprob"][ids].to(device)
+                            new_logprob, entropy = actor_forward(*obs, acts)
+                            with torch.no_grad():
+                                proximal = (
+                                    proximal_forward(*obs, acts)[0] if proximal_forward else None
+                                )
+                            surrogate = policy_surrogate(
+                                new_logprob=new_logprob,
+                                behavior_logprob=behavior_logprob,
+                                advantages=advantages[ids].to(device),
+                                clip=args.clip,
+                                proximal_logprob=proximal,
+                                max_abs_log_ratio=args.max_abs_log_ratio,
+                                target_kl=args.target_kl,
+                            )
+                            stop_metrics = policy_stats.add(
+                                surrogate, new_logprob, behavior_logprob, proximal
+                            )
+                            if surrogate.loss is None:
+                                stop_reason = surrogate.stop_reason
+                                assert stop_reason is not None
+                            else:
+                                actor_loss = surrogate.loss - args.entropy_coef * entropy.mean()
+                                policy_losses.append(
+                                    (float(surrogate.loss.detach()), float(entropy.mean().detach()))
+                                )
                         predicted = critic_forward(*obs)
                         value_loss = (predicted - returns[ids].to(device)).square().mean()
-                        loss = (
-                            surrogate.loss
-                            - args.entropy_coef * entropy.mean()
-                            + args.value_coef * value_loss
-                        )
+                        loss = args.value_coef * value_loss
+                        if actor_loss is not None:
+                            loss = loss + actor_loss
                         if not torch.isfinite(loss):
                             raise FloatingPointError("nonfinite PPO loss")
                         model.zero_grad(set_to_none=True)
@@ -443,28 +484,39 @@ def main(argv: list[str] | None = None) -> Path:
                             masters.parameters, args.max_grad_norm, error_if_nonfinite=True
                         )
                         optimizer.step()
+                        trained_samples += len(ids)
                         masters.copy_master_to_model()
-                        if ewma:
-                            ewma.update(model.policy)
-                        losses.append(
-                            (
-                                float(surrogate.loss.detach()),
-                                float(value_loss.detach()),
-                                float(entropy.mean().detach()),
-                            )
-                        )
-                    if stop_reason:
-                        break
+                        if actor_loss is not None:
+                            actor_trained_samples += len(ids)
+                            if ewma:
+                                ewma.update(model.policy)
+                        value_losses.append(float(value_loss.detach()))
                 runtime.reset()
-                global_step += args.rollout_steps * args.num_envs
+                valid_steps = int(valid.sum())
+                global_step += valid_steps
                 update += 1
                 metrics: dict[str, Any] = {
                     "summary/cumulative_env_steps": global_step,
                     "train/update": update,
                     "train/lr": optimizer.lr,
-                    "train/mean_reward": float(stored["rewards"].mean()),
+                    "train/mean_reward": float(stored["rewards"][valid].mean()),
+                    "rollout/valid_steps": valid_steps,
+                    "rollout/padding_fraction": 1 - valid_steps / valid.numel(),
+                    "rollout/completed_episodes": len(completed_scores),
+                    "timing/reset_seconds": reset_seconds,
                     "train/next_seed_start": cursor.next_seed_start,
                     "train/optimizer_steps": optimizer.step_count,
+                    "train/optimizer_steps_this_update": optimizer.step_count
+                    - optimizer_steps_before,
+                    "train/trained_samples": trained_samples,
+                    "train/processed_fraction": trained_samples / (len(advantages) * args.epochs),
+                    "train/actor_optimizer_steps_this_update": len(policy_losses),
+                    "train/critic_optimizer_steps_this_update": len(value_losses),
+                    "train/actor_processed_fraction": actor_trained_samples
+                    / (len(advantages) * args.epochs),
+                    "train/early_stopped": stop_reason is not None,
+                    "rollout/scaled_reward_mean": float(rewards[valid].mean()),
+                    "rollout/scaled_reward_std": float(rewards[valid].std(unbiased=False)),
                     "timing/collection_seconds": collection_seconds,
                     "timing/update_seconds": time.perf_counter() - update_start,
                     "timing/elapsed_seconds": time.perf_counter() - started,
@@ -474,12 +526,17 @@ def main(argv: list[str] | None = None) -> Path:
                         torch.ones(len(completed_scores), dtype=torch.bool),
                     ),
                 }
+                metrics.update(rollout_value_stats)
+                metrics.update(policy_stats.metrics())
+                metrics.update(stop_metrics)
                 metrics.update(completed_order_metrics(completed_counts))
-                if losses:
-                    means = np.asarray(losses).mean(0)
+                if value_losses:
+                    metrics["loss/value"] = float(np.mean(value_losses))
+                if policy_losses:
+                    means = np.asarray(policy_losses).mean(0)
                     metrics.update(
                         zip(
-                            ("loss/policy", "loss/value", "policy/entropy"),
+                            ("loss/policy", "policy/entropy"),
                             means.tolist(),
                             strict=True,
                         )
@@ -510,7 +567,8 @@ def main(argv: list[str] | None = None) -> Path:
                         update=update,
                         checkpoint_path=checkpoint,
                         evaluation_config={
-                            "paper_design": args.paper_design,
+                            "design_iterations": args.design_iterations,
+                            "design_beam_depth": args.design_beam_depth,
                             "max_moves_per_order": args.max_moves_per_order,
                             "temperature": args.eval_temperature,
                             **details,

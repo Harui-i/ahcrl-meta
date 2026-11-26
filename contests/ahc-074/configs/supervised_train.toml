@@ -5,7 +5,7 @@ device = "auto"
 compile = true
 # このプログラムで1epochはデータ1周の意味ではない(!!!)
 epochs = 20
-steps_per_epoch = 1000
+steps_per_epoch = 5000
 batch_size = 256
 log_interval_steps = 50
 validation_batches = 32
@@ -15,18 +15,25 @@ optimizer = "modula"
 lr = 0.0005
 
 [contest]
-paper_design = "frequent_four"
+design_iterations = 40000
+design_beam_depth = 4
 max_moves_per_order = 384
 
 [model]
-architecture = "nnue_v1"
+architecture = "staircase_local_nnue_v1"
 accumulator_dim = 256
 hidden_dim = 32
 
 [evaluation]
 enabled = true
 seed_start = 1000000
-seed_num = 4
-num_envs = 4
+seed_num = 300
+num_envs = 300
 temperature = 0.0
 interval_epochs = 1
+
+[wandb]
+enabled = true
+project = "ahcrl-meta-ahc074"
+name = "ahc074-supervised"
+tags = ["ahc074", "supervised", "nnue"]

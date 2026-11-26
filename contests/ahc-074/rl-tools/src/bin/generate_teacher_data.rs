@@ -1,4 +1,4 @@
-use ahc074_rl_tools::{Ahc074Env, Ahc074EnvConfig, K, N};
+use ahc074_rl_tools::{Ahc074Env, Ahc074EnvConfig, GROUPS, LOCAL};
 use ahcrl_env_core::ContestEnv;
 use std::fs::{self, File};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
@@ -9,39 +9,37 @@ fn write_episode(
     w: &mut BufWriter<File>,
     seed: u64,
     config: &Ahc074EnvConfig,
-) -> Result<u32, Box<dyn std::error::Error>> {
+) -> Result<(u32, u32), Box<dyn std::error::Error>> {
     let mut env = Ahc074Env::from_seed(seed, config)?;
     w.write_all(&seed.to_le_bytes())?;
     let count_offset = w.stream_position()?;
     w.write_all(&0_u32.to_le_bytes())?;
-    let mut plates = vec![0; K * N];
-    env.write_teacher_observation("plates", &mut plates)?;
-    w.write_all(&plates)?;
+    w.write_all(&env.design().windows)?;
+    w.write_all(&env.design().flips)?;
     let mut count = 0_u32;
-    let mut positions = vec![0; K * 8];
-    let mut target = [0; N];
+    let mut order = [0; GROUPS * LOCAL];
+    let mut target = [0; GROUPS];
     let mut global = [0; 16];
+    let mut group = [0; 1];
     while !env.initial_outcome().done {
-        let order = env.completed_orders();
+        let completed = env.completed_orders();
         let plan = env.teacher_plan();
         if plan.is_empty() {
             return Err("nonterminal teacher plan is empty".into());
         }
         for action in plan {
-            if env.completed_orders() != order {
+            if env.completed_orders() != completed {
                 break;
             }
-            env.write_teacher_observation("positions", &mut positions)?;
-            for position in positions.as_chunks::<8>().0 {
-                w.write_all(&[i64::from_le_bytes(*position) as u8])?;
-            }
-            env.write_teacher_observation("target", &mut target)?;
-            env.write_teacher_observation("global", &mut global)?;
+            env.write_observation("order", &mut order)?;
+            env.write_observation("target", &mut target)?;
+            env.write_observation("global", &mut global)?;
+            env.write_observation("group", &mut group)?;
+            w.write_all(&order)?;
             w.write_all(&target)?;
             w.write_all(&global)?;
-            let (k, d) = env.decode_move(action)?;
-            let raw_action = (k * K + d) as u32;
-            w.write_all(&raw_action.to_le_bytes())?;
+            w.write_all(&group)?;
+            w.write_all(&(action as u16).to_le_bytes())?;
             env.step(action)?;
             count += 1;
         }
@@ -55,14 +53,15 @@ fn write_episode(
     let data = env.visualizer_data()?;
     let input = tools::parse_input(&data.input);
     let output = tools::parse_output(&input, &data.output)?;
-    if tools::evaluate(&input, &output).verdict() != &Ok(count as i64) {
+    let moves = i64::from_le_bytes(counts[8..16].try_into()?);
+    if tools::evaluate(&input, &output).verdict() != &Ok(moves) {
         return Err("official score mismatch".into());
     }
     let end = w.stream_position()?;
     w.seek(SeekFrom::Start(count_offset))?;
     w.write_all(&count.to_le_bytes())?;
     w.seek(SeekFrom::Start(end))?;
-    Ok(count)
+    Ok((count, moves as u32))
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -76,7 +75,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         match key.as_str() {
             "--seed-start" => seed_start = value.parse()?,
             "--num-seeds" => num_seeds = value.parse()?,
-            "--paper-design" => config.paper_design = value,
+            "--design-iterations" => config.design_iterations = value.parse()?,
+            "--design-beam-depth" => config.design_beam_depth = value.parse()?,
             "--output" => output = value.into(),
             _ => return Err(format!("unknown option: {key}").into()),
         }
@@ -84,33 +84,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if num_seeds == 0 || seed_start.checked_add(num_seeds - 1).is_none() {
         return Err("invalid seed range".into());
     }
-    if !matches!(config.paper_design.as_str(), "frequent_four" | "basic") {
-        return Err("unknown paper design".into());
-    }
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     // Publish only complete datasets. An interrupted run leaves a .partial file.
     let partial = output.with_extension("partial");
     let mut w = BufWriter::new(File::create(&partial)?);
-    w.write_all(b"A74TD001")?;
+    w.write_all(b"A74TD004")?;
     w.write_all(&num_seeds.to_le_bytes())?;
-    w.write_all(&[u8::from(config.paper_design == "frequent_four")])?;
+    w.write_all(&(config.design_iterations as u64).to_le_bytes())?;
+    w.write_all(&(config.design_beam_depth as u64).to_le_bytes())?;
     let started = Instant::now();
     let mut total = 0_u64;
     let mut costs = Vec::new();
     for offset in 0..num_seeds {
-        let count = write_episode(&mut w, seed_start + offset, &config)?;
+        let (count, moves) = write_episode(&mut w, seed_start + offset, &config)?;
         total += count as u64;
-        costs.push(count);
+        costs.push(moves);
         eprintln!("episodes={}/{} actions={total}", offset + 1, num_seeds);
     }
     w.flush()?;
     drop(w);
     fs::rename(partial, &output)?;
     let metadata = serde_json::json!({
-        "format": "A74TD001", "algorithm": "group_subset_bfs_v1",
-        "paper_design": config.paper_design, "seed_start": seed_start,
+        "format": "A74TD004", "algorithm": "staircase_table", "algorithm_version": 1,
+        "supervision": "fixed_group_order",
+        "design_iterations": config.design_iterations, "design_beam_depth": config.design_beam_depth, "seed_start": seed_start,
         "episodes": num_seeds, "actions": total, "costs": costs,
         "mistakes": 0, "elapsed_seconds": started.elapsed().as_secs_f64(),
     });

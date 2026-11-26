@@ -1,13 +1,19 @@
 //! Reactive executable: never reads requests before emitting the fixed design.
-use ahc074_rl_tools::{design, teacher, K, N};
+use ahc074_rl_tools::{teacher, K, N};
 use std::io::{self, BufRead, Write};
 use tools::Input;
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let name = std::env::args().nth(1).unwrap_or("frequent_four".into());
-    if !matches!(name.as_str(), "basic" | "frequent_four") {
-        return Err("expected paper design: basic or frequent_four".into());
-    }
+    let iterations = std::env::args()
+        .nth(1)
+        .map(|s| s.parse())
+        .transpose()?
+        .unwrap_or(40_000);
+    let beam_depth = std::env::args()
+        .nth(2)
+        .map(|s| s.parse())
+        .transpose()?
+        .unwrap_or(4);
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
     let header = lines.next().ok_or("missing header")??;
@@ -30,7 +36,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         A: patterns,
         requests: vec![],
     };
-    let plates = design(&input, &name);
+    let design = teacher::Design::new(&input, iterations, beam_depth);
+    let plates = design.plates();
     let mut out = io::BufWriter::new(io::stdout().lock());
     for p in &plates {
         writeln!(out, "{}", teacher::paper_text(p))?;
@@ -46,7 +53,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             input.A.get(request as usize).ok_or("invalid request")?,
             b'1',
         );
-        let moves = teacher::plan(&plates, &order, target);
+        let moves = teacher::plan(&design, &order, target);
         writeln!(out, "{}", moves.len())?;
         for (k, d) in moves {
             let pos = order.iter().position(|&v| v == k).unwrap();

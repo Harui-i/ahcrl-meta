@@ -20,6 +20,7 @@ from ahcrl.training import (
     HybridModularOptimizer,
     TrainingProgress,
     WandbConfig,
+    build_evaluation_metrics,
     build_optimizer,
     config_for_save,
     finish_wandb,
@@ -32,7 +33,7 @@ from ahcrl.training import (
     write_visualizer_artifacts,
 )
 
-from .encoder import ACTION_COUNT, PAPERS
+from .encoder import FINISH_ACTION, PAPERS
 from .evaluate import ROOT, evaluate
 from .model import ARCHITECTURE, PPOModel
 from .teacher_data import EpisodeSubset, TeacherDataset, split_episodes
@@ -62,7 +63,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "model_architecture": ARCHITECTURE,
     "model_accumulator_dim": 256,
     "model_hidden_dim": 32,
-    "paper_design": "frequent_four",
+    "design_iterations": 40_000,
+    "design_beam_depth": 4,
     "shaping_coef": 1.0,
     "max_moves_per_order": 384,
     "env_workers": 0,
@@ -73,10 +75,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "eval_num_envs": 4,
     "eval_temperature": 0.0,
     "eval_interval_epochs": 1,
-    "wandb_enabled": False,
+    "wandb_enabled": True,
     "wandb_project": "ahcrl-meta-ahc074",
     "wandb_name": "ahc074-supervised",
     "wandb_mode": "online",
+    "wandb_tags": ["ahc074", "supervised"],
 }
 
 
@@ -90,6 +93,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.add_argument(
                 option, action=argparse.BooleanOptionalAction, default=argparse.SUPPRESS
             )
+        elif isinstance(value, list):
+            parser.add_argument(option, nargs="*", default=argparse.SUPPRESS)
         else:
             parser.add_argument(option, type=type(value), default=argparse.SUPPRESS)
     cli = vars(parser.parse_args(argv))
@@ -106,6 +111,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "cpu_threads",
             "artifact_dir",
             "log_interval_steps",
+            "wandb_enabled",
+            "wandb_project",
+            "wandb_name",
+            "wandb_mode",
+            "wandb_tags",
         ),
         path_keys=("dataset", "artifact_dir"),
     )
@@ -144,19 +154,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             raise ValueError(f"{key} must be finite and nonnegative")
     if config["max_moves_per_order"] > 384:
         raise ValueError("max_moves_per_order must not exceed 384")
-    if config["paper_design"] not in ("basic", "frequent_four"):
-        raise ValueError("unknown paper design")
+    if type(config["design_iterations"]) is not int or config["design_iterations"] < 0:
+        raise ValueError("design_iterations must be nonnegative")
+    if type(config["design_beam_depth"]) is not int or not 0 <= config["design_beam_depth"] <= 4:
+        raise ValueError("design_beam_depth must be in 0..=4")
     if config["model_architecture"] != ARCHITECTURE:
-        raise ValueError("model_architecture must be nnue_v1")
+        raise ValueError("model_architecture must be staircase_local_nnue_v1")
+    if not isinstance(config["wandb_tags"], list) or any(
+        not isinstance(tag, str) for tag in config["wandb_tags"]
+    ):
+        raise ValueError("wandb_tags must be a list of strings")
     return argparse.Namespace(**config, resume_dir=resume)
 
 
 def cloning_loss(logits: torch.Tensor, actions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Joint cross entropy over all local moves and Finish, identical to PPO policy."""
+    """Cross entropy over 81 moves and Stop in the externally selected group.
+
+    BC and PPO share this local distribution. Group scheduling is performed by
+    the environment, so no probability mass or loss is assigned to group choice.
+    """
     loss = F.cross_entropy(logits, actions, reduction="none")
     predicted = logits.argmax(-1)
     paper_correct = predicted // PAPERS == actions // PAPERS
-    depth_correct = (predicted % PAPERS == actions % PAPERS) | (actions == ACTION_COUNT - 1)
+    depth_correct = (predicted % PAPERS == actions % PAPERS) | (actions == FINISH_ACTION)
     metrics = torch.stack(
         (
             loss.detach(),
@@ -178,8 +198,11 @@ def main(argv: list[str] | None = None) -> Path:
     dataset = TeacherDataset(args.dataset)
     run = None
     try:
-        if dataset.paper_design != args.paper_design:
-            raise ValueError("teacher/evaluation paper designs differ")
+        if (dataset.design_iterations, dataset.design_beam_depth) != (
+            args.design_iterations,
+            args.design_beam_depth,
+        ):
+            raise ValueError("teacher/evaluation design search settings differ")
         # Reserve rollout seeds even when rollout evaluation is temporarily disabled.
         excluded = {
             args.eval_seed_start + i * args.eval_seed_stride for i in range(args.eval_seed_num)
@@ -216,7 +239,7 @@ def main(argv: list[str] | None = None) -> Path:
             masters.load_state_dict(saved.extras["master_weights"])
             masters.copy_master_to_model()
             epoch, global_step = saved.progress.update, saved.progress.global_step
-            optimizer_steps = saved.extras.get("optimizer_steps", epoch * args.steps_per_epoch)
+            optimizer_steps = saved.extras["optimizer_steps"]
             best_loss, best_score = saved.extras["best_loss"], saved.extras["best_score"]
             if args.epochs <= epoch:
                 raise ValueError("epochs must exceed the resumed checkpoint epoch")
@@ -236,7 +259,7 @@ def main(argv: list[str] | None = None) -> Path:
                 None,
                 args.wandb_name,
                 args.wandb_mode,
-                ["ahc074", "supervised"],
+                args.wandb_tags,
             ),
             resolved_config=config,
             run_id=None,
@@ -281,10 +304,10 @@ def main(argv: list[str] | None = None) -> Path:
                 window_count = 0
                 with torch.set_grad_enabled(phase == "train"):
                     for batch in loader:
-                        plates, positions, target, global_features, actions = [
+                        order, target, global_features, group, actions = [
                             t.to(device) for t in batch
                         ]
-                        logits = forward(plates, positions, target, global_features)
+                        logits = forward(order, target, global_features, group)
                         loss, metrics = cloning_loss(logits, actions)
                         if not torch.isfinite(loss):
                             raise FloatingPointError("nonfinite cloning loss")
@@ -306,6 +329,7 @@ def main(argv: list[str] | None = None) -> Path:
                                 log_record(
                                     {
                                         "train/optimizer_steps": optimizer_steps,
+                                        "train/env_steps": global_step,
                                         "global_step": global_step,
                                         "epoch": epoch + 1,
                                         **dict(
@@ -347,6 +371,7 @@ def main(argv: list[str] | None = None) -> Path:
                 "epoch": epoch,
                 "global_step": global_step,
                 "train/optimizer_steps": optimizer_steps,
+                "train/env_steps": global_step,
                 "elapsed_seconds": time.perf_counter() - started,
                 **summaries,
             }
@@ -361,7 +386,11 @@ def main(argv: list[str] | None = None) -> Path:
                 improved_score = score < best_score
                 best_score = min(score, best_score)
                 record.update(
-                    {"eval/score_mean": score, "eval/seed_scores": result.seed_scores, **details}
+                    {
+                        **build_evaluation_metrics(result, temperature=args.eval_temperature),
+                        "eval/seed_scores": result.seed_scores,
+                        **details,
+                    }
                 )
                 write_visualizer_artifacts(run_dir, global_step=global_step, result=result)
             path = save_training_checkpoint(

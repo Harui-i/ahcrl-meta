@@ -90,13 +90,18 @@ class RolloutBuffer:
             destination.copy_(source)
             self._written[step, index] = True
 
-    def as_dict(self) -> dict[str, torch.Tensor]:
-        if not bool(self._written.all().item()):
-            missing = (~self._written).nonzero(as_tuple=False)
+    def as_dict(self, steps: int | None = None) -> dict[str, torch.Tensor]:
+        """Return a written prefix, or the entire rollout when steps is omitted."""
+        if steps is None:
+            steps = self.steps
+        if isinstance(steps, bool) or not isinstance(steps, int) or not 0 < steps <= self.steps:
+            raise ValueError(f"steps must be in [1, {self.steps}]")
+        if not bool(self._written[:steps].all().item()):
+            missing = (~self._written[:steps]).nonzero(as_tuple=False)
             first_step, first_field = (int(value) for value in missing[0])
             name = tuple(self._fields)[first_field]
             raise RuntimeError(f"rollout field {name!r} at step {first_step} was not written")
-        return dict(self._tensors)
+        return {name: tensor[:steps] for name, tensor in self._tensors.items()}
 
     def reset(self) -> None:
         self._written.zero_()

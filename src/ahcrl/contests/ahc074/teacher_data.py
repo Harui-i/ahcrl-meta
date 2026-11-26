@@ -11,12 +11,13 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from .encoder import PAPER_IDS, K, N, compact_observation, local_action
+from .encoder import FINISH_ACTION, GROUPS, PAPERS, N
 
-MAGIC = b"A74TD001"
-HEADER_BYTES = 17
-EPISODE_BYTES = 12 + K * N
-SAMPLE_BYTES = K + N + 16 + 4
+MAGIC = b"A74TD004"
+HEADER_BYTES = 32
+EPISODE_BYTES = 12 + 2 * N
+OBSERVATION_BYTES = GROUPS * PAPERS + GROUPS + 16
+SAMPLE_BYTES = OBSERVATION_BYTES + 1 + 2
 Example = tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]
 
 
@@ -35,9 +36,12 @@ class TeacherDataset(Dataset[Example]):
 
     def _read_header(self) -> None:
         data = self._mapping
-        if len(data) < HEADER_BYTES or data[:8] != MAGIC or data[16] not in (0, 1):
+        if len(data) < HEADER_BYTES or data[:8] != MAGIC:
             raise ValueError("invalid AHC074 teacher header")
-        self.paper_design = ("basic", "frequent_four")[data[16]]
+        self.design_iterations = int.from_bytes(data[16:24], "little")
+        self.design_beam_depth = int.from_bytes(data[24:32], "little")
+        if self.design_beam_depth > 4:
+            raise ValueError("invalid design search settings")
         count = int.from_bytes(data[8:16], "little")
         self.episodes: list[tuple[int, int, int, int]] = []
         self.starts: list[int] = []
@@ -52,6 +56,10 @@ class TeacherDataset(Dataset[Example]):
             if seed in seeds or samples == 0:
                 raise ValueError("duplicate seed or empty teacher episode")
             seeds.add(seed)
+            windows = np.frombuffer(data, np.uint8, N, offset + 12).copy()
+            flips = np.frombuffer(data, np.uint8, N, offset + 12 + N).copy()
+            if not np.array_equal(np.sort(windows), np.arange(N)) or np.any(flips > 1):
+                raise ValueError("invalid staircase design")
             start = offset + EPISODE_BYTES
             end = start + samples * SAMPLE_BYTES
             if end > len(data):
@@ -63,43 +71,9 @@ class TeacherDataset(Dataset[Example]):
         if offset != len(data) or not count:
             raise ValueError("empty dataset or trailing teacher bytes")
         self.example_count = total
-        self._papers = []
-        for _, plates_offset, _, _ in self.episodes:
-            plates = np.frombuffer(data, np.uint8, K * N, plates_offset).reshape(K, N)
-            codes, _, _ = compact_observation(plates, np.arange(K), np.zeros(N, dtype=np.uint8))
-            self._papers.append(codes)
 
     def __len__(self) -> int:
         return self.example_count
-
-    def raw_sample(self, index: int) -> Example:
-        if index < 0:
-            index += len(self)
-        if not 0 <= index < len(self):
-            raise IndexError(index)
-        episode = bisect.bisect_right(self.starts, index) - 1
-        _, plates_offset, start, _ = self.episodes[episode]
-        offset = start + (index - self.starts[episode]) * SAMPLE_BYTES
-        plates = np.frombuffer(self._mapping, np.uint8, K * N, plates_offset).copy().reshape(K, N)
-        positions = np.frombuffer(self._mapping, np.uint8, K, offset).astype(np.int64)
-        target = np.frombuffer(self._mapping, np.uint8, N, offset + K).copy()
-        global_features = np.frombuffer(self._mapping, "<f4", 4, offset + K + N).copy()
-        action = int.from_bytes(
-            self._mapping[offset + SAMPLE_BYTES - 4 : offset + SAMPLE_BYTES], "little"
-        )
-        if action > K * K or np.any(plates > 2) or np.any(target > 1):
-            raise ValueError("invalid teacher observation or action")
-        if not np.array_equal(np.sort(positions), np.arange(K)):
-            raise ValueError("teacher positions are not a permutation")
-        if not np.isfinite(global_features).all():
-            raise ValueError("nonfinite teacher global features")
-        return (
-            torch.from_numpy(plates),
-            torch.from_numpy(positions),
-            torch.from_numpy(target),
-            torch.from_numpy(global_features),
-            torch.tensor(action, dtype=torch.int64),
-        )
 
     def __getitem__(self, index: int) -> Example:
         if index < 0:
@@ -109,24 +83,26 @@ class TeacherDataset(Dataset[Example]):
         episode = bisect.bisect_right(self.starts, index) - 1
         _, _, start, _ = self.episodes[episode]
         offset = start + (index - self.starts[episode]) * SAMPLE_BYTES
-        positions = np.frombuffer(self._mapping, np.uint8, K, offset).astype(np.int64)
-        target = np.frombuffer(self._mapping, np.uint8, N, offset + K)
-        global_features = np.frombuffer(self._mapping, "<f4", 4, offset + K + N).copy()
-        raw = int.from_bytes(
-            self._mapping[offset + SAMPLE_BYTES - 4 : offset + SAMPLE_BYTES], "little"
+        size = GROUPS * PAPERS
+        order = np.frombuffer(self._mapping, np.uint8, size, offset).copy().reshape(GROUPS, PAPERS)
+        target = np.frombuffer(self._mapping, np.uint8, GROUPS, offset + size).copy()
+        global_features = np.frombuffer(self._mapping, "<f4", 4, offset + size + GROUPS).copy()
+        action = int.from_bytes(
+            self._mapping[offset + OBSERVATION_BYTES + 1 : offset + OBSERVATION_BYTES + 3], "little"
         )
-        if raw > K * K or not np.array_equal(np.sort(positions), np.arange(K)):
-            raise ValueError("invalid teacher action or positions")
-        if np.any(target > 1) or not np.isfinite(global_features).all():
-            raise ValueError("invalid teacher target or global features")
-        order = np.argsort(positions[PAPER_IDS], axis=-1).astype(np.uint8)
-        packed_target = (target.reshape(16, 4) * (1 << np.arange(4))).sum(-1).astype(np.uint8)
+        if action > FINISH_ACTION or not np.all(np.sort(order, axis=-1) == np.arange(PAPERS)):
+            raise ValueError("invalid teacher action or order")
+        if not np.isfinite(global_features).all():
+            raise ValueError("invalid teacher global features")
+        group = self._mapping[offset + OBSERVATION_BYTES]
+        if group >= GROUPS:
+            raise ValueError("invalid teacher active group")
         return (
-            torch.from_numpy(self._papers[episode].copy()),
             torch.from_numpy(order),
-            torch.from_numpy(packed_target),
+            torch.from_numpy(target),
             torch.from_numpy(global_features),
-            torch.tensor(local_action(raw, positions), dtype=torch.int64),
+            torch.tensor([group], dtype=torch.uint8),
+            torch.tensor(action, dtype=torch.int64),
         )
 
     def close(self) -> None:

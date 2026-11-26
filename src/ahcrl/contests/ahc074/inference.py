@@ -8,7 +8,12 @@ from __future__ import annotations
 
 import torch
 
-from .encoder import ACTIVE_FEATURES, encode_observation
+from .encoder import (
+    ACTIVE_FEATURES,
+    TARGET_FEATURE_INDEX,
+    encode_active_observation,
+    encode_observation,
+)
 from .model import Critic, Policy, SparseTower, select_actions
 from .nnue_ops import update_gpu_cache
 
@@ -84,7 +89,7 @@ class TowerCache:
         refresh = (
             torch.ones(len(rows), dtype=torch.bool)
             if reset
-            else (current[rows, 13:26] != previous[rows, 13:26]).any(-1)
+            else current[rows, TARGET_FEATURE_INDEX] != previous[rows, TARGET_FEATURE_INDEX]
         )
         full_rows = rows[refresh]
         if len(full_rows):
@@ -116,7 +121,9 @@ class NNUEInference:
         self.value = None if critic is None else TowerCache(critic.tower)
         self.select = torch.compile(select_actions, dynamic=False) if compile else select_actions
         self.encode = (
-            torch.compile(encode_observation, dynamic=False) if compile else encode_observation
+            torch.compile(encode_active_observation, dynamic=False)
+            if compile
+            else encode_active_observation
         )
         self.finish_logits = (
             torch.compile(policy.logits_from_cache, dynamic=False)
@@ -137,19 +144,20 @@ class NNUEInference:
             self.value.reset()
 
     @torch.no_grad()
-    def forward(self, papers, order, target, global_features):
-        ids, legal = self.encode(papers, order, target)
+    def forward(self, order, target, global_features, group):
+        ids, legal = self.encode(order, target, group)
         hidden, moves = self.actor.update(ids)
         logits = self.finish_logits(hidden, moves, legal, global_features)
         values = None
         if self.value is not None:
             assert self.value_readout is not None
-            hidden, _ = self.value.update(ids)
-            values = self.value_readout(hidden, global_features)
+            value_ids, _ = encode_observation(order, target)
+            hidden, _ = self.value.update(value_ids)
+            values = self.value_readout(hidden, global_features, group)
         return logits, values
 
     @torch.no_grad()
-    def sample(self, papers, order, target, global_features, temperature: float = 1.0):
-        logits, values = self.forward(papers, order, target, global_features)
+    def sample(self, order, target, global_features, group, temperature: float = 1.0):
+        logits, values = self.forward(order, target, global_features, group)
         action, logprob = self.select(logits, temperature)
         return action, logprob, values

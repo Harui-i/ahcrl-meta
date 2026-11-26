@@ -11,10 +11,16 @@ from torch.distributions import Categorical
 
 from ahcrl.nn.modula import ModularEmbedding, ModularLinear, ModularReadoutLinear
 
-from .encoder import ACTIVE_FEATURES, FEATURE_COUNT, encode_observation
+from .encoder import (
+    ACTIVE_FEATURES,
+    FEATURE_COUNT,
+    GROUP_ACTIONS,
+    encode_active_observation,
+    encode_observation,
+)
 from .nnue_ops import embedding_sum
 
-ARCHITECTURE = "nnue_v1"
+ARCHITECTURE = "staircase_local_nnue_v1"
 
 
 class SparseTower(nn.Module):
@@ -52,7 +58,7 @@ class Policy(nn.Module):
     def __init__(self, accumulator_dim: int = 256, hidden_dim: int = 32) -> None:
         super().__init__()
         self.tower = SparseTower(accumulator_dim, hidden_dim)
-        self.moves = ModularReadoutLinear(hidden_dim, 144)
+        self.moves = ModularReadoutLinear(hidden_dim, GROUP_ACTIONS)
         self.finish = ModularReadoutLinear(hidden_dim + 4, 1)
 
     def logits_from_cache(
@@ -63,20 +69,20 @@ class Policy(nn.Module):
         global_features: torch.Tensor,
     ) -> torch.Tensor:
         moves = moves.masked_fill(~legal, -torch.inf).flatten(1)
-        finish = self.finish(torch.cat((hidden.mean(1), global_features), -1))
+        finish = self.finish(torch.cat((hidden.squeeze(1), global_features), -1))
         return torch.cat((moves, finish), -1)
 
-    def forward(self, papers, order, target, global_features) -> torch.Tensor:
-        indices, legal = encode_observation(papers, order, target)
+    def forward(self, order, target, global_features, group) -> torch.Tensor:
+        indices, legal = encode_active_observation(order, target, group)
         hidden = self.tower(indices)
         return self.logits_from_cache(hidden, self.moves(hidden), legal, global_features)
 
-    def sample(self, papers, order, target, global_features, temperature: float = 1.0):
-        return select_actions(self(papers, order, target, global_features), temperature)
+    def sample(self, order, target, global_features, group, temperature: float = 1.0):
+        return select_actions(self(order, target, global_features, group), temperature)
 
-    def evaluate_actions(self, papers, order, target, global_features, actions):
+    def evaluate_actions(self, order, target, global_features, group, actions):
         distribution = Categorical(
-            logits=self(papers, order, target, global_features), validate_args=False
+            logits=self(order, target, global_features, group), validate_args=False
         )
         return distribution.log_prob(actions), distribution.entropy()
 
@@ -85,14 +91,18 @@ class Critic(nn.Module):
     def __init__(self, accumulator_dim: int = 256, hidden_dim: int = 32) -> None:
         super().__init__()
         self.tower = SparseTower(accumulator_dim, hidden_dim)
-        self.value = ModularReadoutLinear(hidden_dim + 4, 1)
+        self.value = ModularReadoutLinear(2 * hidden_dim + 4, 1)
 
-    def value_from_cache(self, hidden: torch.Tensor, global_features: torch.Tensor) -> torch.Tensor:
-        return self.value(torch.cat((hidden.mean(1), global_features), -1)).squeeze(-1)
+    def value_from_cache(
+        self, hidden: torch.Tensor, global_features: torch.Tensor, group: torch.Tensor
+    ) -> torch.Tensor:
+        rows = torch.arange(hidden.shape[0], device=hidden.device)
+        active = hidden[rows, group.squeeze(-1).long()]
+        return self.value(torch.cat((hidden.mean(1), active, global_features), -1)).squeeze(-1)
 
-    def forward(self, papers, order, target, global_features) -> torch.Tensor:
-        indices, _ = encode_observation(papers, order, target)
-        return self.value_from_cache(self.tower(indices), global_features)
+    def forward(self, order, target, global_features, group) -> torch.Tensor:
+        indices, _ = encode_observation(order, target)
+        return self.value_from_cache(self.tower(indices), global_features, group)
 
 
 class PPOModel(nn.Module):
@@ -106,6 +116,4 @@ class PPOModel(nn.Module):
 
 def validate_checkpoint(payload: dict[str, Any]) -> None:
     if payload.get("config", {}).get("model_architecture") != ARCHITECTURE:
-        raise ValueError(
-            "AHC074 requires an nnue_v1 checkpoint; old MLP checkpoints cannot be loaded"
-        )
+        raise ValueError("AHC074 requires a staircase_local_nnue_v1 checkpoint")

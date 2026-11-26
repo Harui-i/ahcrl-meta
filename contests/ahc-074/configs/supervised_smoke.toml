@@ -9,11 +9,13 @@ batch_size = 8
 validation_batches = 1
 
 [contest]
+design_iterations = 32
+design_beam_depth = 0
 # Pipeline verification only; use 384 for architecture comparisons.
 max_moves_per_order = 1
 
 [model]
-architecture = "nnue_v1"
+architecture = "staircase_local_nnue_v1"
 accumulator_dim = 32
 hidden_dim = 16
 
@@ -21,3 +23,7 @@ hidden_dim = 16
 enabled = true
 seed_num = 1
 num_envs = 1
+
+[wandb]
+enabled = false
+tags = ["ahc074", "supervised", "nnue", "smoke"]

@@ -15,7 +15,7 @@ from ahcrl.envs import RustVecEnv, cargo_server_command
 from ahcrl.envs.rust_vec_env import StepResult
 from ahcrl.training import FixedSeedEvaluation, evaluate_fixed_seeds
 
-from .encoder import FINISH_ACTION, GROUP_ACTIONS, GROUPS, OBSERVATION_NAMES, PAPERS
+from .encoder import FINISH_ACTION, OBSERVATION_NAMES, PAPERS
 from .inference import NNUEInference
 from .model import Policy, PPOModel, validate_checkpoint
 
@@ -49,38 +49,29 @@ def make_env(
 
 
 def env_config(config: dict[str, Any]) -> dict[str, Any]:
-    return {key: config[key] for key in ("paper_design", "shaping_coef", "max_moves_per_order")}
+    return {
+        key: config[key]
+        for key in ("design_iterations", "design_beam_depth", "shaping_coef", "max_moves_per_order")
+    }
 
 
 def baseline_actions(obs: dict[str, np.ndarray]) -> np.ndarray:
-    papers, order, targets = (obs[name] for name in OBSERVATION_NAMES[:3])
-    actions = np.full(len(papers), FINISH_ACTION, dtype=np.int64)
-    for b in range(len(papers)):
-        candidates = []
-        wrong = []
-        for g in range(GROUPS):
+    order, targets = obs["order"], obs["target"]
+    actions = np.full(len(order), FINISH_ACTION, dtype=np.int64)
+    for b in range(len(order)):
+        for g in (int(obs["group"][b, 0]),):
             covered = 0
-            for k in order[b, g]:
-                code = int(papers[b, g, k])
-                opaque = 15 if code < 16 else 0 if code == 24 else 1 << ((code - 16) // 2)
-                black = (
-                    code
-                    if code < 16
-                    else 0
-                    if code == 24
-                    else ((code - 16) % 2) << ((code - 16) // 2)
-                )
+            for paper in order[b, g]:
+                k = int(paper)
+                opaque = min(255, (1 << (k + 1)) - 1)
+                black = (1 << k) - 1
                 exposed = opaque & ~covered
-                if exposed:
-                    if k < 4:
-                        candidates.append((g, int(k)))
-                    if (black ^ int(targets[b, g])) & exposed:
-                        wrong.append((g, int(k)))
+                if (black ^ int(targets[b, g])) & exposed:
+                    actions[b] = k * PAPERS + PAPERS - 1
+                    break
                 covered |= opaque
-        available = candidates or wrong
-        if available:
-            g, k = available[0]
-            actions[b] = g * GROUP_ACTIONS + k * PAPERS + PAPERS - 1
+            if actions[b] != FINISH_ACTION:
+                break
     return actions
 
 
@@ -158,11 +149,8 @@ def evaluate(
             num_envs=config["eval_num_envs"],
             collect_visualizer_data=True,
         )
-    array = np.asarray(list(counts.values()))
     details = {
-        "eval/mistakes_mean": float(array[:, 0].mean()),
-        "eval/moves_mean": float(array[:, 1].mean()),
-        "eval/inference_calls_mean": float(array[:, 3].mean()),
+        **evaluation_order_metrics(list(counts.values())),
         "eval/inference_seconds": inference_seconds,
         "eval/env_seconds": env_seconds,
         "seed_counts": [
@@ -173,6 +161,37 @@ def evaluate(
     return result, details
 
 
+def evaluation_order_metrics(counts: list[list[int]]) -> dict[str, float | int]:
+    """Per-case statistics; moves/order includes successful and failed orders.
+
+    Environment steps include Finish actions, whereas moves count only actual
+    paper rearrangements. Every evaluation case processes all 1024 orders.
+    """
+    array = np.asarray(counts, dtype=np.float64)
+    successes = array[:, 2] - array[:, 0]
+    metrics: dict[str, float | int] = {
+        "eval/order_count_sum": int(array[:, 2].sum()),
+        "eval/order_success_count_sum": int(successes.sum()),
+        "eval/env_steps": int(array[:, 3].sum()),
+    }
+    for name, values in (
+        ("mistakes", array[:, 0]),
+        ("moves", array[:, 1]),
+        ("inference_calls", array[:, 3]),
+        ("order_success_count", successes),
+        ("order_success_rate", successes / array[:, 2]),
+        ("moves_per_order", array[:, 1] / array[:, 2]),
+    ):
+        for statistic, value in (
+            ("mean", values.mean()),
+            ("min", values.min()),
+            ("max", values.max()),
+            ("std", values.std()),
+        ):
+            metrics[f"eval/{name}_{statistic}"] = float(value)
+    return metrics
+
+
 def main() -> None:
     from ahcrl.training import write_visualizer_artifacts
 
@@ -181,7 +200,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--baseline", action="store_true")
-    parser.add_argument("--paper-design", choices=("basic", "frequent_four"))
+    parser.add_argument("--design-iterations", type=int)
+    parser.add_argument("--design-beam-depth", type=int)
     parser.add_argument("--seed-start", type=int, default=1000000)
     parser.add_argument("--num-seeds", type=int, default=1)
     parser.add_argument("--num-envs", type=int, default=1)
@@ -206,8 +226,9 @@ def main() -> None:
         model.load_state_dict(saved["model"])
         policy = model.policy.eval()
         step = saved["progress"]["global_step"]
-    if args.paper_design:
-        config["paper_design"] = args.paper_design
+    for key in ("design_iterations", "design_beam_depth"):
+        if getattr(args, key) is not None:
+            config[key] = getattr(args, key)
     config.update(
         eval_seed_start=args.seed_start,
         eval_seed_num=args.num_seeds,

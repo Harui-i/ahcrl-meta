@@ -42,3 +42,14 @@ def test_rollout_buffer_rejects_incomplete_duplicate_and_bad_values() -> None:
         buffer.store(0, obs=torch.ones(3, 2), action=torch.zeros(3, dtype=torch.int64))
     with pytest.raises(ValueError, match="shape"):
         buffer.store(1, obs=torch.ones(3, 3), action=torch.zeros(3, dtype=torch.int64))
+
+
+def test_rollout_buffer_written_prefix() -> None:
+    buffer = _buffer()
+    buffer.store(0, obs=torch.ones(3, 2), action=torch.zeros(3, dtype=torch.int64))
+    assert buffer.as_dict(1)["obs"].shape == (1, 3, 2)
+    with pytest.raises(RuntimeError, match="was not written"):
+        buffer.as_dict(2)
+    for steps in (0, 3, True):
+        with pytest.raises(ValueError, match="steps"):
+            buffer.as_dict(steps)

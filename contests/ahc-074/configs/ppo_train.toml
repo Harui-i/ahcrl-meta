@@ -1,8 +1,8 @@
 [training]
 env_workers = 0
 num_envs = 512
-total_steps = 20000000
-rollout_steps = 1024
+total_steps = 200000000
+rollout_steps = 32768
 seed_start = 0
 seed_stride = 1
 device = "cuda"
@@ -28,27 +28,28 @@ entropy_coef = 0.001
 value_coef = 0.5
 max_grad_norm = 0.5
 target_kl = 0.03
-max_abs_log_ratio = 10.0
+max_abs_log_ratio = 20.0
 proximal_ewma = true
 proximal_ewma_com = 256.0
 reward_scale = true
 
 [contest]
-paper_design = "frequent_four"
+design_iterations = 40000
+design_beam_depth = 4
 shaping_coef = 1.0
 max_moves_per_order = 384
 
 [model]
-architecture = "nnue_v1"
+architecture = "staircase_local_nnue_v1"
 accumulator_dim = 256
 hidden_dim = 32
 
 [evaluation]
 enabled = true
 seed_start = 1000000
-seed_num = 4
+seed_num = 100
 seed_stride = 1
-num_envs = 4
+num_envs = 100
 temperature = 0.0
 interval_updates = 40
 

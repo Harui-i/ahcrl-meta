@@ -9,6 +9,8 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
+from .encoder import TARGET_FEATURE_INDEX
+
 # constexpr annotations are Triton IR, not Python runtime types. Kernel bodies
 # must stay outside the test suite's jaxtyping import instrumentation.
 jit: Any = triton.jit
@@ -119,6 +121,7 @@ def _update_cache(
     WIDTH: tl.constexpr,
     HIDDEN: tl.constexpr,
     FEATURES: tl.constexpr,
+    TARGET_INDEX: tl.constexpr,
     OUT: tl.constexpr,
     SCALE: tl.constexpr,
     RESET: tl.constexpr,
@@ -131,7 +134,7 @@ def _update_cache(
     old = tl.load(OldIDs + row * FEATURES + f, f < FEATURES, 0)
     changed = tl.sum(((new != old) & (f < FEATURES)).to(tl.int32), 0) != 0
     if changed or RESET:
-        refresh = RESET or (tl.sum(((new != old) & (f >= 13) & (f < 26)).to(tl.int32), 0) != 0)
+        refresh = RESET or (tl.sum(((new != old) & (f == TARGET_INDEX)).to(tl.int32), 0) != 0)
         d = tl.arange(0, BLOCK_D)
         if refresh:
             values = tl.load(
@@ -200,6 +203,7 @@ def update_gpu_cache(tower, readout, ids, previous, accumulator, hidden, outputs
         width,
         hidden_dim,
         ids.shape[-1],
+        TARGET_FEATURE_INDEX,
         output_dim,
         tower.scale,
         reset,

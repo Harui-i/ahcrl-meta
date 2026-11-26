@@ -18,7 +18,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--seed-start" => start = value.parse()?,
             "--num-seeds" => count = value.parse()?,
             "--seed-stride" => stride = value.parse()?,
-            "--paper-design" => config.paper_design = value,
+            "--design-iterations" => config.design_iterations = value.parse()?,
+            "--design-beam-depth" => config.design_beam_depth = value.parse()?,
             "--output-dir" => output = value.into(),
             _ => return Err(format!("unknown option: {key}").into()),
         }
@@ -63,7 +64,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::write(output.join(format!("{seed}.out.txt")), data.output)?;
         records.push(
             serde_json::json!({"seed": seed, "score": score, "moves": parsed.state.moves,
-            "mistakes": parsed.state.mistakes, "seconds": seconds}),
+            "mistakes": parsed.state.mistakes, "seconds": seconds,
+            "moves_per_order": parsed.state.moves as f64 / input.R as f64}),
         );
     }
     let mean = records
@@ -71,7 +73,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map(|r| r["score"].as_i64().unwrap() as f64)
         .sum::<f64>()
         / count as f64;
-    let record = serde_json::json!({"paper_design": config.paper_design, "seed_start": start,
+    let record = serde_json::json!({"teacher": "staircase_table", "design_iterations": config.design_iterations, "design_beam_depth": config.design_beam_depth,
+        "moves_per_order_mean": mean / 1024.0, "seed_start": start,
         "seed_stride": stride, "num_seeds": count, "score_mean": mean, "seeds": records});
     std::fs::write(output.join("evaluation.json"), format!("{record:#}\n"))?;
     writeln!(std::io::stdout(), "{record}")?;

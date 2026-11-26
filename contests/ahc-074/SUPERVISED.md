@@ -1,165 +1,124 @@
-# AHC074: 固定紙の教師と模倣学習
+# AHC074: 階段状の紙とテーブル教師による模倣学習
 
-紙の設計には既存環境と同じ `frequent_four` を使う。連続する4窓ごとに、
-入力の商品一覧で頻出する上位4パターンの紙を用意し（計64枚）、各窓の白・黒の
-単独紙を加える（計128枚）。設計後は変更せず、紙の並べ替えだけを学習する。
-`basic`（追加64枚を穴にする設計）も教師・環境の双方で指定できる。
+添付されたRust解法を `rl-tools/src/teacher.rs` に組み込んでいる。
+8窓×8グループに分け、各グループに階段状の紙9枚を使う。使用紙は72枚、残り120枚は穴。
+窓の割り当て・グループ内の順番・色反転を焼きなましと幅4のビーム探索で最適化する。
+操作方策は `staircase_policy.b64` の圧縮表（2,860状態×256目標）から読み込み、
+見えている紙だけを動かす合法な挿入操作へ復元する。表の生成コードは提供されておらず、
+最適性を保証するものではない。
 
-## 教師の考え方
+## 探索の再現性
 
-`rl-tools/src/teacher.rs` が共有のルールベース教師。
-どの紙も4窓のグループをまたがないため、16グループを独立に処理できる。
-各グループの現在の並びから、目標と一部でも色が異なる紙を選び、グループの
-最も奥へ移す操作だけを探索する。目標と完全に一致する紙は動かさない。
-各窓の正しい単独紙が必ず残るので、必ず目標表示へ到達する。
+元解法の壁時計時間による打ち切りは廃止し、`design_iterations=40000` と
+`design_beam_depth=4` の固定仕事量で探索する。商品一覧と設定が同じなら、
+データ生成・学習時評価・PPOで同じ紙になる。未来の実注文は参照しない。
+時間上限による打ち切りがないため、提出用の2秒制限への適合は別途確認が必要。
 
-1グループの不一致紙は最大8枚（4枚のブロック紙＋4枚の逆色の単独紙）。
-移動済みの部分集合を状態とする幅優先探索は最大256状態で終了する。
-その時点で見えている紙だけを動かし、この操作方針の範囲で最短の操作列を選ぶ。
-すべての挿入・並べ替えを含む大域的な最短解ではない。
-1注文で各不一致紙を高々1回動かすので、最大128操作となり制約384操作を満たす。
-紙を挿す深さは「そのグループの最奥と等価な最も浅い位置」を選ぶ。
-将来の注文は使わず、注文間では実際の並びを引き継ぐ。
+探索設定はデータheaderとcheckpointへ保存し、BC起動時に一致を検証する。
+smokeは `design_iterations=32`、`design_beam_depth=0` を使用する。
+本番データとsmokeデータは対応する設定で学習する。
 
-`rl-tools/src/bin/teacher.rs` は対話実行用のRustプログラム。
-全注文を先読みせず、設計と各回答をflushし、`-1` なら終了する。
-
-```bash
-cargo build --release --manifest-path contests/ahc-074/rl-tools/Cargo.toml --bins
-cargo build --release --manifest-path contests/ahc-074/tools/Cargo.toml --bin tester
-contests/ahc-074/tools/target/release/tester \
-  contests/ahc-074/rl-tools/target/release/teacher \
-  < contests/ahc-074/tools/in/0000.txt > /tmp/ahc074-teacher.out
-```
-
-`teacher` の第1引数で `basic` / `frequent_four` を指定できる。
-AtCoderへの単一ファイル提出用に自己完結させたファイルではなく、ローカルの
-Cargoプロジェクトとしてビルドする。推論にPythonや学習モデルは使わない。
-
-## 教師データ生成
+## データ生成
 
 ```bash
 cargo run --release --manifest-path contests/ahc-074/rl-tools/Cargo.toml \
-  --bin generate_teacher_data -- \
-  --seed-start 0 --num-seeds 100 --paper-design frequent_four \
+  --bin generate_teacher_data -- --seed-start 0 --num-seeds 100 \
   --output contests/ahc-074/artifacts/teacher.bin
 ```
 
-公式generatorで入力を作り、既存RL環境の `step` を通して教師を実行する。
-環境と同じ自動Finishを使い、操作前の観測とactionを保存する。
-各エピソードを公式parser/scorerでも検証し、誤注文や採点の不一致があれば失敗する。
-完了まで `.partial` に書き込み、成功時に出力名へrenameする。
-末尾の `.json` にはseed範囲・操作数・seedごとの教師スコアを記録する。
+公式generatorの入力を公式Stateへ適用し、全1024注文を処理する。
+各操作前の観測と行動を保存し、エピソード全体を公式parser/scorerで再検証する。
+誤注文0・公式スコアと操作数の一致を必須とし、失敗時は公開しない。
+生成中は `.partial`、完了後に指定名へrenameし、`.bin.json` に設定・操作数を記録する。
 
-`A74TD001` のバイナリ形式はlittle endian。
-紙は各エピソードに1回だけ保存し、各サンプルでは並び・目標・global特徴・actionだけを
-保存する。Python側はmmapで読むので、全観測をRAMへ展開しない。
-1サンプル276 bytesで、100seedは概ね520万サンプル・1.45 GB。
+新形式は `A74TD004`、little endian。旧形式の読み込みや旧教師の選択肢はない。
 
-- 全体header: magic 8 bytes、episode数 u64、design ID u8（basic=0、frequent_four=1）。
-- episode header: seed u64、sample数 u32、plates U8[192,64]。
-- sample: positions U8[192]、target U8[64]、global F32[4]、action u32。
-- 読み込み時に紙・並び・目標をNNUE用のU8観測へ変換し、actionを2305行動へ写像する。
-  保存形式は変更していないので、既存の教師データを再生成する必要はない。
+- Header 32 bytes: magic 8、episode数 u64、design_iterations u64、design_beam_depth u64。
+- Episode header 140 bytes: seed u64、sample数 u32、窓の割り当て U8[64]、色反転 U8[64]。
+- Sample 99 bytes: order U8[8,9]、target U8[8]、global F32[4]、group U8[1]、action u16。
 
-## 学習とアーキテクチャ比較
+目標は窓の割り当てと色反転を適用済みの8ビット整数。
+紙の模様は全グループ共通の階段構造なので、モデル入力へ繰り返し保存しない。
+グループの処理順は環境が0→1→…→7に固定する。
+行動は現在のグループの `paper*9 + depth` と、81のグループ終了（計82行動）。
+グループ終了は紙操作を行わずに次のグループへ進み、グループ7の終了で公式Finishする。
+空の操作列のグループにも終了サンプルを保存する。1注文につき終了は8サンプル。
+紙操作が上限へ達した場合は、途中のグループでも注文全体を強制Finishする。
+
+目標に途中で一致しても、テーブルが指定した並びまで操作を続けてからグループ終了する。
+これにより次注文への教師の状態遷移を維持する。終了判断もBC/PPOで学習するが、
+どのグループを処理するかは学習対象にしない。
+
+## BCとPPO
 
 ```bash
 uv run python3 -m ahcrl.contests.ahc074.train_supervised \
   --config contests/ahc-074/configs/supervised_train.toml
 ```
 
-PPOと同じNNUE `PPOModel.policy` に対して、2305行動のjoint logitsと教師actionの
-交差エントロピー（batch平均NLL）を最小化する。違法行動はmaskする。
-criticは学習しない。特徴構成と差分推論は[README](README.md#モデル)を参照。
-既定optimizerはModula。`--optimizer adamw` でも比較できる。
-すべてFP32で、`torch.compile` の有無は `--compile` / `--no-compile` で選べる。
-W&Bを使う場合は `--wandb-enabled` を加える。既定ではローカルに記録する。
+`staircase_local_nnue_v1` のpolicyへ、現在グループの合法行動mask付き82行動logitsの
+交差エントロピーを適用する。criticはBCでは学習しない。
+actorは現在グループの観測だけを選び、全グループ共通のNNで処理する。
+特徴は目標で条件付けした隣接関係10個、目標1個、
+各窓の見えている紙・表示色・目標色8個の計19個。グループID特徴は使わない。
+グループ終了headには局所hiddenとglobal特徴を渡す。
+criticは全グループhiddenの平均・現在グループhidden・global特徴を使う。
+PPOのlog probability、entropy、ratioもBCと同じ82択の分布から計算し、
+グループ間のsoftmaxやグループ選択の損失は存在しない。
+FP32で学習し、既定optimizerはModula、AdamWも選択可能。
 
-train/validationは入力seed単位で分割し、評価用seedは両方から除く。
-`split.json` に分割・データのSHA256を記録する。再開時も同じデータと分割を確認する。
-1 epochはデータ全体の1巡ではなく、`steps_per_epoch × batch_size` 個の復元抽出。
-validationも固定seedの復元抽出で同じサンプルを毎回比較する。
+1 epochは `steps_per_epoch × batch_size` 個の復元抽出で、データ全体の1巡ではない。
+本番configは20 epoch×5,000更新、batch size 256。
+train/validationはseed単位に分割し、評価seedを両方から除く。
+`split.json` に分割とデータSHA256を記録し、再開時も一致を検証する。
+W&Bの横軸は `train/optimizer_steps`。`train/env_steps` は抽出したサンプル数で、
+評価環境のstep数は `eval/env_steps` に別記する。
 
-W&Bの横軸は累積optimizer更新数 `train/optimizer_steps`。
-学習指標は既定50更新ごと（`log_interval_steps`）に、その区間の平均を記録する。
-`--log-interval-steps 1` なら毎更新記録する。再開後も更新数を引き継ぐ。
-`global_step` は消費した学習サンプル数で、optimizer更新数とは異なる。
+各epoch末にvalidation NLL、紙・深さ・行動の一致率を保存する。
+`eval_interval_epochs` ごとと最終epochには未学習seedの全注文を実行して、
+公式スコア・誤注文・操作数・成功率・推論時間・ビジュアライザ用入出力を保存する。
+本番configの評価は300seed。推論時も各グループの終了を明示的に選択する。
 
-既定は20 epoch × 1,000更新 = 20,000更新、batch size 256なので
-計5,120,000サンプルを抽出する。データ全体を20周する意味ではない。
-validationは各epoch末に最大32 batch（8,192サンプル）で行う。
-実スコアのevalも既定では各epoch末（1,000更新ごと）と最終epochに行い、
-固定の未学習4seedについて各1024注文をgreedy実行する。
-`eval_interval_epochs` を増やせば実スコアevalの間隔を変更できる。
-
-各epoch末には以下も `metrics.jsonl` と標準出力へ保存する。
-
-- train/validationのNLL、紙選択精度、予測actionの挿入位置精度（Finishを除く）、action完全一致率。
-- 指定間隔と最終epochで、未学習seedの全1024注文をgreedy評価した絶対スコア、
-  誤注文数、操作数、推論回数、推論時間、seed別スコア。
-- 評価時の公式ビジュアライザ用入出力。
-
-教師と同じ結果になる別の操作もあるため、完全一致率だけで判断せず、
-`eval/score_mean`（低いほど良い）と誤注文数を重視する。
-
-同じデータ・学習量・評価seedで幅などを変えて比較できる。
+保存先は `checkpoint_latest.pt`、`checkpoint_best_nll.pt`、`checkpoint_best_score.pt`。
+再開は `--resume-dir RUN_DIR --epochs 40`。
+旧4窓モデルや649行動モデルのcheckpointは使用しない。
 
 ```bash
-uv run python3 -m ahcrl.contests.ahc074.train_supervised \
-  --config contests/ahc-074/configs/supervised_train.toml \
-  --model-accumulator-dim 128 --model-hidden-dim 16 \
-  --artifact-dir contests/ahc-074/artifacts/supervised_nnue128_16
-```
+uv run python3 -m ahcrl.contests.ahc074.train_ppo \
+  --config contests/ahc-074/configs/ppo_train.toml \
+  --init-checkpoint RUN_DIR/checkpoint_best_score.pt
 
-保存ファイルは `checkpoint_latest.pt`、validation NLLが最良の
-`checkpoint_best_nll.pt`、評価スコアが最良の `checkpoint_best_score.pt`。
-途中再開は `--resume-dir RUN_DIR --epochs 40`。
-再開も別runディレクトリへ保存し、最良checkpointを引き継ぐ。
-同一checkpointを既存 `evaluate` で評価でき、PPOの `--init-checkpoint` にも渡せる
-（`model_accumulator_dim`と`model_hidden_dim`はcheckpointと揃える）。
-
-```bash
 uv run python3 -m ahcrl.contests.ahc074.evaluate \
   --checkpoint RUN_DIR/checkpoint_best_score.pt \
   --seed-start 2000000 --num-seeds 4 --num-envs 4 \
   --output-dir contests/ahc-074/artifacts/final_evaluation
 ```
 
-アーキテクチャ選択には既定の1000000番台、最後の確認には別の2000000番台などを使う。
-教師も同じseedで比較できる。
-
-```bash
-cargo run --release --manifest-path contests/ahc-074/rl-tools/Cargo.toml \
-  --bin evaluate_teacher -- --seed-start 2000000 --num-seeds 4 \
-  --output-dir contests/ahc-074/artifacts/final_teacher_evaluation
-```
+モデル幅と探索設定をBC/PPOで揃える。PPOも同じ紙・観測・82行動・固定グループ順を使う。
+`evaluate --baseline` は可視の不一致紙を奥へ送る単純な比較方策。
+テーブル教師自体の評価はRustの `evaluate_teacher` を使う。
 
 ## 動作確認
 
 ```bash
 cargo run --release --manifest-path contests/ahc-074/rl-tools/Cargo.toml \
-  --bin generate_teacher_data -- --num-seeds 4 \
+  --bin generate_teacher_data -- --num-seeds 3 \
+  --design-iterations 32 --design-beam-depth 0 \
   --output contests/ahc-074/artifacts/teacher_smoke.bin
 uv run python3 -m ahcrl.contests.ahc074.train_supervised \
   --config contests/ahc-074/configs/supervised_smoke.toml
 make contest-check CONTEST=ahc-074
-uv run pytest tests/ahcrl/contests/test_ahc074_supervised.py
+uv run pytest tests/ahcrl/contests/test_ahc074_model.py \
+  tests/ahcrl/contests/test_ahc074_supervised.py \
+  tests/ahcrl/contests/test_ahc074_train_ppo.py
 ```
 
-smoke設定は2 minibatchのみ、評価時の操作上限は1。パイプラインの検証専用であり、
-モデル性能を比較する評価には使わない。本実験では操作上限384を使う。
+smokeは2 minibatchと短い操作上限による接続確認で、学習性能を示す実験ではない。
 
-2026-10-30の移行前のローカル測定:
+## 2026-11-01: 固定グループ順への移行
 
-- 付属100入力を対話用 `teacher` と公式 `tester` で実行し、すべて正常終了。
-  testerを含む壁時計時間は平均0.047秒、最大0.061秒、平均絶対スコア52,245.53。
-  2秒には十分余裕があるが、AtCoder上の実測値ではない。
-- seed 1000000〜1000003の教師は公式採点で全件誤注文0、平均スコア52,379.75。
-- 4seedから209,250サンプルを生成し、短い学習→評価→checkpoint保存を確認。
-  この短い学習でモデルの強さはまだ検証していない。
-
-2026-10-31のNNUE移行検証では、RTX 5070 Tiで既定の256/32次元を使い、
-compiled BC→PPOへの重み読込→rollout・更新→全1024注文のsmoke評価→保存まで確認した。
-差分推論はCPU/GPUとも全計算と照合し、compiled PPO backwardも参照実装の勾配と照合した。
-smokeの短い学習ではモデルの実力や旧MLPに対するスコア改善は判断できない。
+グループ間でsoftmaxしていた649行動のBC/PPOを廃止し、現在のグループ内だけの
+82行動を学習する。データは `A74TD004` に変更した。
+既存の `A74TD002` 本番500seedとsmoke3seedは、操作列を変えず、
+各グループ終了サンプルを挿入して移行した。紙設計と公式操作数は維持する。
+旧形式や旧checkpointから学習をresumeする互換処理は用意していない。
