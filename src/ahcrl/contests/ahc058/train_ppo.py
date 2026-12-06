@@ -16,7 +16,6 @@ from ahcrl.contests.ahc058.encoder import ACTION_COUNT, NUM_FEATURES
 from ahcrl.contests.ahc058.model import PPOModel
 from ahcrl.contests.ahc061.train_ppo import ProximalPolicyEWMA, RunningRewardScaler
 from ahcrl.envs import RustVecEnv, cargo_server_command
-from ahcrl.nn.modula import validate_modula_graph
 from ahcrl.training import (
     FP32MasterWeights,
     HybridModularOptimizer,
@@ -51,7 +50,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "seed_stride": 1,
     "device": "auto",
     "compile": True,
-    "lr": 0.3,
+    "lr": 0.00088296365,
     "lr_warmup": True,
     "lr_warmup_fraction": 0.1,
     "optimizer": "modula",
@@ -375,8 +374,6 @@ def main() -> None:
     torch.manual_seed(args.seed_start)
     np.random.seed(args.seed_start)
     raw_model = create_model(args, device)
-    if args.optimizer == "modula":
-        print(f"modula input sensitivity: {validate_modula_graph(raw_model.modula_graph()):g}")
     master = FP32MasterWeights(raw_model)
     optimizer = build_optimizer(model=raw_model, master_weights=master, config=vars(args))
     if (

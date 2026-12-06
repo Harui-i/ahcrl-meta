@@ -4,14 +4,7 @@ import torch
 from torch import nn
 
 from ahcrl.contests.ahc058.encoder import ACTION_COUNT, NUM_FEATURES
-from ahcrl.nn.modula import (
-    ModulaGraphNode,
-    ModularLinear,
-    ModularReadoutLinear,
-    ModularSequential,
-    module_to_modula_graph,
-    validate_modula_graph,
-)
+from ahcrl.nn.modula import ModularLinear, ModularReadoutLinear
 
 
 class _MLP(nn.Module):
@@ -25,7 +18,7 @@ class _MLP(nn.Module):
             if readout
             else ModularLinear(channels, output)
         )
-        self.layers = ModularSequential(*layers)
+        self.layers = nn.Sequential(*layers)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.layers(x)
@@ -36,16 +29,6 @@ class PPOModel(nn.Module):
         super().__init__()
         self.policy = _MLP(channels, blocks, ACTION_COUNT, readout=True)
         self.value = _MLP(channels, blocks, 1, readout=True)
-        validate_modula_graph(self.modula_graph())
-
-    def modula_graph(self) -> ModulaGraphNode:
-        return ModulaGraphNode(
-            "parallel",
-            (
-                module_to_modula_graph(self.policy, "policy"),
-                module_to_modula_graph(self.value, "value"),
-            ),
-        )
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return self.policy(x), self.value(x).squeeze(-1)

@@ -108,22 +108,32 @@ impl Ahc058Env {
         for level in 0..LEVELS {
             for id in 0..MACHINES {
                 let offset = (level * MACHINES + id) * FEATURE_COUNT;
-                let cost = self.input.C[level][id] as f64;
-                values[offset] = (cost.max(1.0).log10() / 12.0) as f32;
-                values[offset + 1] = (self.powers[level][id].max(1) as f64).log10() as f32 / 8.0;
-                values[offset + 2] = (self.counts[level][id].max(1) as f64).log10() as f32 / 20.0;
+                let next_cost =
+                    (self.input.C[level][id] as u128).saturating_mul(self.powers[level][id] + 1);
+                values[offset] = ((next_cost.max(1) as f64).log10() / 15.0).clamp(0.0, 1.0) as f32;
+                values[offset + 1] =
+                    (((self.powers[level][id] as f64) + 1.0).log2() / 9.0).clamp(0.0, 1.0) as f32;
+                values[offset + 2] =
+                    ((self.counts[level][id].max(1) as f64).log10() / 20.0).clamp(0.0, 1.0) as f32;
                 values[offset + 3] = if level == 0 {
-                    (self.input.A[id] as f32).log10() / 2.0
+                    ((self.input.A[id] as f32).log10() / 2.0).clamp(0.0, 1.0)
                 } else {
                     0.0
                 };
             }
         }
+        let production = (0..MACHINES).fold(0_u128, |acc, id| {
+            acc.saturating_add(
+                (self.input.A[id] as u128)
+                    .saturating_mul(self.counts[0][id])
+                    .saturating_mul(self.powers[0][id]),
+            )
+        });
         let base = LEVELS * MACHINES * FEATURE_COUNT;
-        values[base] = (self.log_apples() as f32 / 80.0).clamp(0.0, 1.0);
-        values[base + 1] = self.turn as f32 / self.input.T.max(1) as f32;
-        values[base + 2] = self.apples.min(i64::MAX as u128) as f32 / 1e12;
-        values[base + 3] = (self.apples as f64).log10().clamp(0.0, 38.0) as f32 / 38.0;
+        values[base] = (self.log_apples() as f32 / 128.0).clamp(0.0, 1.0);
+        values[base + 1] = (self.turn as f32 / self.input.T.max(1) as f32).clamp(0.0, 1.0);
+        values[base + 2] = (((production as f64) + 1.0).log2() as f32 / 128.0).clamp(0.0, 1.0);
+        values[base + 3] = ((self.apples.max(1) as f64).log10() as f32 / 38.0).clamp(0.0, 1.0);
         values
     }
 }
@@ -239,5 +249,30 @@ mod tests {
         assert!(error.is_empty(), "{error}");
         assert_eq!(env.score(), official_score);
         assert!((total_reward * 100_000.0 - official_score as f64).abs() < 0.5);
+    }
+
+    #[test]
+    fn features_are_bounded_and_distinguish_zero_and_one_power() {
+        let mut env = Ahc058Env::new(gen(0));
+        let before = env.features();
+        assert_eq!(before.len(), OBS_SIZE);
+        assert!(before
+            .iter()
+            .all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        assert_eq!(before[1], 0.0);
+
+        env.step(0).unwrap();
+        let after = env.features();
+        assert!(after
+            .iter()
+            .all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        assert!(after[1] > before[1]);
+        assert!(after[0] > before[0]);
+
+        env.apples = u128::MAX;
+        let huge = env.features();
+        assert!(huge
+            .iter()
+            .all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
     }
 }

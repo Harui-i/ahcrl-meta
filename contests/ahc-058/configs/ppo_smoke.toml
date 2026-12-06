@@ -11,7 +11,8 @@ artifact_dir = "contests/ahc-058/artifacts/ppo"
 checkpoint_interval_updates = 1
 
 [ppo]
-lr = 0.3
+# ahc-061のmass/sensitivity廃止後のlrスケールに合わせて調整。docs/modula_lr_migration.mdを参照。
+lr = 0.00088296365
 lr_warmup = true
 lr_warmup_fraction = 0.1
 optimizer = "modula"
