@@ -231,3 +231,12 @@ def test_bounded_diagonal_unit_update_respects_small_radius() -> None:
     assert torch.equal(
         geometry.dualize(torch.tensor([-2.0, 0.0, 3.0])), torch.tensor([-0.125, 0.0, 0.125])
     )
+
+
+def test_rmsnorm_weight_is_classified_as_bounded_diagonal() -> None:
+    norm = nn.RMSNorm(8)
+    specs = build_modula_parameter_specs(norm)
+    assert len(specs) == 1
+    assert specs[0].name == "weight"
+    assert specs[0].role == "bounded"
+    assert specs[0].geometry == BoundedDiagonalGeometry(radius=1.0, center=1.0)

@@ -43,3 +43,4 @@ tags = ["ahc058", "ppo-ewma", "ewma", "smoke"]
 [model]
 channels = 32
 blocks = 2
+heads = 4

@@ -155,6 +155,8 @@ class HybridModularOptimizer:
         self._cuda_graph_enabled = False
         self._modular_cuda_graph: torch.cuda.CUDAGraph | None = None
         self._modular_graph_gradients: dict[str, torch.Tensor] = {}
+        self._modular_graph_neg_lr: torch.Tensor | None = None
+        self._modular_graph_decay: torch.Tensor | None = None
 
     def enable_cuda_graph(self) -> None:
         """Use CUDA graph replay for non-diagnostic modular updates on CUDA."""
@@ -171,6 +173,9 @@ class HybridModularOptimizer:
         return buffer
 
     def _apply_modular_graph_updates(self) -> None:
+        assert self._modular_graph_neg_lr is not None
+        neg_lr = self._modular_graph_neg_lr
+        decay = self._modular_graph_decay
         for spec in self.specs:
             if spec.role != "modular" or spec.geometry is None:
                 continue
@@ -181,7 +186,9 @@ class HybridModularOptimizer:
                 continue
             direction = self._modular_direction(gradient, buffer)
             dualized = spec.geometry.dualize(direction)
-            parameter.mul_(1.0 - self.lr * self.weight_decay).add_(dualized, alpha=-self.lr)
+            if decay is not None:
+                parameter.mul_(decay)
+            parameter.addcmul_(dualized, neg_lr)
             if self.project_enabled:
                 parameter.copy_(spec.geometry.project(parameter))
 
@@ -201,7 +208,22 @@ class HybridModularOptimizer:
         ):
             self._modular_cuda_graph = None
             self._modular_graph_gradients.clear()
+            self._modular_graph_neg_lr = None
+            self._modular_graph_decay = None
         if self._modular_cuda_graph is None:
+            first_param = self.parameters_by_name[active_specs[0].name]
+            self._modular_graph_neg_lr = torch.tensor(
+                -self.lr, device=first_param.device, dtype=first_param.dtype
+            )
+            self._modular_graph_decay = (
+                torch.tensor(
+                    1.0 - self.lr * self.weight_decay,
+                    device=first_param.device,
+                    dtype=first_param.dtype,
+                )
+                if self.weight_decay != 0.0
+                else None
+            )
             self._modular_graph_gradients = {}
             for spec in active_specs:
                 gradient = self.parameters_by_name[spec.name].grad
@@ -242,6 +264,10 @@ class HybridModularOptimizer:
             graph.replay()
             return True
 
+        assert self._modular_graph_neg_lr is not None
+        self._modular_graph_neg_lr.fill_(-self.lr)
+        if self._modular_graph_decay is not None:
+            self._modular_graph_decay.fill_(1.0 - self.lr * self.weight_decay)
         for spec in active_specs:
             gradient = self.parameters_by_name[spec.name].grad
             assert gradient is not None

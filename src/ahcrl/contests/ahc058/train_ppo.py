@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -79,6 +81,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "checkpoint_interval_updates": 20,
     "model_channels": 128,
     "model_blocks": 2,
+    "model_heads": 4,
     "wandb_enabled": False,
     "wandb_project": "ahcrl-meta-ahc058",
     "wandb_entity": None,
@@ -98,11 +101,17 @@ WANDB_KEYS = {
 
 
 def create_model(args: argparse.Namespace, device: torch.device) -> PPOModel:
-    return PPOModel(args.model_channels, args.model_blocks).to(device)
+    return PPOModel(args.model_channels, args.model_blocks, args.model_heads).to(device)
 
 
 def _tensor(array: np.ndarray, device: torch.device) -> torch.Tensor:
     return torch.from_numpy(array.copy()).to(device=device, dtype=torch.float32)
+
+
+def _autocast(device: torch.device) -> contextlib.AbstractContextManager[Any]:
+    if device.type == "cuda":
+        return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+    return contextlib.nullcontext()
 
 
 def _learning_rate(args: argparse.Namespace, global_step: int) -> float:
@@ -140,7 +149,8 @@ def _make_buffer(args: argparse.Namespace) -> RolloutBuffer:
 
 
 def collect_rollout(
-    model: nn.Module,
+    policy_fn: Callable[[torch.Tensor], torch.Tensor],
+    value_fn: Callable[[torch.Tensor], torch.Tensor],
     env: RustVecEnv,
     args: argparse.Namespace,
     device: torch.device,
@@ -153,8 +163,9 @@ def collect_rollout(
     for step in range(args.rollout_steps):
         features = _tensor(obs["features"], device)
         masks = torch.from_numpy(obs["mask"].copy()).to(device=device, dtype=torch.bool)
+        with torch.inference_mode(), _autocast(device):
+            logits = policy_fn(features)
         with torch.inference_mode():
-            logits = cast(Any, model).policy_logits(features)
             dist = Categorical(logits=logits.float().masked_fill(~masks, -1e9))
             actions = dist.sample()
             logprobs = dist.log_prob(actions)
@@ -174,15 +185,16 @@ def collect_rollout(
             env.reset_done(result.done, seed_cursor, args.seed_stride)
         obs = env.obs
     stored = buffer.as_dict()
-    with torch.inference_mode():
+    with torch.inference_mode(), _autocast(device):
         next_features = _tensor(obs["features"], device)
-        next_values = cast(Any, model).value_predictions(next_features).float().cpu()
-        values = (
-            cast(Any, model)
-            .value_predictions(stored["features"].flatten(0, 1).to(device))
-            .float()
-            .cpu()
-        )
+        next_values = value_fn(next_features).squeeze(-1).float().cpu()
+        flat_features = stored["features"].flatten(0, 1)
+        # FlashAttention caps batch grid dim at 65535; chunking also keeps peak VRAM small.
+        value_chunks = [
+            value_fn(chunk.to(device)).squeeze(-1).float().cpu()
+            for chunk in flat_features.split(8192)
+        ]
+        values = torch.cat(value_chunks, dim=0)
     values = values.reshape(args.rollout_steps, args.num_envs)
     rewards = scaler.scale(stored["rewards"]) if scaler is not None else stored["rewards"]
     advantages = torch.zeros_like(rewards)
@@ -214,6 +226,7 @@ def update_model(
     device: torch.device,
     master: FP32MasterWeights,
     proximal: ProximalPolicyEWMA | None,
+    proximal_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
 ) -> dict[str, float]:
     features = rollout["features"].flatten(0, 1).to(device)
     masks = rollout["masks"].flatten(0, 1).to(device)
@@ -239,12 +252,15 @@ def update_model(
     count = 0
     for _ in range(args.epochs):
         for indices in torch.randperm(features.shape[0], device=device).split(args.minibatch_size):
-            logits, values = model(features[indices])
+            with _autocast(device):
+                logits, values = model(features[indices])
             dist = Categorical(logits=logits.float().masked_fill(~masks[indices], -1e9))
             proximal_lp = None
             if proximal is not None:
+                active_proximal = proximal_fn if proximal_fn is not None else proximal.model
+                with torch.inference_mode(), _autocast(device):
+                    pl = active_proximal(features[indices])
                 with torch.inference_mode():
-                    pl = proximal.model(features[indices])
                     proximal_lp = Categorical(
                         logits=pl.float().masked_fill(~masks[indices], -1e9)
                     ).log_prob(actions[indices])
@@ -409,7 +425,28 @@ def main() -> None:
         seed_stride=args.seed_stride,
         cwd=ROOT,
     )
+    if isinstance(optimizer, HybridModularOptimizer) and device.type == "cuda":
+        optimizer.enable_cuda_graph()
     model: nn.Module = cast(nn.Module, torch.compile(raw_model)) if args.compile else raw_model
+    policy_fn: Callable[[torch.Tensor], torch.Tensor] = (
+        cast(Callable[[torch.Tensor], torch.Tensor], torch.compile(raw_model.policy))
+        if args.compile
+        else raw_model.policy
+    )
+    value_fn: Callable[[torch.Tensor], torch.Tensor] = (
+        cast(Callable[[torch.Tensor], torch.Tensor], torch.compile(raw_model.value))
+        if args.compile
+        else raw_model.value
+    )
+    proximal_fn: Callable[[torch.Tensor], torch.Tensor] | None = (
+        None
+        if proximal is None
+        else (
+            cast(Callable[[torch.Tensor], torch.Tensor], torch.compile(proximal.model))
+            if args.compile
+            else proximal.model
+        )
+    )
     buffer = _make_buffer(args)
     saved_config = config_for_save(vars(args), runtime_keys=RUNTIME_KEYS)
     wandb_run = None
@@ -433,10 +470,10 @@ def main() -> None:
             learning_rate = _learning_rate(args, global_step)
             _set_optimizer_lr(optimizer, learning_rate)
             rollout, seed_cursor = collect_rollout(
-                model, env, args, device, scaler, seed_cursor, buffer
+                policy_fn, value_fn, env, args, device, scaler, seed_cursor, buffer
             )
             stats = update_model(
-                model, raw_model, optimizer, rollout, args, device, master, proximal
+                model, raw_model, optimizer, rollout, args, device, master, proximal, proximal_fn
             )
             global_step += args.num_envs * args.rollout_steps
             update += 1

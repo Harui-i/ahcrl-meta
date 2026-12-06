@@ -31,7 +31,7 @@ entropy_coef = 0.001
 value_coef = 5
 max_grad_norm = 0.5
 proximal_ewma = true
-proximal_ewma_com = 8192
+proximal_ewma_com = 1024
 reward_scale = false
 
 [wandb]
@@ -43,3 +43,4 @@ tags = ["ahc058", "ppo-ewma", "ewma"]
 [model]
 channels = 64
 blocks = 2
+heads = 4
