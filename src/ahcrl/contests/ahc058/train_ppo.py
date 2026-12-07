@@ -15,7 +15,7 @@ import torch
 from torch import nn
 from torch.distributions import Categorical
 
-from ahcrl.contests.ahc058.encoder import ACTION_COUNT, NUM_FEATURES
+from ahcrl.contests.ahc058.encoder import ACTION_COUNT, EPISODE_STEPS, NUM_FEATURES
 from ahcrl.contests.ahc058.model import PPOModel
 from ahcrl.contests.ahc061.train_ppo import ProximalPolicyEWMA, RunningRewardScaler
 from ahcrl.envs import RustVecEnv, cargo_server_command
@@ -147,6 +147,8 @@ def _compute_advantages(
     gae_adv = ((raw_advantages - step_mean) / (step_std + args.adv_norm_floor)).flatten()
     if args.grpo_weight <= 0.0 or args.seed_group_size <= 1:
         return gae_adv
+    if not rollout["dones"][-1].bool().all():
+        raise ValueError("GRPO requires every environment to finish on the final rollout step")
     final_scores = rollout["scores"][-1].float().to(device) / 100_000.0
     grouped = final_scores.reshape(args.num_envs // args.seed_group_size, args.seed_group_size)
     g_mean = grouped.mean(dim=1, keepdim=True)
@@ -426,8 +428,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError("lr_min_ratio must be in (0, 1]")
     if config["seed_group_size"] <= 0 or config["num_envs"] % config["seed_group_size"] != 0:
         raise ValueError("seed_group_size must be positive and divide num_envs")
+    if config["seed_group_size"] > 1:
+        if config["seed_stride"] != 1:
+            raise ValueError("seed_stride must be 1 when seed_group_size > 1")
+        if config["seed_start"] % config["seed_group_size"] != 0:
+            raise ValueError(
+                "seed_start must be a multiple of seed_group_size when seed_group_size > 1"
+            )
     if not 0.0 <= config["grpo_weight"] <= 1.0:
         raise ValueError("grpo_weight must be in [0, 1]")
+    if (
+        config["grpo_weight"] > 0.0
+        and config["seed_group_size"] > 1
+        and config["rollout_steps"] != EPISODE_STEPS
+    ):
+        raise ValueError(f"rollout_steps must equal {EPISODE_STEPS} when GRPO is enabled")
     if config["adv_norm_floor"] <= 0.0:
         raise ValueError("adv_norm_floor must be positive")
     return argparse.Namespace(**config)

@@ -66,6 +66,8 @@ impl EnvFactory for Ahc058Factory {
     }
 
     fn create(&self, seed: u64) -> Result<Self::Env, String> {
+        // Callers using seed_group_size > 1 must align seed_start to a multiple of
+        // seed_group_size with seed_stride == 1 so each consecutive group shares one input.
         let group = self.config.seed_group_size.max(1);
         Ok(Ahc058Env::new(gen(seed / group)))
     }

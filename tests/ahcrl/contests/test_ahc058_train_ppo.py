@@ -89,6 +89,25 @@ def test_learning_rate_and_entropy_schedules() -> None:
         parse_args(["--lr-warmup-fraction", "0"])
     with pytest.raises(ValueError, match="seed_group_size"):
         parse_args(["--num-envs", "6", "--seed-group-size", "4"])
+    with pytest.raises(ValueError, match="seed_stride"):
+        parse_args(["--num-envs", "4", "--seed-group-size", "2", "--seed-stride", "2"])
+    with pytest.raises(ValueError, match="seed_start"):
+        parse_args(["--num-envs", "4", "--seed-group-size", "4", "--seed-start", "10001"])
+    with pytest.raises(ValueError, match="rollout_steps"):
+        parse_args(
+            [
+                "--num-envs",
+                "4",
+                "--seed-group-size",
+                "2",
+                "--seed-start",
+                "0",
+                "--grpo-weight",
+                "0.5",
+                "--rollout-steps",
+                "128",
+            ]
+        )
 
 
 def test_compute_advantages_blends_per_step_gae_and_grpo() -> None:
@@ -98,6 +117,10 @@ def test_compute_advantages_blends_per_step_gae_and_grpo() -> None:
             "4",
             "--seed-group-size",
             "2",
+            "--seed-start",
+            "0",
+            "--rollout-steps",
+            "500",
             "--grpo-weight",
             "0.5",
             "--adv-norm-floor",
@@ -107,12 +130,17 @@ def test_compute_advantages_blends_per_step_gae_and_grpo() -> None:
     rollout = {
         "advantages": torch.tensor([[1.0, -1.0, 2.0, -2.0], [0.1, -0.1, 0.2, -0.2]]),
         "scores": torch.tensor([[0, 0, 0, 0], [5_600_000, 5_700_000, 5_500_000, 5_500_000]]),
+        "dones": torch.tensor([[0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0]]),
     }
     adv = _compute_advantages(rollout, args, torch.device("cpu"))
     assert adv.shape == (8,)
     assert torch.isfinite(adv).all()
     # Second env in group 0 scored higher than first env, so GRPO boosts it.
     assert adv[1] > adv[0] or adv[5] > adv[4]
+
+    incomplete = rollout | {"dones": torch.zeros(2, 4)}
+    with pytest.raises(ValueError, match="final rollout step"):
+        _compute_advantages(incomplete, args, torch.device("cpu"))
 
 
 def test_model_shapes_and_modula_specs() -> None:
