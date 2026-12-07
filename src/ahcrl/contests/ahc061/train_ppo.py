@@ -18,6 +18,7 @@ from ahcrl.training import (
     ENTROPY_CONFIG_DEFAULTS,
     ENTROPY_FLOAT_OPTIONAL_KEYS,
     ENTROPY_RESUME_OVERRIDE_KEYS,
+    FixedSeedEvaluation,
     FP32MasterWeights,
     HybridModularOptimizer,
     NormalizedEntropyAccumulator,
@@ -27,7 +28,9 @@ from ahcrl.training import (
     TrainingProgress,
     TrainingSeedCursor,
     WandbConfig,
+    append_evaluation_record,
     build_entropy_controller,
+    build_evaluation_metrics,
     build_optimizer,
     build_standard_ppo_metrics,
     config_for_save,
@@ -103,6 +106,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "obs_norm_epsilon": 1e-8,
     "artifact_dir": ROOT / "contests/ahc-061/artifacts/ppo",
     "checkpoint_interval_updates": 20,
+    "eval_enabled": True,
+    "eval_interval_updates": None,
+    "eval_seed_start": 0,
+    "eval_seed_num": 256,
+    "eval_seed_stride": 1,
+    "eval_temperature": 0.0,
     "model_channels": 64,
     "model_blocks": 4,
     "wandb_enabled": False,
@@ -125,6 +134,12 @@ RESUME_ALLOWED_OVERRIDE_KEYS = {
     *ENTROPY_RESUME_OVERRIDE_KEYS,
     "num_envs",
     "env_workers",
+    "eval_enabled",
+    "eval_interval_updates",
+    "eval_seed_start",
+    "eval_seed_num",
+    "eval_seed_stride",
+    "eval_temperature",
     "wandb_name",
 }
 WANDB_CONFIG_KEYS = {
@@ -757,6 +772,115 @@ def collect_rollout_double_buffered(
     return rollout, (obs_a, obs_b), timing
 
 
+def _select_eval_actions(
+    logits: torch.Tensor,
+    mask: torch.Tensor,
+    *,
+    temperature: float,
+    generator: torch.Generator | None,
+) -> np.ndarray:
+    masked_logits = logits.float().masked_fill(~mask, -1e9)
+    if temperature <= 0.0:
+        actions = masked_logits.argmax(dim=-1)
+    else:
+        probs = torch.softmax(masked_logits / temperature, dim=-1)
+        actions = torch.multinomial(probs, num_samples=1, generator=generator).squeeze(-1)
+    return actions.cpu().numpy()
+
+
+def run_fixed_seed_evaluation(
+    model: nn.Module,
+    raw_model: PPOModel,
+    eval_envs: RustVecEnv | tuple[RustVecEnv, RustVecEnv],
+    args: argparse.Namespace,
+    device: torch.device,
+    *,
+    policy_model: nn.Module | None = None,
+) -> FixedSeedEvaluation:
+    """Fast fixed-seed evaluation reusing persistent RustVecEnv(s) and compiled policy."""
+    started = time.perf_counter()
+    actor = model if policy_model is None else policy_model
+    normalizer = _observation_normalizer(model)
+    temperature = float(args.eval_temperature)
+    generator = (
+        torch.Generator(device=device).manual_seed(int(args.eval_seed_start))
+        if temperature > 0.0
+        else None
+    )
+    was_training = raw_model.training
+    raw_model.eval()
+    try:
+        if isinstance(eval_envs, tuple):
+            env_a, env_b = eval_envs
+            half = env_a.num_envs
+            seed_a = int(args.eval_seed_start)
+            seed_b = seed_a + half * int(args.eval_seed_stride)
+            obs_a = env_a.reset(seed_a, int(args.eval_seed_stride))
+            obs_b = env_b.reset(seed_b, int(args.eval_seed_stride))
+            scores_a = np.zeros(half, dtype=np.int64)
+            scores_b = np.zeros(half, dtype=np.int64)
+            with torch.inference_mode():
+                for _ in range(EPISODE_STEPS):
+                    planes_a = _obs_to_planes(obs_a, device)
+                    if normalizer is not None:
+                        planes_a = normalizer.normalize(planes_a)
+                    af_a = _to_model_tensor(obs_a["action_features"], device)
+                    mask_a = torch.from_numpy(obs_a["mask"]).to(device=device)
+                    logits_a = _model_policy_logits(actor, planes_a, af_a)
+                    env_a.step_async(
+                        _select_eval_actions(
+                            logits_a, mask_a, temperature=temperature, generator=generator
+                        )
+                    )
+
+                    planes_b = _obs_to_planes(obs_b, device)
+                    if normalizer is not None:
+                        planes_b = normalizer.normalize(planes_b)
+                    af_b = _to_model_tensor(obs_b["action_features"], device)
+                    mask_b = torch.from_numpy(obs_b["mask"]).to(device=device)
+                    logits_b = _model_policy_logits(actor, planes_b, af_b)
+                    env_b.step_async(
+                        _select_eval_actions(
+                            logits_b, mask_b, temperature=temperature, generator=generator
+                        )
+                    )
+
+                    res_a = env_a.step_wait()
+                    res_b = env_b.step_wait()
+                    obs_a = res_a.obs
+                    obs_b = res_b.obs
+                    scores_a = res_a.score
+                    scores_b = res_b.score
+            all_scores = np.concatenate((scores_a, scores_b))
+        else:
+            obs = eval_envs.reset(int(args.eval_seed_start), int(args.eval_seed_stride))
+            all_scores = np.zeros(eval_envs.num_envs, dtype=np.int64)
+            with torch.inference_mode():
+                for _ in range(EPISODE_STEPS):
+                    planes = _obs_to_planes(obs, device)
+                    if normalizer is not None:
+                        planes = normalizer.normalize(planes)
+                    af = _to_model_tensor(obs["action_features"], device)
+                    mask = torch.from_numpy(obs["mask"]).to(device=device)
+                    logits = _model_policy_logits(actor, planes, af)
+                    result = eval_envs.step(
+                        _select_eval_actions(
+                            logits, mask, temperature=temperature, generator=generator
+                        )
+                    )
+                    obs = result.obs
+                    all_scores = result.score
+    finally:
+        if was_training:
+            raw_model.train()
+
+    seed_scores = tuple(
+        (int(args.eval_seed_start) + i * int(args.eval_seed_stride), int(all_scores[i]))
+        for i in range(int(args.eval_seed_num))
+    )
+    return FixedSeedEvaluation(seed_scores, time.perf_counter() - started)
+
+
 def _learning_rate(args: argparse.Namespace, global_step: int) -> float:
     """Return the linear-warmup + cosine-decay learning rate at the current step."""
     if not args.lr_warmup and args.lr_min_ratio >= 1.0:
@@ -1271,6 +1395,60 @@ def main() -> None:
             torch.compile(proximal_ewma.model) if args.compile else proximal_ewma.model,
         )
     rollout_buffer = _make_rollout_buffer(args, device, sample_obs)
+    eval_envs: RustVecEnv | tuple[RustVecEnv, RustVecEnv] | None = None
+    if args.eval_enabled:
+        eval_env_config = {
+            "fixed_m": args.fixed_m,
+            "fixed_u": args.fixed_u,
+            "pf_particles": args.pf_particles,
+            "seed_group_size": 1,
+            "compact_obs": True,
+        }
+        if args.eval_seed_num >= 2 and args.eval_seed_num % 2 == 0:
+            eval_half = args.eval_seed_num // 2
+            eval_half_workers = (
+                max(1, (os.cpu_count() or 2) // 2)
+                if args.env_workers == 0
+                else max(1, args.env_workers // 2)
+            )
+            eval_env_a = RustVecEnv(
+                cargo_server_command(RL_TOOLS_MANIFEST),
+                eval_half,
+                config=eval_env_config,
+                workers=eval_half_workers,
+                seed_start=args.eval_seed_start,
+                seed_stride=args.eval_seed_stride,
+                cwd=ROOT,
+            )
+            try:
+                eval_env_b = RustVecEnv(
+                    cargo_server_command(RL_TOOLS_MANIFEST),
+                    eval_half,
+                    config=eval_env_config,
+                    workers=eval_half_workers,
+                    seed_start=args.eval_seed_start + eval_half * args.eval_seed_stride,
+                    seed_stride=args.eval_seed_stride,
+                    cwd=ROOT,
+                )
+            except BaseException:
+                eval_env_a.close()
+                raise
+            eval_envs = (eval_env_a, eval_env_b)
+        else:
+            eval_envs = RustVecEnv(
+                cargo_server_command(RL_TOOLS_MANIFEST),
+                args.eval_seed_num,
+                config=eval_env_config,
+                workers=args.env_workers,
+                seed_start=args.eval_seed_start,
+                seed_stride=args.eval_seed_stride,
+                cwd=ROOT,
+            )
+    eval_interval = (
+        args.checkpoint_interval_updates
+        if args.eval_interval_updates is None
+        else args.eval_interval_updates
+    )
     started = time.time()
     timing_totals = {
         "forward_seconds": 0.0,
@@ -1418,6 +1596,40 @@ def main() -> None:
             metrics |= entropy_metrics(
                 stats, entropy_coef=current_entropy_coef, entropy_update=entropy_update
             )
+            eval_suffix = ""
+            if eval_envs is not None and (
+                update % eval_interval == 0 or global_step >= args.total_steps
+            ):
+                eval_result = run_fixed_seed_evaluation(
+                    model,
+                    raw_model,
+                    eval_envs,
+                    args,
+                    device,
+                    policy_model=policy_model,
+                )
+                eval_metrics = build_evaluation_metrics(
+                    eval_result, temperature=args.eval_temperature
+                )
+                metrics |= eval_metrics
+                if checkpoint_path is not None:
+                    append_evaluation_record(
+                        args.run_dir,
+                        global_step=global_step,
+                        update=update,
+                        checkpoint_path=checkpoint_path,
+                        evaluation_config={
+                            "seed_start": args.eval_seed_start,
+                            "seed_num": args.eval_seed_num,
+                            "seed_stride": args.eval_seed_stride,
+                            "temperature": args.eval_temperature,
+                        },
+                        result=eval_result,
+                    )
+                eval_suffix = (
+                    f" eval_score_mean={eval_metrics['eval/score_mean']:.1f}"
+                    f" eval_sec={eval_metrics['eval/elapsed_sec']:.2f}"
+                )
             update_run_state(
                 args.run_dir,
                 global_step=global_step,
@@ -1432,12 +1644,18 @@ def main() -> None:
                 f"policy_loss={stats['policy_loss']:.5f} value_loss={stats['value_loss']:.5f} "
                 f"entropy={stats['entropy']:.5f} norm_ent={stats['normalized_entropy']:.4f} "
                 f"ent_coef={current_entropy_coef:.6f} lr={current_lr:.6f} "
-                f"checkpoint={checkpoint_path}",
+                f"checkpoint={checkpoint_path}{eval_suffix}",
                 flush=True,
             )
             if wandb_run is not None:
                 wandb_run.log(metrics, step=global_step)
     finally:
+        if eval_envs is not None:
+            if isinstance(eval_envs, tuple):
+                eval_envs[0].close()
+                eval_envs[1].close()
+            else:
+                eval_envs.close()
         if env_pair is not None:
             env_pair[0].close()
             env_pair[1].close()
@@ -1465,7 +1683,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             )
         elif default is None:
             arg_type: type[int] | type[float] | type[str]
-            if key in {"fixed_m", "fixed_u"}:
+            if key in {"fixed_m", "fixed_u", "eval_interval_updates"}:
                 arg_type = int
             elif key in ENTROPY_FLOAT_OPTIONAL_KEYS or key == "entropy_coef_end":
                 arg_type = float
@@ -1530,6 +1748,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError("model_channels must be divisible by four")
     if config["checkpoint_interval_updates"] <= 0:
         raise ValueError("checkpoint_interval_updates must be positive")
+    if config["eval_interval_updates"] is not None and config["eval_interval_updates"] <= 0:
+        raise ValueError("eval_interval_updates must be positive")
+    if config["eval_seed_start"] < 0:
+        raise ValueError("eval_seed_start must be non-negative")
+    if config["eval_seed_num"] <= 0:
+        raise ValueError("eval_seed_num must be positive")
+    if config["eval_seed_stride"] <= 0:
+        raise ValueError("eval_seed_stride must be positive")
+    if not math.isfinite(config["eval_temperature"]) or config["eval_temperature"] < 0.0:
+        raise ValueError("eval_temperature must be finite and non-negative")
     if config["pf_particles"] <= 0:
         raise ValueError("pf_particles must be positive")
     if not math.isfinite(config["proximal_ewma_com"]) or config["proximal_ewma_com"] <= 0.0:

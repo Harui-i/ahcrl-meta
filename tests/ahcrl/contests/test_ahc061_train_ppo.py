@@ -326,3 +326,38 @@ def test_masked_categorical_kl_matches_exact_kl_and_avoids_underflow_inf() -> No
         * (torch.log_softmax(p_logits[1, :2], dim=-1) - torch.log_softmax(q_logits[1, :2], dim=-1))
     ).sum()
     assert kl[1].item() == pytest.approx(expected_1.item(), rel=1e-5, abs=1e-5)
+
+
+def test_parse_args_supports_evaluation_section_and_validation(tmp_path: Path) -> None:
+    defaults = parse_args([])
+    assert defaults.eval_enabled is True
+    assert defaults.eval_interval_updates is None
+    assert defaults.eval_seed_start == 0
+    assert defaults.eval_seed_num == 256
+    assert defaults.eval_seed_stride == 1
+    assert defaults.eval_temperature == pytest.approx(0.0)
+
+    config_path = tmp_path / "eval.toml"
+    config_path.write_text(
+        "[evaluation]\n"
+        "enabled = true\n"
+        "interval_updates = 10\n"
+        "seed_start = 100\n"
+        "seed_num = 64\n"
+        "seed_stride = 2\n"
+        "temperature = 0.5\n"
+    )
+    args = parse_args(["--config", str(config_path)])
+    assert args.eval_enabled is True
+    assert args.eval_interval_updates == 10
+    assert args.eval_seed_start == 100
+    assert args.eval_seed_num == 64
+    assert args.eval_seed_stride == 2
+    assert args.eval_temperature == pytest.approx(0.5)
+
+    with pytest.raises(ValueError, match="eval_temperature"):
+        parse_args(["--eval-temperature", "-0.1"])
+    with pytest.raises(ValueError, match="eval_seed_num"):
+        parse_args(["--eval-seed-num", "0"])
+    with pytest.raises(ValueError, match="eval_interval_updates"):
+        parse_args(["--eval-interval-updates", "0"])
