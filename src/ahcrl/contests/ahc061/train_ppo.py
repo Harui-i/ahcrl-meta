@@ -213,17 +213,13 @@ class ProximalPolicyEWMA:
             torch._foreach_copy_(tuple(self.model_parameters), tuple(self.master_parameters))  # pyright: ignore[reportPrivateImportUsage]
 
     @torch.no_grad()
-    def update(self, source_parameters: list[nn.Parameter], *, num_steps: int = 1) -> None:
-        if num_steps <= 0:
-            raise ValueError("num_steps must be positive")
+    def update(self, source_parameters: list[nn.Parameter]) -> None:
         if len(source_parameters) <= max(self.parameter_indices, default=-1):
             raise ValueError("proximal source parameter count mismatch")
         previous_weight = self.total_weight
-        step_decay = self.decay**num_steps
-        added_weight = 1.0 if num_steps == 1 else (1.0 - step_decay) / max(1.0 - self.decay, 1e-12)
-        new_weight = added_weight + step_decay * previous_weight
-        previous_coefficient = step_decay * previous_weight / new_weight
-        current_coefficient = added_weight / new_weight
+        new_weight = 1.0 + self.decay * previous_weight
+        previous_coefficient = self.decay * previous_weight / new_weight
+        current_coefficient = 1.0 / new_weight
         if self.master_parameters:
             current_tensors = [
                 source_parameters[index].detach()
@@ -233,14 +229,7 @@ class ProximalPolicyEWMA:
             ]
             torch._foreach_mul_(self.master_parameters, previous_coefficient)  # pyright: ignore[reportPrivateImportUsage]
             torch._foreach_add_(self.master_parameters, current_tensors, alpha=current_coefficient)  # pyright: ignore[reportPrivateImportUsage]
-        if num_steps == 1:
-            self.weighted_age = self.decay * (self.weighted_age + previous_weight)
-        else:
-            # Closed-form geometric series for repeating weighted_age <- decay * (weighted_age + w)
-            # over num_steps steps with constant per-step input weight 1.
-            self.weighted_age = step_decay * (self.weighted_age + num_steps * previous_weight) + (
-                self.decay * (1.0 - step_decay) - num_steps * step_decay * (1.0 - self.decay)
-            ) / max((1.0 - self.decay) ** 2, 1e-12)
+        self.weighted_age = self.decay * (self.weighted_age + previous_weight)
         self.total_weight = new_weight
         self._copy_master_to_model()
 
@@ -875,33 +864,6 @@ def update_model(
     trust_region_stopped = False
     modula_trust_region = isinstance(optimizer, HybridModularOptimizer)
     use_normalized_entropy = args.normalized_entropy or args.entropy_target_start is not None
-    all_proximal_logits: torch.Tensor | None = None
-    all_proximal_logprobs: torch.Tensor | None = None
-    if proximal_model is not None:
-        proximal_started = time.perf_counter()
-        proximal_batch_size = min(max(int(args.minibatch_size) * 2, 2048), batch_size)
-        proximal_logits_chunks: list[torch.Tensor] = []
-        proximal_logprob_chunks: list[torch.Tensor] = []
-        with torch.inference_mode():
-            for start in range(0, batch_size, proximal_batch_size):
-                chunk = slice(start, start + proximal_batch_size)
-                if compact_rollout:
-                    assert obs_spatial is not None and obs_scalars is not None
-                    chunk_obs = reconstruct_planes(
-                        obs_spatial[chunk], obs_scalars[chunk], static_coords=static_coords
-                    )
-                else:
-                    assert observations is not None
-                    chunk_obs = observations[chunk]
-                chunk_logits = _proximal_policy_logits(proximal_model, chunk_obs)
-                chunk_dist = Categorical(
-                    logits=chunk_logits.float().masked_fill(~masks[chunk], -1e9)
-                )
-                proximal_logits_chunks.append(chunk_logits)
-                proximal_logprob_chunks.append(chunk_dist.log_prob(actions[chunk]))
-        all_proximal_logits = torch.cat(proximal_logits_chunks, dim=0)
-        all_proximal_logprobs = torch.cat(proximal_logprob_chunks, dim=0)
-        proximal_forward_seconds += time.perf_counter() - proximal_started
     for _ in range(args.epochs):
         permutation = torch.randperm(batch_size, device=device)
         for start in range(0, batch_size, minibatch_size):
@@ -927,12 +889,15 @@ def update_model(
             new_logprob = dist.log_prob(actions[index])
             proximal_logprob = None
             proximal_dist = None
-            if all_proximal_logits is not None and all_proximal_logprobs is not None:
-                proximal_logprob = all_proximal_logprobs[index]
+            if proximal_model is not None:
+                proximal_started = time.perf_counter()
                 with torch.inference_mode():
+                    proximal_logits = _proximal_policy_logits(proximal_model, minibatch_obs)
                     proximal_dist = Categorical(
-                        logits=all_proximal_logits[index].float().masked_fill(~masks[index], -1e9)
+                        logits=proximal_logits.float().masked_fill(~masks[index], -1e9)
                     )
+                    proximal_logprob = proximal_dist.log_prob(actions[index])
+                proximal_forward_seconds += time.perf_counter() - proximal_started
             policy = policy_surrogate(
                 new_logprob=new_logprob,
                 behavior_logprob=old_logprobs[index],
@@ -1001,6 +966,8 @@ def update_model(
                     ) from error
             optimizer.step()
             master_weights.copy_master_to_model()
+            if proximal_ewma is not None:
+                proximal_ewma.update(master_weights.parameters)
             with torch.no_grad():
                 totals_tensor.add_(
                     torch.stack(
@@ -1041,8 +1008,6 @@ def update_model(
             count += 1
         if trust_region_stopped:
             break
-    if proximal_ewma is not None and count > 0:
-        proximal_ewma.update(master_weights.parameters, num_steps=count)
     summary_scalars = (
         torch.cat(
             (
