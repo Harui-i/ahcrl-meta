@@ -12,7 +12,13 @@ from ahcrl.contests.ahc058.encoder import (
     NUM_FEATURES,
 )
 from ahcrl.contests.ahc058.model import PPOModel
-from ahcrl.contests.ahc058.train_ppo import DEFAULT_CONFIG, _learning_rate, parse_args
+from ahcrl.contests.ahc058.train_ppo import (
+    DEFAULT_CONFIG,
+    _compute_advantages,
+    _entropy_coef,
+    _learning_rate,
+    parse_args,
+)
 from ahcrl.nn.modula import build_modula_parameter_specs
 from ahcrl.training import FP32MasterWeights, HybridModularOptimizer, build_optimizer
 
@@ -30,11 +36,17 @@ def test_ppo_configs_and_cli_expose_modula_ewma_and_wandb() -> None:
     assert smoke.lr_warmup_fraction == 0.1
     assert smoke.model_heads == 4
     assert train.optimizer == "modula"
+    assert train.modula_project is False
     assert train.wandb_enabled is True
     assert train.gamma == 1.0
     assert train.reward_scale is False
     assert train.lr_warmup is True
-    assert train.lr_warmup_fraction == 0.1
+    assert train.lr_warmup_fraction == 0.04
+    assert train.lr_min_ratio == 0.04
+    assert train.seed_group_size == 4
+    assert train.grpo_weight == 0.35
+    assert train.model_channels == 104
+    assert train.model_blocks == 3
     assert train.model_heads == 4
     cli = parse_args(["--no-proximal-ewma", "--wandb", "--optimizer", "adamw"])
     assert cli.proximal_ewma is False
@@ -42,18 +54,65 @@ def test_ppo_configs_and_cli_expose_modula_ewma_and_wandb() -> None:
     assert cli.optimizer == "adamw"
 
 
-def test_learning_rate_warmup_is_linear_and_configurable() -> None:
-    args = parse_args(["--total-steps", "1000", "--lr", "0.2", "--lr-warmup-fraction", "0.1"])
+def test_learning_rate_and_entropy_schedules() -> None:
+    args = parse_args(
+        [
+            "--total-steps",
+            "1000",
+            "--lr",
+            "0.2",
+            "--lr-warmup-fraction",
+            "0.1",
+            "--lr-min-ratio",
+            "0.1",
+            "--entropy-coef",
+            "0.003",
+            "--entropy-coef-end",
+            "0.001",
+        ]
+    )
     assert _learning_rate(args, 0) == 0.0
     assert _learning_rate(args, 50) == pytest.approx(0.1)
     assert _learning_rate(args, 100) == pytest.approx(0.2)
-    assert _learning_rate(args, 500) == pytest.approx(0.2)
+    assert _learning_rate(args, 550) == pytest.approx(0.11)
+    assert _learning_rate(args, 1000) == pytest.approx(0.02)
 
-    no_warmup = parse_args(["--no-lr-warmup", "--lr", "0.2"])
+    assert _entropy_coef(args, 0) == pytest.approx(0.003)
+    assert _entropy_coef(args, 500) == pytest.approx(0.002)
+    assert _entropy_coef(args, 1000) == pytest.approx(0.001)
+
+    no_warmup = parse_args(["--no-lr-warmup", "--lr", "0.2", "--lr-min-ratio", "1.0"])
     assert _learning_rate(no_warmup, 0) == pytest.approx(0.2)
+    assert _learning_rate(no_warmup, 500) == pytest.approx(0.2)
 
     with pytest.raises(ValueError, match="lr_warmup_fraction"):
         parse_args(["--lr-warmup-fraction", "0"])
+    with pytest.raises(ValueError, match="seed_group_size"):
+        parse_args(["--num-envs", "6", "--seed-group-size", "4"])
+
+
+def test_compute_advantages_blends_per_step_gae_and_grpo() -> None:
+    args = parse_args(
+        [
+            "--num-envs",
+            "4",
+            "--seed-group-size",
+            "2",
+            "--grpo-weight",
+            "0.5",
+            "--adv-norm-floor",
+            "0.02",
+        ]
+    )
+    rollout = {
+        "advantages": torch.tensor([[1.0, -1.0, 2.0, -2.0], [0.1, -0.1, 0.2, -0.2]]),
+        "scores": torch.tensor([[0, 0, 0, 0], [5_600_000, 5_700_000, 5_500_000, 5_500_000]]),
+    }
+    adv = _compute_advantages(rollout, args, torch.device("cpu"))
+    assert adv.shape == (8,)
+    assert torch.isfinite(adv).all()
+    # Second env in group 0 scored higher than first env, so GRPO boosts it.
+    assert adv[1] > adv[0] or adv[5] > adv[4]
 
 
 def test_model_shapes_and_modula_specs() -> None:

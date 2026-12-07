@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import math
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -44,17 +45,20 @@ from ahcrl.training.ppo import policy_surrogate
 ROOT = Path(__file__).resolve().parents[4]
 RL_TOOLS_MANIFEST = ROOT / "contests/ahc-058/rl-tools/Cargo.toml"
 DEFAULT_CONFIG: dict[str, Any] = {
-    "num_envs": 64,
+    "num_envs": 512,
     "env_workers": 0,
-    "total_steps": 2_000_000,
-    "rollout_steps": 128,
-    "seed_start": 0,
+    "total_steps": 250_000_000,
+    "rollout_steps": 500,
+    "seed_start": 10_000,
     "seed_stride": 1,
+    "seed_group_size": 4,
+    "grpo_weight": 0.35,
     "device": "auto",
     "compile": True,
-    "lr": 0.00088296365,
+    "lr": 0.0004,
     "lr_warmup": True,
-    "lr_warmup_fraction": 0.1,
+    "lr_warmup_fraction": 0.04,
+    "lr_min_ratio": 0.04,
     "optimizer": "modula",
     "weight_decay": 0.0,
     "modula_target_kl": 0.03,
@@ -62,25 +66,27 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "modula_nesterov": True,
     "modula_diagnostics_interval": 100,
     "modula_initialize": True,
-    "modula_project": True,
+    "modula_project": False,
     # With log-apple delta rewards, gamma=1 makes the undiscounted return
     # exactly equal to log2(final apples) - log2(initial apples).
     "gamma": 1.0,
-    "gae_lambda": 0.95,
+    "gae_lambda": 1.0,
     "clip": 0.2,
-    "epochs": 1,
-    "minibatch_size": 1024,
-    "entropy_coef": 0.001,
-    "value_coef": 0.5,
+    "epochs": 2,
+    "minibatch_size": 2048,
+    "entropy_coef": 0.003,
+    "entropy_coef_end": 0.00015,
+    "value_coef": 5.0,
     "max_grad_norm": 0.5,
     "proximal_ewma": True,
-    "proximal_ewma_com": 256.0,
+    "proximal_ewma_com": 512.0,
     # Per-step normalization changes the weighting of gains over time.
     "reward_scale": False,
+    "adv_norm_floor": 0.02,
     "artifact_dir": ROOT / "contests/ahc-058/artifacts/ppo",
-    "checkpoint_interval_updates": 20,
-    "model_channels": 128,
-    "model_blocks": 2,
+    "checkpoint_interval_updates": 25,
+    "model_channels": 104,
+    "model_blocks": 3,
     "model_heads": 4,
     "wandb_enabled": False,
     "wandb_project": "ahcrl-meta-ahc058",
@@ -89,7 +95,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "wandb_mode": "online",
     "wandb_tags": [],
 }
-RUNTIME_KEYS = {"run_dir", "resume_dir", "init_checkpoint"}
+RUNTIME_KEYS = {"run_dir", "resume_dir"}
 WANDB_KEYS = {
     "wandb_enabled",
     "wandb_project",
@@ -115,11 +121,43 @@ def _autocast(device: torch.device) -> contextlib.AbstractContextManager[Any]:
 
 
 def _learning_rate(args: argparse.Namespace, global_step: int) -> float:
-    """Return the linear warm-up learning rate at the current environment step."""
-    if not args.lr_warmup:
-        return args.lr
-    warmup_steps = args.total_steps * args.lr_warmup_fraction
-    return args.lr * min(max(global_step / warmup_steps, 0.0), 1.0)
+    """Return the linear-warmup + cosine-decay learning rate at the current step."""
+    warmup_steps = args.total_steps * args.lr_warmup_fraction if args.lr_warmup else 0.0
+    if args.lr_warmup and global_step < warmup_steps:
+        return args.lr * min(max(global_step / warmup_steps, 0.0), 1.0)
+    decay_steps = max(args.total_steps - warmup_steps, 1.0)
+    progress = min(max((global_step - warmup_steps) / decay_steps, 0.0), 1.0)
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return args.lr * (args.lr_min_ratio + (1.0 - args.lr_min_ratio) * cosine)
+
+
+def _entropy_coef(args: argparse.Namespace, global_step: int) -> float:
+    """Return the linearly annealed entropy coefficient at the current step."""
+    progress = min(max(global_step / max(args.total_steps, 1), 0.0), 1.0)
+    return args.entropy_coef + (args.entropy_coef_end - args.entropy_coef) * progress
+
+
+def _compute_advantages(
+    rollout: dict[str, torch.Tensor], args: argparse.Namespace, device: torch.device
+) -> torch.Tensor:
+    """Compute per-step normalized GAE blended with same-seed GRPO group advantages."""
+    raw_advantages = rollout["advantages"].to(device)
+    step_mean = raw_advantages.mean(dim=1, keepdim=True)
+    step_std = raw_advantages.std(dim=1, unbiased=False, keepdim=True)
+    gae_adv = ((raw_advantages - step_mean) / (step_std + args.adv_norm_floor)).flatten()
+    if args.grpo_weight <= 0.0 or args.seed_group_size <= 1:
+        return gae_adv
+    final_scores = rollout["scores"][-1].float().to(device) / 100_000.0
+    grouped = final_scores.reshape(args.num_envs // args.seed_group_size, args.seed_group_size)
+    g_mean = grouped.mean(dim=1, keepdim=True)
+    g_std = grouped.std(dim=1, unbiased=False, keepdim=True)
+    grpo_adv = (
+        ((grouped - g_mean) / (g_std + 1e-3))
+        .reshape(1, args.num_envs)
+        .expand_as(raw_advantages)
+        .flatten()
+    )
+    return (1.0 - args.grpo_weight) * gae_adv + args.grpo_weight * grpo_adv
 
 
 def _set_optimizer_lr(optimizer: Any, lr: float) -> None:
@@ -227,14 +265,15 @@ def update_model(
     master: FP32MasterWeights,
     proximal: ProximalPolicyEWMA | None,
     proximal_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    entropy_coef: float | None = None,
 ) -> dict[str, float]:
+    active_entropy_coef = args.entropy_coef if entropy_coef is None else entropy_coef
     features = rollout["features"].flatten(0, 1).to(device)
     masks = rollout["masks"].flatten(0, 1).to(device)
     actions = rollout["actions"].flatten().to(device)
     old_logprob = rollout["logprobs"].flatten().to(device)
-    advantages = rollout["advantages"].flatten().to(device)
+    advantages = _compute_advantages(rollout, args, device)
     returns = rollout["returns"].flatten().to(device)
-    advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
     totals = {
         key: 0.0
         for key in (
@@ -279,7 +318,7 @@ def update_model(
                 continue
             value_loss = 0.5 * (values.float() - returns[indices]).square().mean()
             entropy = dist.entropy().mean()
-            loss = result.loss + args.value_coef * value_loss - args.entropy_coef * entropy
+            loss = result.loss + args.value_coef * value_loss - active_entropy_coef * entropy
             raw_model.zero_grad(set_to_none=True)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -302,7 +341,7 @@ def update_model(
             totals["total_loss"] += float(loss.item())
             totals["weighted_policy_loss"] += float(result.loss.item())
             totals["weighted_value_loss"] += float((args.value_coef * value_loss).item())
-            totals["entropy_loss"] += float((-args.entropy_coef * entropy).item())
+            totals["entropy_loss"] += float((-active_entropy_coef * entropy).item())
             count += 1
     return (
         {key: value / max(count, 1) for key, value in totals.items()}
@@ -363,6 +402,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "lr",
             "lr_warmup",
             "lr_warmup_fraction",
+            "lr_min_ratio",
+            "entropy_coef",
+            "entropy_coef_end",
             "epochs",
             "wandb_enabled",
             "wandb_project",
@@ -380,6 +422,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError("checkpoint_interval_updates must be positive")
     if not 0.0 < config["lr_warmup_fraction"] <= 1.0:
         raise ValueError("lr_warmup_fraction must be in (0, 1]")
+    if not 0.0 < config["lr_min_ratio"] <= 1.0:
+        raise ValueError("lr_min_ratio must be in (0, 1]")
+    if config["seed_group_size"] <= 0 or config["num_envs"] % config["seed_group_size"] != 0:
+        raise ValueError("seed_group_size must be positive and divide num_envs")
+    if not 0.0 <= config["grpo_weight"] <= 1.0:
+        raise ValueError("grpo_weight must be in [0, 1]")
+    if config["adv_norm_floor"] <= 0.0:
+        raise ValueError("adv_norm_floor must be positive")
     return argparse.Namespace(**config)
 
 
@@ -420,6 +470,7 @@ def main() -> None:
     env = RustVecEnv(
         cargo_server_command(RL_TOOLS_MANIFEST),
         args.num_envs,
+        config={"seed_group_size": args.seed_group_size},
         workers=args.env_workers,
         seed_start=args.seed_start,
         seed_stride=args.seed_stride,
@@ -468,12 +519,22 @@ def main() -> None:
         write_config(args.run_dir, saved_config)
         while global_step < args.total_steps:
             learning_rate = _learning_rate(args, global_step)
+            entropy_coef = _entropy_coef(args, global_step)
             _set_optimizer_lr(optimizer, learning_rate)
             rollout, seed_cursor = collect_rollout(
                 policy_fn, value_fn, env, args, device, scaler, seed_cursor, buffer
             )
             stats = update_model(
-                model, raw_model, optimizer, rollout, args, device, master, proximal, proximal_fn
+                model,
+                raw_model,
+                optimizer,
+                rollout,
+                args,
+                device,
+                master,
+                proximal,
+                proximal_fn,
+                entropy_coef=entropy_coef,
             )
             global_step += args.num_envs * args.rollout_steps
             update += 1
@@ -504,8 +565,10 @@ def main() -> None:
                 update=update,
                 wandb_run_id=None if wandb_run is None else wandb_run.id,
             )
+            score_mean = metrics.get("episode/score_mean", float("nan"))
             print(
                 f"update={update} step={global_step} "
+                f"score_mean={score_mean:,.1f} lr={learning_rate:.6f} "
                 f"fps={metrics['summary/fps']:.1f} entropy={stats['entropy']:.4f} "
                 f"checkpoint={checkpoint_path}",
                 flush=True,

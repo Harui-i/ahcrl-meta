@@ -1,46 +1,50 @@
 [training]
 env_workers = 0
 num_envs = 512
-total_steps = 200000000
+total_steps = 250000000
 rollout_steps = 500
-seed_start = 0
+seed_start = 10000
 seed_stride = 1
+seed_group_size = 4
 device = "cuda"
 compile = true
 artifact_dir = "contests/ahc-058/artifacts/ppo"
-checkpoint_interval_updates = 40
+checkpoint_interval_updates = 25
 
 [ppo]
-# ahc-061のmass/sensitivity廃止後のlrスケールに合わせて調整。docs/modula_lr_migration.mdを参照。
-lr = 0.00029432122
+lr = 0.0004
 lr_warmup = true
-lr_warmup_fraction = 0.1
+lr_warmup_fraction = 0.04
+lr_min_ratio = 0.04
 optimizer = "modula"
 weight_decay = 0.0
 modula_momentum = 0.95
 modula_nesterov = true
 modula_initialize = true
-modula_project = true
+modula_project = false
 modula_target_kl = 0.03
 gamma = 1.0
 gae_lambda = 1.0
 clip = 0.2
-epochs = 1
-minibatch_size = 1024
-entropy_coef = 0.001
-value_coef = 5
+epochs = 2
+minibatch_size = 2048
+entropy_coef = 0.003
+entropy_coef_end = 0.00015
+value_coef = 5.0
 max_grad_norm = 0.5
 proximal_ewma = true
-proximal_ewma_com = 1024
+proximal_ewma_com = 512.0
 reward_scale = false
+adv_norm_floor = 0.02
+grpo_weight = 0.35
 
 [wandb]
 enabled = true
 project = "ahcrl-meta-ahc058"
-name = "ahc058-ppo-ewma-com256"
-tags = ["ahc058", "ppo-ewma", "ewma"]
+name = "ahc058-ppo-ewma-grpo-ch104-blk3"
+tags = ["ahc058", "ppo-ewma", "grpo", "modula"]
 
 [model]
-channels = 64
-blocks = 2
+channels = 104
+blocks = 3
 heads = 4

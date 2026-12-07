@@ -10,16 +10,19 @@ pub const LEVELS: usize = 4;
 pub const MACHINES: usize = 10;
 pub const UPGRADE_ACTIONS: usize = LEVELS * MACHINES;
 pub const ACTION_COUNT: usize = UPGRADE_ACTIONS + 1;
-pub const FEATURE_COUNT: usize = 4;
-pub const OBS_SIZE: usize = LEVELS * MACHINES * FEATURE_COUNT + 4;
+pub const FEATURE_COUNT: usize = 16;
+pub const GLOBAL_FEATURE_COUNT: usize = 7;
+pub const OBS_SIZE: usize = LEVELS * MACHINES * FEATURE_COUNT + GLOBAL_FEATURE_COUNT;
 const NOOP: u32 = UPGRADE_ACTIONS as u32;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Ahc058EnvConfig {}
+pub struct Ahc058EnvConfig {
+    pub seed_group_size: u64,
+}
 
 pub struct Ahc058Factory {
-    _config: Ahc058EnvConfig,
+    config: Ahc058EnvConfig,
 }
 
 pub struct Ahc058Env {
@@ -36,7 +39,7 @@ impl EnvFactory for Ahc058Factory {
 
     fn from_config(config: Value) -> Result<Self, String> {
         let config = serde_json::from_value(config).map_err(|error| error.to_string())?;
-        Ok(Self { _config: config })
+        Ok(Self { config })
     }
 
     fn spec(&self) -> EnvSpec {
@@ -63,7 +66,8 @@ impl EnvFactory for Ahc058Factory {
     }
 
     fn create(&self, seed: u64) -> Result<Self::Env, String> {
-        Ok(Ahc058Env::new(gen(seed)))
+        let group = self.config.seed_group_size.max(1);
+        Ok(Ahc058Env::new(gen(seed / group)))
     }
 }
 
@@ -105,23 +109,6 @@ impl Ahc058Env {
 
     fn features(&self) -> Vec<f32> {
         let mut values = vec![0.0; OBS_SIZE];
-        for level in 0..LEVELS {
-            for id in 0..MACHINES {
-                let offset = (level * MACHINES + id) * FEATURE_COUNT;
-                let next_cost =
-                    (self.input.C[level][id] as u128).saturating_mul(self.powers[level][id] + 1);
-                values[offset] = ((next_cost.max(1) as f64).log10() / 15.0).clamp(0.0, 1.0) as f32;
-                values[offset + 1] =
-                    (((self.powers[level][id] as f64) + 1.0).log2() / 9.0).clamp(0.0, 1.0) as f32;
-                values[offset + 2] =
-                    ((self.counts[level][id].max(1) as f64).log10() / 20.0).clamp(0.0, 1.0) as f32;
-                values[offset + 3] = if level == 0 {
-                    ((self.input.A[id] as f32).log10() / 2.0).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-            }
-        }
         let production = (0..MACHINES).fold(0_u128, |acc, id| {
             acc.saturating_add(
                 (self.input.A[id] as u128)
@@ -129,11 +116,150 @@ impl Ahc058Env {
                     .saturating_mul(self.powers[0][id]),
             )
         });
+        let prod_f = (production.max(1)) as f64;
+        let apples_f = (self.apples.max(1)) as f64;
+        let log10_apples = apples_f.log10();
+        let remaining = self.input.T.saturating_sub(self.turn) as f64;
+        let comb_vals = [
+            if remaining >= 1.0 { remaining } else { 0.0 },
+            if remaining >= 2.0 {
+                remaining * (remaining - 1.0) / 2.0
+            } else {
+                0.0
+            },
+            if remaining >= 3.0 {
+                remaining * (remaining - 1.0) * (remaining - 2.0) / 6.0
+            } else {
+                0.0
+            },
+            if remaining >= 4.0 {
+                remaining * (remaining - 1.0) * (remaining - 2.0) * (remaining - 3.0) / 24.0
+            } else {
+                0.0
+            },
+        ];
+        let comb_log10 = comb_vals.map(|val| if val > 0.0 { val.log10() } else { -10.0 });
+        let mut s_proj = apples_f;
+        for id in 0..MACHINES {
+            let a_f = self.input.A[id] as f64;
+            let p0 = self.powers[0][id] as f64;
+            let p1 = self.powers[1][id] as f64;
+            let p2 = self.powers[2][id] as f64;
+            let p3 = self.powers[3][id] as f64;
+            let b0 = self.counts[0][id] as f64;
+            let b1 = self.counts[1][id] as f64;
+            let b2 = self.counts[2][id] as f64;
+            let b3 = self.counts[3][id] as f64;
+            s_proj += a_f * p0 * b0 * comb_vals[0];
+            s_proj += a_f * p0 * p1 * b1 * comb_vals[1];
+            s_proj += a_f * p0 * p1 * p2 * b2 * comb_vals[2];
+            s_proj += a_f * p0 * p1 * p2 * p3 * b3 * comb_vals[3];
+        }
+        let s_proj_safe = s_proj.max(1.0);
+        let log10_s_proj = s_proj_safe.log10();
+
+        let mut log10_gains = [[-10.0_f64; LEVELS]; MACHINES];
+        let mut max_log10_gain = -10.0_f64;
+        for (id, machine_gains) in log10_gains.iter_mut().enumerate() {
+            let log10_a = (self.input.A[id].max(1) as f64).log10();
+            let mut prefix_power_log10 = 0.0_f64;
+            for (level, (&level_comb_log10, slot)) in
+                comb_log10.iter().zip(machine_gains.iter_mut()).enumerate()
+            {
+                let log10_count = (self.counts[level][id].max(1) as f64).log10();
+                let log10_gain = if remaining > level as f64 {
+                    log10_a + prefix_power_log10 + log10_count + level_comb_log10
+                } else {
+                    -10.0
+                };
+                *slot = log10_gain;
+                if log10_gain > max_log10_gain {
+                    max_log10_gain = log10_gain;
+                }
+                prefix_power_log10 += (self.powers[level][id].max(1) as f64).log10();
+            }
+        }
+
+        let max_a = self.input.A.iter().copied().max().unwrap_or(1).max(1) as f64;
+        for (id, machine_gains) in log10_gains.iter().enumerate() {
+            let log10_a = (self.input.A[id].max(1) as f64).log10();
+            let a_ratio = (self.input.A[id].max(1) as f64 / max_a).clamp(0.0, 1.0);
+            for (level, &log10_gain) in machine_gains.iter().enumerate() {
+                let offset = (level * MACHINES + id) * FEATURE_COUNT;
+                let next_cost =
+                    (self.input.C[level][id] as u128).saturating_mul(self.powers[level][id] + 1);
+                let log10_cost = (next_cost.max(1) as f64).log10();
+                let log10_count = (self.counts[level][id].max(1) as f64).log10();
+                let affordable = next_cost <= self.apples;
+                let cost_frac = if affordable {
+                    (next_cost as f64 / apples_f).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let power_rel = if level == 0 {
+                    a_ratio
+                } else {
+                    (self.powers[level][id] as f64 / (self.powers[level - 1][id] as f64 + 1.0))
+                        .clamp(0.0, 1.0)
+                };
+                let wait_turns = if affordable {
+                    0.0
+                } else {
+                    let deficit = (next_cost - self.apples) as f64;
+                    ((1.0 + deficit / prod_f).log2() / 10.0).clamp(0.0, 1.0)
+                };
+                let growth_rate = if level == 0 {
+                    let rate = (self.input.A[id] as f64)
+                        * (self.counts[0][id] as f64)
+                        * (self.powers[0][id] as f64)
+                        / apples_f;
+                    ((1.0 + rate).log2() / 8.0).clamp(0.0, 1.0)
+                } else {
+                    let prev_cnt = (self.counts[level - 1][id].max(1)) as f64;
+                    let rate = (self.counts[level][id] as f64) * (self.powers[level][id] as f64)
+                        / prev_cnt;
+                    ((1.0 + rate).log2() / 8.0).clamp(0.0, 1.0)
+                };
+                let log10_base_cost = (self.input.C[level][id].max(1) as f64).log10();
+                values[offset] = (log10_cost / 20.0).clamp(0.0, 1.0) as f32;
+                values[offset + 1] =
+                    (((self.powers[level][id] as f64) + 1.0).log2() / 9.0).clamp(0.0, 1.0) as f32;
+                values[offset + 2] = (log10_count / 25.0).clamp(0.0, 1.0) as f32;
+                values[offset + 3] = if affordable { 1.0 } else { 0.0 };
+                values[offset + 4] =
+                    (((log10_cost - log10_apples) / 10.0) + 0.5).clamp(0.0, 1.0) as f32;
+                values[offset + 5] = wait_turns as f32;
+                values[offset + 6] =
+                    ((log10_gain - log10_cost + 2.0) / 14.0).clamp(0.0, 1.0) as f32;
+                values[offset + 7] =
+                    ((log10_gain - log10_apples + 4.0) / 16.0).clamp(0.0, 1.0) as f32;
+                values[offset + 8] = if level == 0 {
+                    (log10_a / 2.0).clamp(0.0, 1.0) as f32
+                } else if self.powers[level][id] > 0 {
+                    1.0
+                } else {
+                    0.0
+                };
+                values[offset + 9] =
+                    ((log10_gain - max_log10_gain) / 4.0 + 1.0).clamp(0.0, 1.0) as f32;
+                values[offset + 10] = growth_rate as f32;
+                values[offset + 11] = (log10_base_cost / 13.0).clamp(0.0, 1.0) as f32;
+                values[offset + 12] = cost_frac as f32;
+                values[offset + 13] = power_rel as f32;
+                values[offset + 14] =
+                    ((log10_gain - log10_s_proj + 4.0) / 6.0).clamp(0.0, 1.0) as f32;
+                values[offset + 15] =
+                    ((log10_cost - log10_s_proj + 6.0) / 8.0).clamp(0.0, 1.0) as f32;
+            }
+        }
         let base = LEVELS * MACHINES * FEATURE_COUNT;
         values[base] = (self.log_apples() as f32 / 128.0).clamp(0.0, 1.0);
         values[base + 1] = (self.turn as f32 / self.input.T.max(1) as f32).clamp(0.0, 1.0);
         values[base + 2] = (((production as f64) + 1.0).log2() as f32 / 128.0).clamp(0.0, 1.0);
-        values[base + 3] = ((self.apples.max(1) as f64).log10() as f32 / 38.0).clamp(0.0, 1.0);
+        values[base + 3] = (log10_apples as f32 / 38.0).clamp(0.0, 1.0);
+        values[base + 4] = ((remaining + 1.0).log2() / 9.0).clamp(0.0, 1.0) as f32;
+        values[base + 5] = ((1.0 + apples_f / prod_f).log2() / 10.0).clamp(0.0, 1.0) as f32;
+        values[base + 6] = (s_proj_safe.log2() / 128.0).clamp(0.0, 1.0) as f32;
         values
     }
 }

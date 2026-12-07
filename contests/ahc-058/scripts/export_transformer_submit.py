@@ -167,9 +167,9 @@ constexpr int MACHINES = 10;
 constexpr int UPGRADE_ACTIONS = LEVELS * MACHINES;
 constexpr int ACTION_COUNT = UPGRADE_ACTIONS + 1;
 constexpr int NOOP = UPGRADE_ACTIONS;
-constexpr int FEATURE_COUNT = 4;
+constexpr int FEATURE_COUNT = 16;
 constexpr int MACHINE_FEATURE_DIM = LEVELS * FEATURE_COUNT;
-constexpr int GLOBAL_FEATURES = 4;
+constexpr int GLOBAL_FEATURES = 7;
 constexpr int OBS_SIZE = LEVELS * MACHINES * FEATURE_COUNT + GLOBAL_FEATURES;
 constexpr int TOKENS = MACHINES + 1;
 constexpr int CHANNELS = @CHANNELS@;
@@ -539,28 +539,115 @@ struct State {
 
     array<float, OBS_SIZE> features(const Input& in) const {
         array<float, OBS_SIZE> v{};
-        for (int l = 0; l < LEVELS; l++) {
-            for (int j = 0; j < MACHINES; j++) {
-                int off = (l * MACHINES + j) * FEATURE_COUNT;
-                u128 next_cost = sat_mul(static_cast<u128>(in.C[l][j]), powers[l][j] + 1);
-                double nc = static_cast<double>(next_cost > 1 ? next_cost : 1);
-                v[off] = static_cast<float>(clamp(log10(nc) / 15.0, 0.0, 1.0));
-                v[off + 1] = static_cast<float>(clamp(log2(static_cast<double>(powers[l][j]) + 1.0) / 9.0, 0.0, 1.0));
-                double cnt = static_cast<double>(counts[l][j] > 1 ? counts[l][j] : 1);
-                v[off + 2] = static_cast<float>(clamp(log10(cnt) / 20.0, 0.0, 1.0));
-                v[off + 3] = (l == 0) ? clamp(static_cast<float>(log10(static_cast<float>(in.A[j])) / 2.0f), 0.0f, 1.0f) : 0.0f;
-            }
-        }
         u128 prod = 0;
         for (int j = 0; j < MACHINES; j++) {
             prod = sat_add(prod, sat_mul(sat_mul(static_cast<u128>(in.A[j]), counts[0][j]), powers[0][j]));
         }
-        int base = LEVELS * MACHINES * FEATURE_COUNT;
+        double prod_f = static_cast<double>(prod > 1 ? prod : 1);
         double ap = static_cast<double>(apples > 1 ? apples : 1);
+        double log10_apples = log10(ap);
+        double remaining = static_cast<double>(max(0, in.T - turn));
+        double comb_vals[4] = {
+            remaining >= 1.0 ? remaining : 0.0,
+            remaining >= 2.0 ? remaining * (remaining - 1.0) / 2.0 : 0.0,
+            remaining >= 3.0 ? remaining * (remaining - 1.0) * (remaining - 2.0) / 6.0 : 0.0,
+            remaining >= 4.0 ? remaining * (remaining - 1.0) * (remaining - 2.0) * (remaining - 3.0) / 24.0 : 0.0,
+        };
+        double comb_log10[4];
+        for (int l = 0; l < 4; l++) comb_log10[l] = comb_vals[l] > 0.0 ? log10(comb_vals[l]) : -10.0;
+        double s_proj = ap;
+        for (int j = 0; j < MACHINES; j++) {
+            double a_f = static_cast<double>(in.A[j]);
+            double p0 = static_cast<double>(powers[0][j]);
+            double p1 = static_cast<double>(powers[1][j]);
+            double p2 = static_cast<double>(powers[2][j]);
+            double p3 = static_cast<double>(powers[3][j]);
+            double b0 = static_cast<double>(counts[0][j]);
+            double b1 = static_cast<double>(counts[1][j]);
+            double b2 = static_cast<double>(counts[2][j]);
+            double b3 = static_cast<double>(counts[3][j]);
+            s_proj += a_f * p0 * b0 * comb_vals[0];
+            s_proj += a_f * p0 * p1 * b1 * comb_vals[1];
+            s_proj += a_f * p0 * p1 * p2 * b2 * comb_vals[2];
+            s_proj += a_f * p0 * p1 * p2 * p3 * b3 * comb_vals[3];
+        }
+        double s_proj_safe = s_proj > 1.0 ? s_proj : 1.0;
+        double log10_s_proj = log10(s_proj_safe);
+
+        double log10_gains[LEVELS][MACHINES];
+        double max_log10_gain = -10.0;
+        for (int j = 0; j < MACHINES; j++) {
+            double log10_a = log10(static_cast<double>(max(1LL, in.A[j])));
+            double prefix_power_log10 = 0.0;
+            for (int l = 0; l < LEVELS; l++) {
+                double log10_count = log10(static_cast<double>(counts[l][j] > 1 ? counts[l][j] : 1));
+                double log10_gain = (remaining > static_cast<double>(l))
+                    ? (log10_a + prefix_power_log10 + log10_count + comb_log10[l])
+                    : -10.0;
+                log10_gains[l][j] = log10_gain;
+                if (log10_gain > max_log10_gain) max_log10_gain = log10_gain;
+                prefix_power_log10 += log10(static_cast<double>(powers[l][j] > 1 ? powers[l][j] : 1));
+            }
+        }
+        double max_a = 1.0;
+        for (int j = 0; j < MACHINES; j++) max_a = max(max_a, static_cast<double>(max(1LL, in.A[j])));
+        for (int j = 0; j < MACHINES; j++) {
+            double log10_a = log10(static_cast<double>(max(1LL, in.A[j])));
+            double a_ratio = clamp(static_cast<double>(max(1LL, in.A[j])) / max_a, 0.0, 1.0);
+            for (int l = 0; l < LEVELS; l++) {
+                int off = (l * MACHINES + j) * FEATURE_COUNT;
+                u128 next_cost = sat_mul(static_cast<u128>(in.C[l][j]), powers[l][j] + 1);
+                double log10_cost = log10(static_cast<double>(next_cost > 1 ? next_cost : 1));
+                double log10_count = log10(static_cast<double>(counts[l][j] > 1 ? counts[l][j] : 1));
+                bool affordable = next_cost <= apples;
+                double cost_frac = affordable ? clamp(static_cast<double>(next_cost) / ap, 0.0, 1.0) : 1.0;
+                double power_rel = (l == 0) ? a_ratio : clamp(static_cast<double>(powers[l][j]) / (static_cast<double>(powers[l - 1][j]) + 1.0), 0.0, 1.0);
+                double wait_turns = 0.0;
+                if (!affordable) {
+                    double deficit = static_cast<double>(next_cost - apples);
+                    wait_turns = clamp(log2(1.0 + deficit / prod_f) / 10.0, 0.0, 1.0);
+                }
+                double log10_gain = log10_gains[l][j];
+                double growth_rate = 0.0;
+                if (l == 0) {
+                    double rate = static_cast<double>(in.A[j]) * static_cast<double>(counts[0][j]) * static_cast<double>(powers[0][j]) / ap;
+                    growth_rate = clamp(log2(1.0 + rate) / 8.0, 0.0, 1.0);
+                } else {
+                    double prev_cnt = static_cast<double>(counts[l - 1][j] > 1 ? counts[l - 1][j] : 1);
+                    double rate = static_cast<double>(counts[l][j]) * static_cast<double>(powers[l][j]) / prev_cnt;
+                    growth_rate = clamp(log2(1.0 + rate) / 8.0, 0.0, 1.0);
+                }
+                double log10_base_cost = log10(static_cast<double>(max(1LL, in.C[l][j])));
+                v[off] = static_cast<float>(clamp(log10_cost / 20.0, 0.0, 1.0));
+                v[off + 1] = static_cast<float>(clamp(log2(static_cast<double>(powers[l][j]) + 1.0) / 9.0, 0.0, 1.0));
+                v[off + 2] = static_cast<float>(clamp(log10_count / 25.0, 0.0, 1.0));
+                v[off + 3] = affordable ? 1.0f : 0.0f;
+                v[off + 4] = static_cast<float>(clamp(((log10_cost - log10_apples) / 10.0) + 0.5, 0.0, 1.0));
+                v[off + 5] = static_cast<float>(wait_turns);
+                v[off + 6] = static_cast<float>(clamp((log10_gain - log10_cost + 2.0) / 14.0, 0.0, 1.0));
+                v[off + 7] = static_cast<float>(clamp((log10_gain - log10_apples + 4.0) / 16.0, 0.0, 1.0));
+                if (l == 0) {
+                    v[off + 8] = static_cast<float>(clamp(log10_a / 2.0, 0.0, 1.0));
+                } else {
+                    v[off + 8] = powers[l][j] > 0 ? 1.0f : 0.0f;
+                }
+                v[off + 9] = static_cast<float>(clamp((log10_gain - max_log10_gain) / 4.0 + 1.0, 0.0, 1.0));
+                v[off + 10] = static_cast<float>(growth_rate);
+                v[off + 11] = static_cast<float>(clamp(log10_base_cost / 13.0, 0.0, 1.0));
+                v[off + 12] = static_cast<float>(cost_frac);
+                v[off + 13] = static_cast<float>(power_rel);
+                v[off + 14] = static_cast<float>(clamp((log10_gain - log10_s_proj + 4.0) / 6.0, 0.0, 1.0));
+                v[off + 15] = static_cast<float>(clamp((log10_cost - log10_s_proj + 6.0) / 8.0, 0.0, 1.0));
+            }
+        }
+        int base = LEVELS * MACHINES * FEATURE_COUNT;
         v[base] = clamp(static_cast<float>(log2(ap)) / 128.0f, 0.0f, 1.0f);
         v[base + 1] = clamp(static_cast<float>(turn) / static_cast<float>(max(1, in.T)), 0.0f, 1.0f);
         v[base + 2] = clamp(static_cast<float>(log2(static_cast<double>(prod) + 1.0)) / 128.0f, 0.0f, 1.0f);
-        v[base + 3] = clamp(static_cast<float>(log10(ap)) / 38.0f, 0.0f, 1.0f);
+        v[base + 3] = clamp(static_cast<float>(log10_apples) / 38.0f, 0.0f, 1.0f);
+        v[base + 4] = static_cast<float>(clamp(log2(remaining + 1.0) / 9.0, 0.0, 1.0));
+        v[base + 5] = static_cast<float>(clamp(log2(1.0 + ap / prod_f) / 10.0, 0.0, 1.0));
+        v[base + 6] = static_cast<float>(clamp(log2(s_proj_safe) / 128.0, 0.0, 1.0));
         return v;
     }
 
