@@ -61,31 +61,58 @@ class NormalizedEntropyAccumulator:
     """Accumulates valid-state-weighted normalized entropy across PPO minibatches."""
 
     def __init__(self) -> None:
-        self.weighted_sum = 0.0
-        self.valid_count = 0
+        self._weighted_sum: torch.Tensor | None = None
+        self._valid_count: torch.Tensor | None = None
 
     def add(self, entropy: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         """Return differentiable minibatch mean and accumulate exact valid-state totals."""
         legal_counts = mask.to(dtype=torch.int64).sum(dim=-1)
         per_sample = normalized_entropy(entropy, legal_counts)
-        valid_count = int((legal_counts >= 2).sum().item())
-        if valid_count == 0:
-            return per_sample.sum() * 0.0
+        valid_count = (legal_counts >= 2).sum()
         valid_sum = per_sample.sum()
-        self.weighted_sum += float(valid_sum.detach().item())
-        self.valid_count += valid_count
-        return valid_sum / float(valid_count)
+        if self._weighted_sum is None:
+            self._weighted_sum = valid_sum.detach().to(dtype=torch.float64)
+            self._valid_count = valid_count.detach().to(dtype=torch.int64)
+        else:
+            assert self._valid_count is not None
+            self._weighted_sum = self._weighted_sum + valid_sum.detach().to(dtype=torch.float64)
+            self._valid_count = self._valid_count + valid_count.detach().to(dtype=torch.int64)
+        denom = valid_count.clamp(min=1).to(dtype=per_sample.dtype)
+        return valid_sum / denom
+
+    @property
+    def weighted_sum(self) -> float:
+        if self._weighted_sum is None:
+            return 0.0
+        return float(self._weighted_sum.item())
+
+    @property
+    def valid_count(self) -> int:
+        if self._valid_count is None:
+            return 0
+        return int(self._valid_count.item())
 
     @property
     def mean(self) -> float | None:
-        if self.valid_count == 0:
+        count = self.valid_count
+        if count == 0:
             return None
-        return self.weighted_sum / self.valid_count
+        return self.weighted_sum / count
 
     def stats(self) -> dict[str, float]:
+        if self._weighted_sum is None or self._valid_count is None:
+            return {
+                "normalized_entropy": 0.0,
+                "normalized_entropy_valid_count": 0.0,
+            }
+        weighted_sum_value, valid_count_value = torch.stack(
+            (self._weighted_sum, self._valid_count.to(dtype=torch.float64))
+        ).tolist()
         return {
-            "normalized_entropy": 0.0 if self.mean is None else self.mean,
-            "normalized_entropy_valid_count": float(self.valid_count),
+            "normalized_entropy": (
+                0.0 if valid_count_value <= 0.0 else weighted_sum_value / valid_count_value
+            ),
+            "normalized_entropy_valid_count": valid_count_value,
         }
 
 

@@ -203,10 +203,8 @@ class ProximalPolicyEWMA:
 
     @torch.no_grad()
     def _copy_master_to_model(self) -> None:
-        for model_parameter, master_parameter in zip(
-            self.model_parameters, self.master_parameters, strict=True
-        ):
-            model_parameter.copy_(master_parameter.to(dtype=model_parameter.dtype))
+        if self.model_parameters:
+            torch._foreach_copy_(tuple(self.model_parameters), tuple(self.master_parameters))  # pyright: ignore[reportPrivateImportUsage]
 
     @torch.no_grad()
     def update(self, source_parameters: list[nn.Parameter]) -> None:
@@ -216,11 +214,15 @@ class ProximalPolicyEWMA:
         new_weight = 1.0 + self.decay * previous_weight
         previous_coefficient = self.decay * previous_weight / new_weight
         current_coefficient = 1.0 / new_weight
-        for proximal, index in zip(self.master_parameters, self.parameter_indices, strict=True):
-            current = source_parameters[index]
-            proximal.mul_(previous_coefficient).add_(
-                current.detach().float(), alpha=current_coefficient
-            )
+        if self.master_parameters:
+            current_tensors = [
+                source_parameters[index].detach()
+                if source_parameters[index].dtype == torch.float32
+                else source_parameters[index].detach().float()
+                for index in self.parameter_indices
+            ]
+            torch._foreach_mul_(self.master_parameters, previous_coefficient)  # pyright: ignore[reportPrivateImportUsage]
+            torch._foreach_add_(self.master_parameters, current_tensors, alpha=current_coefficient)  # pyright: ignore[reportPrivateImportUsage]
         self.weighted_age = self.decay * (self.weighted_age + previous_weight)
         self.total_weight = new_weight
         self._copy_master_to_model()
@@ -297,7 +299,9 @@ def _model_forward(
 
 
 def _model_policy_logits(model: nn.Module, observations: torch.Tensor) -> torch.Tensor:
-    return model.policy_logits(observations, False)  # type: ignore[attr-defined, call-arg]
+    if hasattr(model, "policy_logits"):
+        return model.policy_logits(observations, False)  # type: ignore[attr-defined, call-arg]
+    return model(observations)  # type: ignore[call-arg]
 
 
 def _proximal_policy_logits(model: nn.Module, observations: torch.Tensor) -> torch.Tensor:
@@ -307,18 +311,15 @@ def _proximal_policy_logits(model: nn.Module, observations: torch.Tensor) -> tor
 def _model_value(
     model: nn.Module, observations: torch.Tensor, critic_features: torch.Tensor
 ) -> torch.Tensor:
-    return model.value_predictions(observations, critic_features, False)  # type: ignore[attr-defined, call-arg]
+    if hasattr(model, "value_predictions"):
+        return model.value_predictions(observations, critic_features, False)  # type: ignore[attr-defined, call-arg]
+    return model(observations, critic_features).squeeze(-1)  # type: ignore[call-arg]
 
 
 def _observation_normalizer(model: nn.Module) -> RunningObservationNormalizer | None:
     original = getattr(model, "_orig_mod", model)
     normalizer = getattr(original, "observation_normalizer", None)
     return normalizer if isinstance(normalizer, RunningObservationNormalizer) else None
-
-
-def _synchronize_device(device: torch.device) -> None:
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
 
 
 def _to_model_tensor(array: np.ndarray, device: torch.device) -> torch.Tensor:
@@ -329,7 +330,7 @@ def _to_model_tensor(array: np.ndarray, device: torch.device) -> torch.Tensor:
 
 
 def _batched_value_predictions(
-    model: nn.Module,
+    value_model: nn.Module,
     observations: torch.Tensor,
     critic_features: torch.Tensor,
     args: argparse.Namespace,
@@ -339,21 +340,20 @@ def _batched_value_predictions(
     rollout_steps, num_envs = observations.shape[:2]
     flat_observations = observations.flatten(0, 1).to(device)
     flat_critic_features = critic_features.flatten(0, 1).to(device)
-    batch_size = min(max(int(args.minibatch_size), 1), flat_observations.shape[0])
+    batch_size = min(max(int(args.minibatch_size) * 4, 4096), flat_observations.shape[0])
     values: list[torch.Tensor] = []
-    elapsed = 0.0
-    for start in range(0, flat_observations.shape[0], batch_size):
-        index = slice(start, start + batch_size)
-        _synchronize_device(device)
-        started = time.perf_counter()
-        with torch.inference_mode():
-            value = _model_value(model, flat_observations[index], flat_critic_features[index])
-            if not bool(torch.isfinite(value).all().item()):
-                raise FloatingPointError("non-finite critic output after rollout")
-        _synchronize_device(device)
-        elapsed += time.perf_counter() - started
-        values.append(value.float().cpu())
-    return torch.cat(values).reshape(rollout_steps, num_envs), elapsed
+    started = time.perf_counter()
+    with torch.inference_mode():
+        for start in range(0, flat_observations.shape[0], batch_size):
+            index = slice(start, start + batch_size)
+            values.append(
+                _model_value(value_model, flat_observations[index], flat_critic_features[index])
+            )
+        stacked = torch.cat(values).float()
+        if not bool(torch.isfinite(stacked).all().item()):
+            raise FloatingPointError("non-finite critic output after rollout")
+    elapsed = time.perf_counter() - started
+    return stacked.cpu().reshape(rollout_steps, num_envs), elapsed
 
 
 def _make_rollout_buffer(
@@ -369,14 +369,12 @@ def _make_rollout_buffer(
             "critic_features": RolloutFieldSpec(
                 tuple(obs["critic_oracle"].shape[1:]), model_dtype, model_device
             ),
-            "actions": RolloutFieldSpec((), torch.int64, torch.device("cpu")),
-            "logprobs": RolloutFieldSpec((), torch.float32, torch.device("cpu")),
+            "actions": RolloutFieldSpec((), torch.int64, model_device),
+            "logprobs": RolloutFieldSpec((), torch.float32, model_device),
             "rewards": RolloutFieldSpec((), torch.float32, torch.device("cpu")),
             "dones": RolloutFieldSpec((), torch.float32, torch.device("cpu")),
             "scores": RolloutFieldSpec((), torch.int64, torch.device("cpu")),
-            "masks": RolloutFieldSpec(
-                tuple(obs["mask"].shape[1:]), torch.bool, torch.device("cpu")
-            ),
+            "masks": RolloutFieldSpec(tuple(obs["mask"].shape[1:]), torch.bool, model_device),
         },
     )
 
@@ -390,46 +388,50 @@ def collect_rollout(
     device: torch.device,
     reward_scaler: RunningRewardScaler | None,
     rollout_buffer: RolloutBuffer | None = None,
+    *,
+    policy_model: nn.Module | None = None,
+    value_model: nn.Module | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, np.ndarray], dict[str, float]]:
     if rollout_buffer is None:
         rollout_buffer = _make_rollout_buffer(args, device, obs)
     rollout_buffer.reset()
+    actor = model if policy_model is None else policy_model
+    critic = model if value_model is None else value_model
+    normalizer = _observation_normalizer(model)
     forward_seconds = 0.0
     critic_forward_seconds = 0.0
     env_step_seconds = 0.0
+    all_logits_finite = torch.tensor(True, device=device)
     for step in range(args.rollout_steps):
         encoded = _to_model_tensor(obs["planes"], device)
-        normalizer = _observation_normalizer(model)
         if normalizer is not None:
             encoded = normalizer.update_and_normalize(encoded)
         oracle = _to_model_tensor(obs["critic_oracle"], device)
         mask = torch.from_numpy(obs["mask"]).to(device=device)
         if device.type == "cpu":
             mask = mask.clone()
-        _synchronize_device(device)
         started = time.perf_counter()
         with torch.inference_mode():
-            logits = _model_policy_logits(model, encoded)
-            if not bool(torch.isfinite(logits).all().item()):
-                raise FloatingPointError("non-finite actor output during rollout")
+            logits = _model_policy_logits(actor, encoded)
+            all_logits_finite = all_logits_finite & torch.isfinite(logits).all()
             dist = Categorical(logits=logits.float().masked_fill(~mask, -1e9))
             action = dist.sample()
             logprob = dist.log_prob(action)
-        _synchronize_device(device)
+        action_cpu = action.cpu().numpy()
         forward_seconds += time.perf_counter() - started
         started = time.perf_counter()
-        result = env.step(action.cpu().numpy())
+        result = env.step(action_cpu)
         env_step_seconds += time.perf_counter() - started
         rollout_buffer.store(
             step,
             obs=encoded,
             critic_features=oracle,
-            actions=action.cpu(),
-            logprobs=logprob.float().cpu(),
+            actions=action,
+            logprobs=logprob.float(),
             rewards=torch.from_numpy(result.reward.copy()),
             dones=torch.from_numpy(result.done.astype(np.float32)),
             scores=torch.from_numpy(result.score.copy()),
-            masks=mask.cpu(),
+            masks=mask,
         )
         obs = result.obs
         if result.done.any():
@@ -437,20 +439,20 @@ def collect_rollout(
                 result.done, seed_cursor.allocate_block(args.num_envs), seed_cursor.seed_stride
             )
 
+    if not bool(all_logits_finite.item()):
+        raise FloatingPointError("non-finite actor output during rollout")
+
     next_encoded = _to_model_tensor(obs["planes"], device)
-    normalizer = _observation_normalizer(model)
     if normalizer is not None:
         next_encoded = normalizer.normalize(next_encoded)
     next_oracle = _to_model_tensor(obs["critic_oracle"], device)
     with torch.inference_mode():
-        _synchronize_device(device)
         started = time.perf_counter()
-        next_value = _model_value(model, next_encoded, next_oracle).float().cpu()
-        _synchronize_device(device)
+        next_value = _model_value(critic, next_encoded, next_oracle).float().cpu()
         critic_forward_seconds += time.perf_counter() - started
     stored = rollout_buffer.as_dict()
     stored["values"], elapsed = _batched_value_predictions(
-        model,
+        critic,
         stored["obs"],
         stored["critic_features"],
         args,
@@ -589,72 +591,64 @@ def update_model(
     masks = rollout["masks"].flatten(0, 1).to(device)
     batch_size = observations.shape[0]
     minibatch_size = min(args.minibatch_size, batch_size)
-    totals = {
-        key: 0.0
-        for key in (
-            "policy_loss",
-            "value_loss",
-            "entropy",
-            "clip_frac",
-            "weighted_policy_loss",
-            "weighted_value_loss",
-            "entropy_loss",
-            "total_loss",
-        )
-    }
+    total_keys = (
+        "policy_loss",
+        "value_loss",
+        "entropy",
+        "clip_frac",
+        "weighted_policy_loss",
+        "weighted_value_loss",
+        "entropy_loss",
+        "total_loss",
+    )
+    totals_tensor = torch.zeros(len(total_keys), device=device, dtype=torch.float64)
     norm_entropy_acc = NormalizedEntropyAccumulator()
     count = 0
     grad_norm = 0.0
     forward_seconds = 0.0
     backward_seconds = 0.0
     proximal_forward_seconds = 0.0
-    current_behavior_approx_kl_total = 0.0
+    current_behavior_approx_kl_total = torch.zeros((), device=device, dtype=torch.float64)
     current_behavior_approx_kl_count = 0
-    behavior_proximal_approx_kl_total = 0.0
-    proximal_current_kl_total = 0.0
-    proximal_behavior_ratio_sum = 0.0
-    proximal_behavior_ratio_square_sum = 0.0
-    proximal_behavior_ratio_min = float("inf")
-    proximal_behavior_ratio_max = float("-inf")
+    behavior_proximal_approx_kl_total = torch.zeros((), device=device, dtype=torch.float64)
+    proximal_current_kl_total = torch.zeros((), device=device, dtype=torch.float64)
+    proximal_behavior_ratio_sum = torch.zeros((), device=device, dtype=torch.float64)
+    proximal_behavior_ratio_square_sum = torch.zeros((), device=device, dtype=torch.float64)
+    proximal_behavior_ratio_min = torch.tensor(float("inf"), device=device, dtype=torch.float64)
+    proximal_behavior_ratio_max = torch.tensor(float("-inf"), device=device, dtype=torch.float64)
     proximal_behavior_ratio_count = 0
-    max_abs_log_ratio = 0.0
-    logits_max_abs = 0.0
-    value_max_abs = 0.0
+    max_abs_log_ratio_tensor = torch.zeros((), device=device, dtype=torch.float64)
+    logits_max_abs_tensor = torch.zeros((), device=device, dtype=torch.float64)
+    value_max_abs_tensor = torch.zeros((), device=device, dtype=torch.float64)
     trust_region_stop_count = 0
     trust_region_stopped = False
     modula_trust_region = isinstance(optimizer, HybridModularOptimizer)
+    use_normalized_entropy = args.normalized_entropy or args.entropy_target_start is not None
     for _ in range(args.epochs):
         permutation = torch.randperm(batch_size, device=device)
         for start in range(0, batch_size, minibatch_size):
             index = permutation[start : start + minibatch_size]
-            _synchronize_device(device)
             started = time.perf_counter()
             logits, value = _model_forward(model, observations[index], critic_features[index])
-            logits_max_abs = max(logits_max_abs, float(logits.float().abs().max().item()))
-            value_max_abs = max(value_max_abs, float(value.float().abs().max().item()))
-            if not bool(torch.isfinite(logits).all().item()) or not bool(
-                torch.isfinite(value).all().item()
-            ):
-                raise FloatingPointError(
-                    "non-finite PPO model output before distribution: "
-                    f"logits=({tensor_range(logits)}) value=({tensor_range(value)})"
+            with torch.no_grad():
+                logits_max_abs_tensor = torch.maximum(
+                    logits_max_abs_tensor, logits.detach().float().abs().max().to(torch.float64)
+                )
+                value_max_abs_tensor = torch.maximum(
+                    value_max_abs_tensor, value.detach().float().abs().max().to(torch.float64)
                 )
             dist = Categorical(logits=logits.float().masked_fill(~masks[index], -1e9))
             new_logprob = dist.log_prob(actions[index])
             proximal_logprob = None
             proximal_dist = None
             if proximal_model is not None:
-                _synchronize_device(device)
                 proximal_started = time.perf_counter()
                 with torch.inference_mode():
                     proximal_logits = _proximal_policy_logits(proximal_model, observations[index])
-                    if not bool(torch.isfinite(proximal_logits).all().item()):
-                        raise FloatingPointError("non-finite proximal policy logits")
                     proximal_dist = Categorical(
                         logits=proximal_logits.float().masked_fill(~masks[index], -1e9)
                     )
                     proximal_logprob = proximal_dist.log_prob(actions[index])
-                _synchronize_device(device)
                 proximal_forward_seconds += time.perf_counter() - proximal_started
             policy = policy_surrogate(
                 new_logprob=new_logprob,
@@ -665,9 +659,14 @@ def update_model(
                 max_abs_log_ratio=20.0 if modula_trust_region else None,
                 target_kl=args.modula_target_kl if modula_trust_region else None,
             )
-            max_abs_log_ratio = max(max_abs_log_ratio, float(policy.max_abs_log_ratio.item()))
+            max_abs_log_ratio_tensor = torch.maximum(
+                max_abs_log_ratio_tensor, policy.max_abs_log_ratio.to(torch.float64)
+            )
             if policy.current_behavior_approx_kl is not None:
-                current_behavior_approx_kl_total += float(policy.current_behavior_approx_kl.item())
+                current_behavior_approx_kl_total = (
+                    current_behavior_approx_kl_total
+                    + policy.current_behavior_approx_kl.to(torch.float64)
+                )
                 current_behavior_approx_kl_count += 1
             if policy.stop_reason is not None:
                 trust_region_stop_count += 1
@@ -682,15 +681,11 @@ def update_model(
             raw_entropy = dist.entropy()
             entropy = raw_entropy.mean()
             norm_entropy = norm_entropy_acc.add(raw_entropy, masks[index])
-            use_normalized_entropy = (
-                args.normalized_entropy or args.entropy_target_start is not None
-            )
             entropy_term = norm_entropy if use_normalized_entropy else entropy
             weighted_policy_loss = policy_loss
             weighted_value_loss = args.value_coef * value_loss
             entropy_loss = -active_entropy_coef * entropy_term
             loss = weighted_policy_loss + weighted_value_loss + entropy_loss
-            _synchronize_device(device)
             forward_seconds += time.perf_counter() - started
             if not bool(torch.isfinite(loss).item()):
                 log_ratio = policy.current_behavior_log_ratio
@@ -703,10 +698,8 @@ def update_model(
                 )
             raw_model.zero_grad(set_to_none=True)
             optimizer.zero_grad(set_to_none=True)
-            _synchronize_device(device)
             started = time.perf_counter()
             loss.backward()
-            _synchronize_device(device)
             backward_seconds += time.perf_counter() - started
             master_weights.copy_gradients_from_model()
             if isinstance(optimizer, HybridModularOptimizer):
@@ -727,47 +720,94 @@ def update_model(
             master_weights.copy_master_to_model()
             if proximal_ewma is not None:
                 proximal_ewma.update(master_weights.parameters)
-            for key, value_ in {
-                "policy_loss": policy_loss,
-                "value_loss": value_loss,
-                "entropy": entropy,
-                "clip_frac": (ratio.sub(1.0).abs() > args.clip).float().mean(),
-                "weighted_policy_loss": weighted_policy_loss,
-                "weighted_value_loss": weighted_value_loss,
-                "entropy_loss": entropy_loss,
-                "total_loss": loss,
-            }.items():
-                totals[key] += float(value_.item())
-            if proximal_logprob is not None and proximal_dist is not None:
-                behavior_proximal_approx_kl_total += float(
-                    (old_logprobs[index] - proximal_logprob).mean().item()
+            with torch.no_grad():
+                totals_tensor.add_(
+                    torch.stack(
+                        (
+                            policy_loss.detach(),
+                            value_loss.detach(),
+                            entropy.detach(),
+                            (ratio.sub(1.0).abs() > args.clip).float().mean(),
+                            weighted_policy_loss.detach(),
+                            weighted_value_loss.detach(),
+                            entropy_loss.detach(),
+                            loss.detach(),
+                        )
+                    ).to(torch.float64)
                 )
-                with torch.no_grad():
-                    proximal_current_kl_total += float(
-                        _masked_categorical_kl(proximal_dist, dist, masks[index]).mean().item()
+                if proximal_logprob is not None and proximal_dist is not None:
+                    behavior_proximal_approx_kl_total = behavior_proximal_approx_kl_total + (
+                        old_logprobs[index] - proximal_logprob
+                    ).mean().to(torch.float64)
+                    proximal_current_kl_total = proximal_current_kl_total + _masked_categorical_kl(
+                        proximal_dist, dist, masks[index]
+                    ).mean().to(torch.float64)
+                    importance_weight = policy.proximal_behavior_ratio
+                    proximal_behavior_ratio_sum = (
+                        proximal_behavior_ratio_sum + importance_weight.sum().to(torch.float64)
                     )
-                importance_weight = policy.proximal_behavior_ratio
-                proximal_behavior_ratio_sum += float(importance_weight.sum().item())
-                proximal_behavior_ratio_square_sum += float(importance_weight.square().sum().item())
-                proximal_behavior_ratio_min = min(
-                    proximal_behavior_ratio_min, float(importance_weight.min().item())
-                )
-                proximal_behavior_ratio_max = max(
-                    proximal_behavior_ratio_max, float(importance_weight.max().item())
-                )
-                proximal_behavior_ratio_count += importance_weight.numel()
+                    proximal_behavior_ratio_square_sum = (
+                        proximal_behavior_ratio_square_sum
+                        + importance_weight.square().sum().to(torch.float64)
+                    )
+                    proximal_behavior_ratio_min = torch.minimum(
+                        proximal_behavior_ratio_min, importance_weight.min().to(torch.float64)
+                    )
+                    proximal_behavior_ratio_max = torch.maximum(
+                        proximal_behavior_ratio_max, importance_weight.max().to(torch.float64)
+                    )
+                    proximal_behavior_ratio_count += importance_weight.numel()
             count += 1
         if trust_region_stopped:
             break
+    summary_scalars = (
+        torch.cat(
+            (
+                totals_tensor,
+                torch.stack(
+                    (
+                        current_behavior_approx_kl_total,
+                        max_abs_log_ratio_tensor,
+                        logits_max_abs_tensor,
+                        value_max_abs_tensor,
+                        behavior_proximal_approx_kl_total,
+                        proximal_current_kl_total,
+                        proximal_behavior_ratio_sum,
+                        proximal_behavior_ratio_square_sum,
+                        proximal_behavior_ratio_min,
+                        proximal_behavior_ratio_max,
+                    )
+                ),
+            )
+        )
+        .cpu()
+        .tolist()
+    )
+    totals = {
+        key: float(value) / max(count, 1)
+        for key, value in zip(total_keys, summary_scalars[: len(total_keys)], strict=True)
+    }
+    (
+        current_behavior_approx_kl_sum,
+        max_abs_log_ratio,
+        logits_max_abs,
+        value_max_abs,
+        behavior_proximal_approx_kl_sum,
+        proximal_current_kl_sum,
+        proximal_ratio_sum,
+        proximal_ratio_square_sum,
+        proximal_ratio_min,
+        proximal_ratio_max,
+    ) = (float(v) for v in summary_scalars[len(total_keys) :])
     result = (
-        {key: value / max(count, 1) for key, value in totals.items()}
+        totals
         | norm_entropy_acc.stats()
         | {
             "grad_norm": grad_norm,
             "forward_seconds": forward_seconds,
             "backward_seconds": backward_seconds,
             "proximal_forward_seconds": proximal_forward_seconds,
-            "current_behavior_approx_kl": current_behavior_approx_kl_total
+            "current_behavior_approx_kl": current_behavior_approx_kl_sum
             / max(current_behavior_approx_kl_count, 1),
             "max_abs_log_ratio": max_abs_log_ratio,
             "trust_region_stop_count": float(trust_region_stop_count),
@@ -778,21 +818,21 @@ def update_model(
     )
     if proximal_ewma is not None:
         ratio_count = max(proximal_behavior_ratio_count, 1)
-        ratio_mean = proximal_behavior_ratio_sum / ratio_count
+        ratio_mean = proximal_ratio_sum / ratio_count
         ratio_variance = max(
-            proximal_behavior_ratio_square_sum / ratio_count - ratio_mean * ratio_mean,
+            proximal_ratio_square_sum / ratio_count - ratio_mean * ratio_mean,
             0.0,
         )
         result |= {
-            "behavior_proximal_approx_kl": behavior_proximal_approx_kl_total / max(count, 1),
-            "proximal_current_kl": proximal_current_kl_total / max(count, 1),
+            "behavior_proximal_approx_kl": behavior_proximal_approx_kl_sum / max(count, 1),
+            "proximal_current_kl": proximal_current_kl_sum / max(count, 1),
             "proximal_behavior_ratio_mean": ratio_mean,
             "proximal_behavior_ratio_std": math.sqrt(ratio_variance),
-            "proximal_behavior_ratio_min": proximal_behavior_ratio_min,
-            "proximal_behavior_ratio_max": proximal_behavior_ratio_max,
-            "proximal_behavior_ratio_ess_fraction": proximal_behavior_ratio_sum**2
+            "proximal_behavior_ratio_min": proximal_ratio_min,
+            "proximal_behavior_ratio_max": proximal_ratio_max,
+            "proximal_behavior_ratio_ess_fraction": proximal_ratio_sum**2
             / max(
-                ratio_count * proximal_behavior_ratio_square_sum,
+                ratio_count * proximal_ratio_square_sum,
                 torch.finfo(torch.float64).tiny,
             ),
             "current_proximal_parameter_rms": proximal_ewma.parameter_rms(
@@ -863,6 +903,8 @@ def main() -> None:
             entropy_controller.load_state_dict(entropy_state)
         if args.total_steps <= global_step:
             raise ValueError("total_steps must exceed resumed global_step")
+    if isinstance(optimizer, HybridModularOptimizer) and device.type == "cuda":
+        optimizer.enable_cuda_graph()
     env = RustVecEnv(
         cargo_server_command(RL_TOOLS_MANIFEST),
         args.num_envs,
@@ -878,6 +920,12 @@ def main() -> None:
         cwd=ROOT,
     )
     model: nn.Module = cast(nn.Module, torch.compile(raw_model) if args.compile else raw_model)
+    policy_model: nn.Module = cast(
+        nn.Module, torch.compile(raw_model.policy) if args.compile else raw_model.policy
+    )
+    value_model: nn.Module = cast(
+        nn.Module, torch.compile(raw_model.value) if args.compile else raw_model.value
+    )
     proximal_model: nn.Module | None = None
     if proximal_ewma is not None:
         proximal_model = cast(
@@ -917,7 +965,16 @@ def main() -> None:
         )
         while global_step < args.total_steps:
             rollout, obs, rollout_timing = collect_rollout(
-                model, env, obs, seed_cursor, args, device, scaler, rollout_buffer
+                model,
+                env,
+                obs,
+                seed_cursor,
+                args,
+                device,
+                scaler,
+                rollout_buffer,
+                policy_model=policy_model,
+                value_model=value_model,
             )
             current_lr = _learning_rate(args, global_step)
             _set_optimizer_lr(optimizer, current_lr)

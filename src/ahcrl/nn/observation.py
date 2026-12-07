@@ -139,6 +139,28 @@ class RunningObservationNormalizer(nn.Module):
         self.register_buffer("count", torch.zeros((), dtype=torch.long))
         self.register_buffer("mean", torch.zeros(1, channels, 1, 1))
         self.register_buffer("m2", torch.zeros(1, channels, 1, 1))
+        self._count_int = 0
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, torch.Tensor],
+        prefix: str,
+        local_metadata: dict[str, object],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+        self._count_int = int(self.count.item())
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.normalize(x)
@@ -161,17 +183,19 @@ class RunningObservationNormalizer(nn.Module):
             mask = self.normalize_mask.to(device=batch_mean.device)
             batch_mean = torch.where(mask, batch_mean, torch.zeros_like(batch_mean))
             batch_m2 = torch.where(mask, batch_m2, torch.zeros_like(batch_m2))
-            current = int(self.count.item())
+            current = self._count_int
             if current == 0:
                 self.count.fill_(batch_count)
                 self.mean.copy_(batch_mean)
                 self.m2.copy_(batch_m2)
+                self._count_int = batch_count
             else:
                 total = current + batch_count
                 delta = batch_mean - self.mean
                 self.mean.add_(delta * batch_count / total)
                 self.m2.add_(batch_m2 + delta.square() * current * batch_count / total)
                 self.count.fill_(total)
+                self._count_int = total
         return self.normalize(x)
 
     def _variance(self) -> torch.Tensor:
