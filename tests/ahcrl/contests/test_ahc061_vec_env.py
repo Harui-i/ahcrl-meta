@@ -35,3 +35,18 @@ def test_schema_step_and_partial_reset() -> None:
         np.testing.assert_array_equal(reset[0], stepped[0])
         with create_env(seed_start=101) as expected:
             np.testing.assert_array_equal(reset[1], expected.obs["planes"][0])
+
+
+def test_seed_group_size_shares_inputs_within_group() -> None:
+    with RustVecEnv(
+        cargo_server_command(MANIFEST, release=False),
+        4,
+        config={"fixed_m": 4, "fixed_u": 3, "pf_particles": 2, "seed_group_size": 2},
+        seed_start=10,
+        seed_stride=1,
+        cwd=ROOT,
+    ) as env:
+        planes = env.obs["planes"].copy()
+        np.testing.assert_array_equal(planes[0], planes[1])
+        np.testing.assert_array_equal(planes[2], planes[3])
+        assert not np.array_equal(planes[0], planes[2])

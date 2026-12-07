@@ -51,6 +51,7 @@ from .model import PPOModel, RunningObservationNormalizer
 ROOT = Path(__file__).resolve().parents[4]
 RL_TOOLS_MANIFEST = ROOT / "contests" / "ahc-061" / "rl-tools" / "Cargo.toml"
 MODEL_DTYPE = torch.bfloat16
+EPISODE_STEPS = 100
 DEFAULT_CONFIG: dict[str, Any] = {
     "num_envs": 64,
     "env_workers": 0,
@@ -58,12 +59,17 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "rollout_steps": 128,
     "seed_start": 0,
     "seed_stride": 1,
+    "seed_group_size": 1,
+    "grpo_weight": 0.0,
     "fixed_m": None,
     "fixed_u": None,
     "pf_particles": 16,
     "device": "auto",
     "compile": True,
     "lr": 3e-4,
+    "lr_warmup": False,
+    "lr_warmup_fraction": 0.04,
+    "lr_min_ratio": 1.0,
     "optimizer": "adamw",
     "weight_decay": 0.0,
     "modula_momentum": 0.95,
@@ -78,12 +84,15 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "epochs": 4,
     "minibatch_size": 1024,
     "entropy_coef": 0.01,
+    "entropy_coef_end": None,
     **ENTROPY_CONFIG_DEFAULTS,
     "value_coef": 0.5,
     "max_grad_norm": 0.5,
     "proximal_ewma": True,
     "proximal_ewma_com": 256.0,
     "reward_scale": True,
+    "per_step_adv_norm": False,
+    "adv_norm_floor": 0.02,
     "obs_norm": True,
     "obs_norm_epsilon": 1e-8,
     "artifact_dir": ROOT / "contests/ahc-061/artifacts/ppo",
@@ -102,6 +111,11 @@ RESUME_ALLOWED_OVERRIDE_KEYS = {
     "total_steps",
     "epochs",
     "lr",
+    "lr_warmup",
+    "lr_warmup_fraction",
+    "lr_min_ratio",
+    "entropy_coef",
+    "entropy_coef_end",
     *ENTROPY_RESUME_OVERRIDE_KEYS,
     "num_envs",
     "env_workers",
@@ -476,6 +490,64 @@ def collect_rollout(
     )
 
 
+def _learning_rate(args: argparse.Namespace, global_step: int) -> float:
+    """Return the linear-warmup + cosine-decay learning rate at the current step."""
+    if not args.lr_warmup and args.lr_min_ratio >= 1.0:
+        return float(args.lr)
+    warmup_steps = args.total_steps * args.lr_warmup_fraction if args.lr_warmup else 0.0
+    if args.lr_warmup and global_step < warmup_steps:
+        return float(args.lr * min(max(global_step / max(warmup_steps, 1.0), 0.0), 1.0))
+    decay_steps = max(args.total_steps - warmup_steps, 1.0)
+    progress = min(max((global_step - warmup_steps) / decay_steps, 0.0), 1.0)
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return float(args.lr * (args.lr_min_ratio + (1.0 - args.lr_min_ratio) * cosine))
+
+
+def _set_optimizer_lr(optimizer: OptimizerLike, lr: float) -> None:
+    if isinstance(optimizer, HybridModularOptimizer):
+        optimizer.lr = lr
+    elif isinstance(optimizer, torch.optim.Optimizer):
+        for param_group in optimizer.param_groups:
+            param_group["lr"] = lr
+
+
+def _entropy_coef(args: argparse.Namespace, global_step: int) -> float:
+    if args.entropy_coef_end is None:
+        return float(args.entropy_coef)
+    progress = min(max(global_step / max(args.total_steps, 1), 0.0), 1.0)
+    return float(args.entropy_coef + (args.entropy_coef_end - args.entropy_coef) * progress)
+
+
+def _compute_advantages(
+    rollout: dict[str, torch.Tensor], args: argparse.Namespace, device: torch.device
+) -> torch.Tensor:
+    """Compute normalized GAE, optionally per-step and blended with same-seed GRPO."""
+    raw_advantages = rollout["advantages"].to(device)
+    if args.per_step_adv_norm:
+        step_mean = raw_advantages.mean(dim=1, keepdim=True)
+        step_std = raw_advantages.std(dim=1, unbiased=False, keepdim=True)
+        gae_adv = ((raw_advantages - step_mean) / (step_std + args.adv_norm_floor)).flatten()
+    else:
+        flat = raw_advantages.flatten()
+        gae_adv = (flat - flat.mean()) / (flat.std(unbiased=False) + 1e-8)
+    if args.grpo_weight <= 0.0 or args.seed_group_size <= 1:
+        return gae_adv
+    if not rollout["dones"][-1].bool().all():
+        raise ValueError("GRPO requires every environment to finish on the final rollout step")
+    num_envs = raw_advantages.shape[1]
+    final_scores = rollout["scores"][-1].float().to(device) / 100_000.0
+    grouped = final_scores.reshape(num_envs // args.seed_group_size, args.seed_group_size)
+    g_mean = grouped.mean(dim=1, keepdim=True)
+    g_std = grouped.std(dim=1, unbiased=False, keepdim=True)
+    grpo_adv = (
+        ((grouped - g_mean) / (g_std + 1e-3))
+        .reshape(1, num_envs)
+        .expand_as(raw_advantages)
+        .flatten()
+    )
+    return (1.0 - args.grpo_weight) * gae_adv + args.grpo_weight * grpo_adv
+
+
 def update_model(
     model: nn.Module,
     raw_model: PPOModel,
@@ -495,10 +567,9 @@ def update_model(
     critic_features = rollout["critic_features"].flatten(0, 1).to(device)
     actions = rollout["actions"].flatten().to(device)
     old_logprobs = rollout["logprobs"].flatten().to(device)
-    advantages = rollout["advantages"].flatten().to(device)
+    advantages = _compute_advantages(rollout, args, device)
     returns = rollout["returns"].flatten().to(device)
     masks = rollout["masks"].flatten(0, 1).to(device)
-    advantages = (advantages - advantages.mean()) / (advantages.std(unbiased=False) + 1e-8)
     batch_size = observations.shape[0]
     minibatch_size = min(args.minibatch_size, batch_size)
     totals = {
@@ -782,6 +853,7 @@ def main() -> None:
             "fixed_m": args.fixed_m,
             "fixed_u": args.fixed_u,
             "pf_particles": args.pf_particles,
+            "seed_group_size": args.seed_group_size,
         },
         workers=args.env_workers,
         seed_start=seed_cursor.allocate_block(args.num_envs),
@@ -830,8 +902,12 @@ def main() -> None:
             rollout, obs, rollout_timing = collect_rollout(
                 model, env, obs, seed_cursor, args, device, scaler, rollout_buffer
             )
+            current_lr = _learning_rate(args, global_step)
+            _set_optimizer_lr(optimizer, current_lr)
             current_entropy_coef = (
-                entropy_controller.coef if entropy_controller is not None else args.entropy_coef
+                entropy_controller.coef
+                if entropy_controller is not None
+                else _entropy_coef(args, global_step)
             )
             stats = update_model(
                 model,
@@ -912,6 +988,7 @@ def main() -> None:
                 if stat_name in stats
             }
             metrics["train/next_seed_start"] = seed_cursor.next_seed_start
+            metrics["train/lr"] = current_lr
             metrics |= entropy_metrics(
                 stats, entropy_coef=current_entropy_coef, entropy_update=entropy_update
             )
@@ -921,13 +998,14 @@ def main() -> None:
                 update=update,
                 wandb_run_id=None if wandb_run is None else wandb_run.id,
             )
+            score_mean = metrics.get("episode/score_mean", float("nan"))
             print(
                 f"update={update} step={global_step} fps={metrics['summary/fps']:.1f} "
+                f"score_mean={score_mean:.1f} "
                 f"mean_reward={metrics['train/mean_reward']:.5f} "
                 f"policy_loss={stats['policy_loss']:.5f} value_loss={stats['value_loss']:.5f} "
                 f"entropy={stats['entropy']:.5f} norm_ent={stats['normalized_entropy']:.4f} "
-                f"ent_coef={current_entropy_coef:.6f} "
-                f"critic_forward_total={timing_totals['critic_forward_seconds']:.3f} "
+                f"ent_coef={current_entropy_coef:.6f} lr={current_lr:.6f} "
                 f"checkpoint={checkpoint_path}",
                 flush=True,
             )
@@ -959,7 +1037,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             arg_type: type[int] | type[float] | type[str]
             if key in {"fixed_m", "fixed_u"}:
                 arg_type = int
-            elif key in ENTROPY_FLOAT_OPTIONAL_KEYS:
+            elif key in ENTROPY_FLOAT_OPTIONAL_KEYS or key == "entropy_coef_end":
                 arg_type = float
             else:
                 arg_type = str
@@ -1026,6 +1104,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError("pf_particles must be positive")
     if not math.isfinite(config["proximal_ewma_com"]) or config["proximal_ewma_com"] <= 0.0:
         raise ValueError("proximal_ewma_com must be finite and positive")
+    if not 0.0 < config["lr_warmup_fraction"] <= 1.0:
+        raise ValueError("lr_warmup_fraction must be in (0, 1]")
+    if not 0.0 < config["lr_min_ratio"] <= 1.0:
+        raise ValueError("lr_min_ratio must be in (0, 1]")
+    if config["seed_group_size"] <= 0 or config["num_envs"] % config["seed_group_size"] != 0:
+        raise ValueError("seed_group_size must be positive and divide num_envs")
+    if config["seed_group_size"] > 1:
+        if config["seed_stride"] != 1:
+            raise ValueError("seed_stride must be 1 when seed_group_size > 1")
+        if config["seed_start"] % config["seed_group_size"] != 0:
+            raise ValueError(
+                "seed_start must be a multiple of seed_group_size when seed_group_size > 1"
+            )
+    if not 0.0 <= config["grpo_weight"] <= 1.0:
+        raise ValueError("grpo_weight must be in [0, 1]")
+    if (
+        config["grpo_weight"] > 0.0
+        and config["seed_group_size"] > 1
+        and config["rollout_steps"] != EPISODE_STEPS
+    ):
+        raise ValueError(f"rollout_steps must equal {EPISODE_STEPS} when GRPO is enabled")
+    if config["adv_norm_floor"] <= 0.0:
+        raise ValueError("adv_norm_floor must be positive")
     build_entropy_controller(config)
     return argparse.Namespace(**config)
 

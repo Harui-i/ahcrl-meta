@@ -9,6 +9,9 @@ from ahcrl.contests.ahc061.train_ppo import (
     FP32MasterWeights,
     ProximalPolicyEWMA,
     RunningRewardScaler,
+    _compute_advantages,
+    _entropy_coef,
+    _learning_rate,
     create_model,
     parse_args,
     update_model,
@@ -205,3 +208,93 @@ def test_update_model_records_proximal_diagnostics_for_identical_policies() -> N
     assert stats["proximal_behavior_ratio_mean"] == pytest.approx(1.0)
     assert stats["proximal_behavior_ratio_std"] == pytest.approx(0.0)
     assert stats["proximal_behavior_ratio_ess_fraction"] == pytest.approx(1.0)
+
+
+def test_grpo_per_step_advantages_and_schedules() -> None:
+    args = parse_args(
+        [
+            "--num-envs",
+            "4",
+            "--rollout-steps",
+            "100",
+            "--seed-start",
+            "8",
+            "--seed-group-size",
+            "2",
+            "--grpo-weight",
+            "0.5",
+            "--per-step-adv-norm",
+            "--lr",
+            "0.001",
+            "--lr-warmup",
+            "--lr-warmup-fraction",
+            "0.1",
+            "--lr-min-ratio",
+            "0.1",
+            "--total-steps",
+            "1000",
+            "--entropy-coef",
+            "0.003",
+            "--entropy-coef-end",
+            "0.001",
+        ]
+    )
+    assert _learning_rate(args, 0) == pytest.approx(0.0)
+    assert _learning_rate(args, 50) == pytest.approx(0.0005)
+    assert _learning_rate(args, 100) == pytest.approx(0.001)
+    assert _learning_rate(args, 1000) == pytest.approx(0.0001)
+    assert _entropy_coef(args, 0) == pytest.approx(0.003)
+    assert _entropy_coef(args, 500) == pytest.approx(0.002)
+    assert _entropy_coef(args, 1000) == pytest.approx(0.001)
+
+    rollout = {
+        "advantages": torch.tensor([[1.0, -1.0, 2.0, -2.0], [0.0, 0.0, 0.0, 0.0]]),
+        "dones": torch.tensor([[0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 1.0, 1.0]]),
+        "scores": torch.tensor([[0, 0, 0, 0], [100_000, 300_000, 200_000, 200_000]]),
+    }
+    blended = _compute_advantages(rollout, args, torch.device("cpu"))
+    assert blended.shape == (8,)
+    assert blended[4] < 0.0
+    assert blended[5] > 0.0
+    assert blended[6] == pytest.approx(0.0)
+    assert blended[7] == pytest.approx(0.0)
+
+
+def test_parse_args_validates_grpo_alignment() -> None:
+    with pytest.raises(ValueError, match="seed_start"):
+        parse_args(["--num-envs", "4", "--seed-start", "3", "--seed-group-size", "2"])
+    with pytest.raises(ValueError, match="rollout_steps"):
+        parse_args(
+            [
+                "--num-envs",
+                "4",
+                "--rollout-steps",
+                "64",
+                "--seed-start",
+                "0",
+                "--seed-group-size",
+                "2",
+                "--grpo-weight",
+                "0.35",
+            ]
+        )
+
+
+def test_parse_args_validates_adaptive_entropy_options() -> None:
+    args = parse_args(
+        [
+            "--entropy-coef",
+            "0.003",
+            "--entropy-target-start",
+            "0.8",
+            "--entropy-target-end",
+            "0.3",
+            "--entropy-auto-lr",
+            "0.5",
+        ]
+    )
+    assert args.entropy_target_start == pytest.approx(0.8)
+    assert args.entropy_target_end == pytest.approx(0.3)
+    assert args.entropy_auto_lr == pytest.approx(0.5)
+    with pytest.raises(ValueError, match="entropy_target_start"):
+        parse_args(["--entropy-target-end", "0.3"])

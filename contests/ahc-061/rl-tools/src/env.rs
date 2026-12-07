@@ -607,6 +607,7 @@ pub struct Ahc061Config {
     pub fixed_m: Option<usize>,
     pub fixed_u: Option<usize>,
     pub pf_particles: usize,
+    pub seed_group_size: u64,
 }
 
 impl Default for Ahc061Config {
@@ -615,6 +616,7 @@ impl Default for Ahc061Config {
             fixed_m: None,
             fixed_u: None,
             pf_particles: DEFAULT_PF_PARTICLES,
+            seed_group_size: 1,
         }
     }
 }
@@ -623,6 +625,9 @@ impl Ahc061Config {
     fn validate(&self) -> Result<(), String> {
         if self.pf_particles == 0 {
             return Err("pf_particles must be positive".to_owned());
+        }
+        if self.seed_group_size == 0 {
+            return Err("seed_group_size must be positive".to_owned());
         }
         if let Some(m) = self.fixed_m {
             if !(2..=MAX_PLAYERS).contains(&m) {
@@ -677,8 +682,11 @@ impl EnvFactory for Ahc061Factory {
     }
 
     fn create(&self, seed: u64) -> Result<Self::Env, String> {
+        // Callers using seed_group_size > 1 must align seed_start to a multiple of
+        // seed_group_size with seed_stride == 1 so each consecutive group shares one input.
+        let group = self.config.seed_group_size.max(1);
         Ok(EnvSlot::from_seed_with_pf(
-            seed,
+            seed / group,
             self.config.fixed_m,
             self.config.fixed_u,
             self.config.pf_particles,
