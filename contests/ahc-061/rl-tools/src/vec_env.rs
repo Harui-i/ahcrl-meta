@@ -16,6 +16,7 @@ pub struct EnvSlot {
     pub score_sums: Vec<i64>,
     pub reward: f64,
     pub action_history: Vec<(usize, usize)>,
+    pub compact_obs: bool,
     pub(crate) encoded: Option<EncodedSlot>,
 }
 
@@ -30,7 +31,19 @@ impl EnvSlot {
         u_opt: Option<usize>,
         pf_particles: usize,
     ) -> Self {
-        Self::new_with_seed(gen(seed, m_opt, u_opt), pf_particles, seed)
+        Self::from_seed_with_options(seed, m_opt, u_opt, pf_particles, false)
+    }
+
+    pub fn from_seed_with_options(
+        seed: u64,
+        m_opt: Option<usize>,
+        u_opt: Option<usize>,
+        pf_particles: usize,
+        compact_obs: bool,
+    ) -> Self {
+        let mut slot = Self::new_with_seed(gen(seed, m_opt, u_opt), pf_particles, seed);
+        slot.compact_obs = compact_obs;
+        slot
     }
 
     pub fn new_with_seed(input: Input, pf_particles: usize, seed: u64) -> Self {
@@ -55,6 +68,7 @@ impl EnvSlot {
             score_sums,
             reward: 0.0,
             action_history: vec![],
+            compact_obs: false,
             encoded: None,
         }
     }
@@ -107,7 +121,12 @@ impl EnvSlot {
     }
 
     pub(crate) fn refresh_encoded(&mut self) {
-        self.encoded = Some(crate::env::encode_slot(self));
+        let mut encoded = self
+            .encoded
+            .take()
+            .unwrap_or_else(|| EncodedSlot::new(self.compact_obs));
+        crate::env::encode_slot_into(self, &mut encoded);
+        self.encoded = Some(encoded);
     }
 
     pub fn score(&self) -> i64 {
