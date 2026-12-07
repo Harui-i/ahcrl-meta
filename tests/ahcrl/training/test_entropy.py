@@ -7,6 +7,7 @@ from torch.distributions import Categorical
 from ahcrl.training import (
     ENTROPY_CONFIG_DEFAULTS,
     AdaptiveEntropyController,
+    NormalizedEntropyAccumulator,
     build_entropy_controller,
     entropy_metrics,
     masked_normalized_entropy,
@@ -130,3 +131,32 @@ def test_contest_trainers_parse_shared_adaptive_entropy_flags() -> None:
         assert args.entropy_auto_lr == pytest.approx(1.0)
         with pytest.raises(ValueError, match="entropy_target_start"):
             parser(["--entropy-target-end", "0.50"])
+
+
+def test_normalized_entropy_accumulator_weights_by_valid_state_count() -> None:
+    acc = NormalizedEntropyAccumulator()
+    # Minibatch 1: single forced state (K=1)
+    forced_mask = torch.tensor([[True, False, False, False]])
+    forced_logits = torch.zeros(1, 4, requires_grad=True)
+    forced_ent = Categorical(logits=forced_logits.masked_fill(~forced_mask, -1e9)).entropy()
+    mb1 = acc.add(forced_ent, forced_mask)
+    assert mb1.item() == pytest.approx(0.0)
+    assert acc.valid_count == 0
+    assert acc.mean is None
+    assert "train/normalized_entropy" not in entropy_metrics(acc.stats(), entropy_coef=0.001)
+
+    # Minibatch 2: single two-action uniform state (K=2 -> H_norm = 1.0)
+    two_mask = torch.tensor([[True, True, False, False]])
+    two_logits = torch.zeros(1, 4, requires_grad=True)
+    two_ent = Categorical(logits=two_logits.masked_fill(~two_mask, -1e9)).entropy()
+    mb2 = acc.add(two_ent, two_mask)
+    assert mb2.item() == pytest.approx(1.0, abs=1e-6)
+    mb2.backward()
+    assert two_logits.grad is not None
+    assert torch.isfinite(two_logits.grad).all()
+
+    # Forced minibatch must not dilute the selectable state's normalized entropy.
+    assert acc.valid_count == 1
+    assert acc.mean == pytest.approx(1.0, abs=1e-6)
+    assert acc.stats()["normalized_entropy"] == pytest.approx(1.0, abs=1e-6)
+    assert acc.stats()["normalized_entropy_valid_count"] == pytest.approx(1.0)

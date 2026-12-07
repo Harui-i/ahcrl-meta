@@ -20,6 +20,7 @@ from ahcrl.training import (
     FixedSeedEvaluation,
     FP32MasterWeights,
     HybridModularOptimizer,
+    NormalizedEntropyAccumulator,
     OptimizerLike,
     RolloutBuffer,
     RolloutFieldSpec,
@@ -39,7 +40,6 @@ from ahcrl.training import (
     init_wandb,
     load_initial_model,
     load_latest_training_checkpoint,
-    masked_normalized_entropy,
     optimizer_metrics,
     prepare_run_dir,
     resolve_config,
@@ -670,13 +670,13 @@ def update_model(
         "policy_loss": 0.0,
         "value_loss": 0.0,
         "entropy": 0.0,
-        "normalized_entropy": 0.0,
         "clip_frac": 0.0,
         "weighted_policy_loss": 0.0,
         "weighted_value_loss": 0.0,
         "entropy_loss": 0.0,
         "total_loss": 0.0,
     }
+    norm_entropy_acc = NormalizedEntropyAccumulator()
     count = 0
     grad_norm = 0.0
     forward_seconds = 0.0
@@ -777,7 +777,7 @@ def update_model(
             value_loss = 0.5 * (value.float() - returns[index]).square().mean()
             raw_entropy = dist.entropy()
             entropy = raw_entropy.mean()
-            norm_entropy = masked_normalized_entropy(raw_entropy, masks[index])
+            norm_entropy = norm_entropy_acc.add(raw_entropy, masks[index])
             use_normalized_entropy = (
                 args.normalized_entropy or args.entropy_target_start is not None
             )
@@ -874,7 +874,6 @@ def update_model(
             totals["policy_loss"] += float(policy_loss.item())
             totals["value_loss"] += float(value_loss.item())
             totals["entropy"] += float(entropy.item())
-            totals["normalized_entropy"] += float(norm_entropy.item())
             totals["clip_frac"] += float(
                 (clipping_ratio.sub(1.0).abs() > args.clip).float().mean().item()
             )
@@ -908,6 +907,7 @@ def update_model(
             break
     result = (
         {key: value / max(count, 1) for key, value in totals.items()}
+        | norm_entropy_acc.stats()
         | {
             "grad_norm": grad_norm,
             "forward_seconds": forward_seconds,
@@ -1153,7 +1153,7 @@ def main() -> None:
                     stats["normalized_entropy"],
                     progress=global_step / max(args.total_steps, 1),
                 )
-                if entropy_controller is not None
+                if entropy_controller is not None and stats["normalized_entropy_valid_count"] > 0.0
                 else None
             )
             timing_totals["forward_seconds"] += (

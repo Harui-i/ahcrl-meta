@@ -25,6 +25,7 @@ from ahcrl.training import (
     ENTROPY_RESUME_OVERRIDE_KEYS,
     FP32MasterWeights,
     HybridModularOptimizer,
+    NormalizedEntropyAccumulator,
     RolloutBuffer,
     RolloutFieldSpec,
     TrainingProgress,
@@ -38,7 +39,6 @@ from ahcrl.training import (
     get_wandb_run_id,
     init_wandb,
     load_latest_training_checkpoint,
-    masked_normalized_entropy,
     optimizer_metrics,
     prepare_run_dir,
     resolve_config,
@@ -289,7 +289,6 @@ def update_model(
             "policy_loss",
             "value_loss",
             "entropy",
-            "normalized_entropy",
             "clip_frac",
             "total_loss",
             "weighted_policy_loss",
@@ -297,6 +296,7 @@ def update_model(
             "entropy_loss",
         )
     }
+    norm_entropy_acc = NormalizedEntropyAccumulator()
     grad_norm = 0.0
     count = 0
     for _ in range(args.epochs):
@@ -329,7 +329,7 @@ def update_model(
             value_loss = 0.5 * (values.float() - returns[indices]).square().mean()
             raw_entropy = dist.entropy()
             entropy = raw_entropy.mean()
-            norm_entropy = masked_normalized_entropy(raw_entropy, masks[indices])
+            norm_entropy = norm_entropy_acc.add(raw_entropy, masks[indices])
             use_normalized_entropy = (
                 args.normalized_entropy or args.entropy_target_start is not None
             )
@@ -350,7 +350,6 @@ def update_model(
             totals["policy_loss"] += float(result.loss.item())
             totals["value_loss"] += float(value_loss.item())
             totals["entropy"] += float(entropy.item())
-            totals["normalized_entropy"] += float(norm_entropy.item())
             if result.clipping_ratio is not None:
                 totals["clip_frac"] += float(
                     ((result.clipping_ratio - 1).abs() > args.clip).float().mean().item()
@@ -362,6 +361,7 @@ def update_model(
             count += 1
     return (
         {key: value / max(count, 1) for key, value in totals.items()}
+        | norm_entropy_acc.stats()
         | {"grad_norm": grad_norm}
         | optimizer_metrics(optimizer)
     )
@@ -584,7 +584,7 @@ def main() -> None:
                     stats["normalized_entropy"],
                     progress=global_step / max(args.total_steps, 1),
                 )
-                if entropy_controller is not None
+                if entropy_controller is not None and stats["normalized_entropy_valid_count"] > 0.0
                 else None
             )
             global_step += args.num_envs * args.rollout_steps

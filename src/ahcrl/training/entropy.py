@@ -57,6 +57,38 @@ def masked_normalized_entropy(entropy: torch.Tensor, mask: torch.Tensor) -> torc
     return mean_normalized_entropy(entropy, legal_counts)
 
 
+class NormalizedEntropyAccumulator:
+    """Accumulates valid-state-weighted normalized entropy across PPO minibatches."""
+
+    def __init__(self) -> None:
+        self.weighted_sum = 0.0
+        self.valid_count = 0
+
+    def add(self, entropy: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """Return differentiable minibatch mean and accumulate exact valid-state totals."""
+        legal_counts = mask.to(dtype=torch.int64).sum(dim=-1)
+        per_sample = normalized_entropy(entropy, legal_counts)
+        valid_count = int((legal_counts >= 2).sum().item())
+        if valid_count == 0:
+            return per_sample.sum() * 0.0
+        valid_sum = per_sample.sum()
+        self.weighted_sum += float(valid_sum.detach().item())
+        self.valid_count += valid_count
+        return valid_sum / float(valid_count)
+
+    @property
+    def mean(self) -> float | None:
+        if self.valid_count == 0:
+            return None
+        return self.weighted_sum / self.valid_count
+
+    def stats(self) -> dict[str, float]:
+        return {
+            "normalized_entropy": 0.0 if self.mean is None else self.mean,
+            "normalized_entropy_valid_count": float(self.valid_count),
+        }
+
+
 class AdaptiveEntropyController:
     """Dual log-space controller that adapts ``entropy_coef`` toward a normalized entropy target.
 
@@ -167,7 +199,7 @@ def entropy_metrics(
     result: dict[str, float] = {
         "train/entropy_coef": float(entropy_coef),
     }
-    if "normalized_entropy" in stats:
+    if "normalized_entropy" in stats and stats.get("normalized_entropy_valid_count", 1.0) > 0.0:
         result["train/normalized_entropy"] = float(stats["normalized_entropy"])
     if entropy_update is not None:
         result["train/target_normalized_entropy"] = float(
