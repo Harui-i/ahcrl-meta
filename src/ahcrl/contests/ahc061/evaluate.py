@@ -67,9 +67,14 @@ def evaluate_checkpoint(
             planes = torch.from_numpy(obs["planes"]).to(
                 device=device, dtype=MODEL_DTYPE if device.type == "cuda" else torch.float32
             )
+            action_features = torch.from_numpy(obs["action_features"]).to(
+                device=device, dtype=MODEL_DTYPE if device.type == "cuda" else torch.float32
+            )
             mask = torch.from_numpy(obs["mask"]).to(device=device)
             with torch.inference_mode():
-                logits = model.policy_logits(planes, normalize_input=True).float()
+                logits = model.policy_logits(
+                    planes, normalize_input=True, action_features=action_features
+                ).float()
                 masked_logits = logits.masked_fill(~mask, -1e9)
                 if temperature <= 0.0:
                     actions = masked_logits.argmax(dim=-1)

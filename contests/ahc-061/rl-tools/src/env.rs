@@ -16,6 +16,7 @@ const PLAYER_AGG_FEATURES: usize = 4;
 const NUM_PLANES: usize = 154;
 const NUM_SPATIAL_PLANES: usize = 64;
 const NUM_SCALARS: usize = 87;
+const ACTION_FEATURE_DIM: usize = 17;
 const SPATIAL_LEGAL_MASK: usize = 23;
 const SPATIAL_COMP_START: usize = 24;
 const SPATIAL_REACH_START: usize = SPATIAL_COMP_START + MAX_PLAYERS;
@@ -222,6 +223,7 @@ pub(crate) struct EncodedSlot {
     pub(crate) compact: bool,
     pub(crate) plane_bytes: Vec<u8>,
     pub(crate) scalar_bytes: Vec<u8>,
+    pub(crate) action_feature_bytes: Vec<u8>,
     pub(crate) critic_oracle_bytes: Vec<u8>,
     pub(crate) mask: [u8; BOARD_CELLS],
 }
@@ -244,6 +246,10 @@ impl EncodedSlot {
                     0
                 }
             ],
+            action_feature_bytes: vec![
+                0_u8;
+                ACTION_FEATURE_DIM * BOARD_CELLS * std::mem::size_of::<u16>()
+            ],
             critic_oracle_bytes: vec![
                 0_u8;
                 MAX_PLAYERS
@@ -259,11 +265,13 @@ pub(crate) fn encode_slot_into(slot: &EnvSlot, out: &mut EncodedSlot) {
     let compact = out.compact;
     out.plane_bytes.fill(0);
     out.scalar_bytes.fill(0);
+    out.action_feature_bytes.fill(0);
     out.critic_oracle_bytes.fill(0);
     out.mask.fill(0);
 
     let plane_bytes = &mut out.plane_bytes;
     let scalar_bytes = &mut out.scalar_bytes;
+    let action_feature_bytes = &mut out.action_feature_bytes;
     let critic_oracle_bytes = &mut out.critic_oracle_bytes;
 
     let mut value_sum = 0.0_f32;
@@ -683,6 +691,141 @@ pub(crate) fn encode_slot_into(slot: &EnvSlot, out: &mut EncodedSlot) {
             }
         }
     }
+
+    let top1_player = if num_enemies > 0 { enemy_order[0] } else { 0 };
+    let second_ai_score = if num_enemies > 1 {
+        scores[enemy_order[1]]
+    } else {
+        0.0_f32
+    };
+    let cur_official = (1.0_f32 + player0_score / max_ai_score.max(1.0)).log2();
+    let inv_u = 1.0_f32 / slot.input.U.max(1) as f32;
+    let inv_4mean = 1.0_f32 / (4.0_f32 * mean_value);
+    for x in 0..BOARD_SIZE {
+        for y in 0..BOARD_SIZE {
+            let idx = x * BOARD_SIZE + y;
+            if out.mask[idx] == 0 {
+                continue;
+            }
+            let owner = slot.state.owner[x][y];
+            let level = slot.state.level[x][y];
+            let value = slot.input.V[x][y] as f32;
+
+            let (
+                delta_s0_raw,
+                delta_s_enemy_raw,
+                is_expand_empty,
+                is_upgrade_own,
+                is_wasted_move,
+                is_capture_lv1,
+                is_bounce_attack,
+                next_level,
+            ) = if owner == -1 {
+                (
+                    value, 0.0_f32, 1.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 1,
+                )
+            } else if owner == 0 {
+                if level < slot.input.U {
+                    (
+                        value,
+                        0.0_f32,
+                        0.0_f32,
+                        1.0_f32,
+                        0.0_f32,
+                        0.0_f32,
+                        0.0_f32,
+                        level + 1,
+                    )
+                } else {
+                    (
+                        0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 1.0_f32, 0.0_f32, 0.0_f32, level,
+                    )
+                }
+            } else if level == 1 {
+                (value, value, 0.0_f32, 0.0_f32, 0.0_f32, 1.0_f32, 0.0_f32, 1)
+            } else {
+                (
+                    0.0_f32,
+                    value,
+                    0.0_f32,
+                    0.0_f32,
+                    0.0_f32,
+                    0.0_f32,
+                    1.0_f32,
+                    level - 1,
+                )
+            };
+
+            let is_top1_owner = top1_player > 0 && owner == top1_player as i32;
+            let delta_s_top1_raw = if is_top1_owner {
+                delta_s_enemy_raw
+            } else {
+                0.0_f32
+            };
+            let new_max_ai = if is_top1_owner {
+                (max_ai_score - delta_s_top1_raw).max(second_ai_score)
+            } else {
+                max_ai_score
+            };
+            let new_official =
+                (1.0_f32 + (player0_score + delta_s0_raw) / new_max_ai.max(1.0)).log2();
+            let delta_official = new_official - cur_official;
+
+            let mut p_none = 1.0_f32;
+            for enemy_plane in next_move_planes.iter().skip(1) {
+                p_none *= 1.0_f32 - enemy_plane[idx].clamp(0.0, 1.0);
+            }
+            let p_any = 1.0_f32 - p_none;
+            let p_top1 = if top1_player > 0 {
+                next_move_planes[top1_player][idx]
+            } else {
+                0.0_f32
+            };
+            let p_collision_fail = if owner != 0 { p_any } else { 0.0_f32 };
+            let p_defend_own = if owner == 0 { p_any } else { 0.0_f32 };
+
+            let dist_pos0 = (x.abs_diff(pos0_x) + y.abs_diff(pos0_y)) as f32 / 18.0_f32;
+            let mut adj_unowned_val = 0.0_f32;
+            let mut adj_own_cnt = 0.0_f32;
+            const DIRS: [(isize, isize); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+            for (dx, dy) in DIRS {
+                let nx = x as isize + dx;
+                let ny = y as isize + dy;
+                if nx >= 0 && nx < BOARD_SIZE as isize && ny >= 0 && ny < BOARD_SIZE as isize {
+                    let ux = nx as usize;
+                    let uy = ny as usize;
+                    if slot.state.owner[ux][uy] == 0 {
+                        adj_own_cnt += 1.0_f32;
+                    } else {
+                        adj_unowned_val += slot.input.V[ux][uy] as f32;
+                    }
+                }
+            }
+
+            let features = [
+                delta_official,
+                delta_s0_raw / total_capacity,
+                delta_s_top1_raw / total_capacity,
+                delta_s_enemy_raw / total_capacity,
+                is_expand_empty,
+                is_upgrade_own,
+                is_wasted_move,
+                is_capture_lv1,
+                is_bounce_attack,
+                next_level as f32 * inv_u,
+                p_any,
+                p_top1,
+                p_collision_fail,
+                p_defend_own,
+                dist_pos0,
+                adj_unowned_val * inv_4mean,
+                adj_own_cnt * 0.25_f32,
+            ];
+            for (feat_idx, &feat_val) in features.iter().enumerate() {
+                set_plane(action_feature_bytes, feat_idx, x, y, feat_val);
+            }
+        }
+    }
 }
 
 fn f32_to_f16_bits(value: f32) -> u16 {
@@ -804,6 +947,11 @@ impl EnvFactory for Ahc061Factory {
         };
         observations.extend([
             TensorSpec {
+                name: "action_features".to_owned(),
+                dtype: DType::F16,
+                shape: vec![ACTION_FEATURE_DIM, BOARD_SIZE, BOARD_SIZE],
+            },
+            TensorSpec {
                 name: "mask".to_owned(),
                 dtype: DType::U8,
                 shape: vec![BOARD_CELLS],
@@ -901,6 +1049,17 @@ impl ContestEnv for EnvSlot {
                     ));
                 }
                 destination.copy_from_slice(&encoded.scalar_bytes);
+                Ok(())
+            }
+            "action_features" => {
+                if destination.len() != encoded.action_feature_bytes.len() {
+                    return Err(format!(
+                        "action_features destination has {} bytes, expected {}",
+                        destination.len(),
+                        encoded.action_feature_bytes.len()
+                    ));
+                }
+                destination.copy_from_slice(&encoded.action_feature_bytes);
                 Ok(())
             }
             "mask" => {

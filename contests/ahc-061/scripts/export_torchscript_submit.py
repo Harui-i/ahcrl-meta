@@ -103,11 +103,22 @@ def _q4_tensor_names(model: PPOModel) -> list[str]:
         )
     names.extend(
         (
-            "policy.policy.0.weight",
-            "policy.policy.1.weight",
-            "policy.policy.1.bias",
-            "policy.policy.3.weight",
-            "policy.policy.3.output_gain",
+            "policy.policy.query_mlp.0.weight",
+            "policy.policy.query_mlp.0.bias",
+            "policy.policy.query_mlp.2.weight",
+            "policy.policy.query_mlp.2.bias",
+            "policy.policy.query_norm.weight",
+            "policy.policy.query_norm.bias",
+            "policy.policy.key_mlp.0.weight",
+            "policy.policy.key_mlp.0.bias",
+            "policy.policy.key_mlp.2.weight",
+            "policy.policy.key_mlp.2.bias",
+            "policy.policy.rel_proj.weight",
+            "policy.policy.rel_proj.bias",
+            "policy.policy.key_norm.weight",
+            "policy.policy.key_norm.bias",
+            "policy.policy.readout.weight",
+            "policy.policy.readout.output_gain",
         )
     )
     return names
@@ -133,7 +144,7 @@ def pack_q4_policy(checkpoint_path: Path, config: dict[str, object]) -> bytes:
     mean = mean.detach().float().contiguous()
     invstd = invstd.detach().float().contiguous()
 
-    packed = bytearray(b"AHC061Q4\x03")
+    packed = bytearray(b"AHC061Q4\x04")
     packed += struct.pack("<H", len(tensors))
     for tensor in tensors:
         values = tensor.reshape(-1)
@@ -236,6 +247,7 @@ constexpr int PLANE_Y_NORM = PLANE_X_NORM + 1;
 constexpr int PLANE_POS0_X_NORM = PLANE_Y_NORM + 1;
 constexpr int PLANE_POS0_Y_NORM = PLANE_POS0_X_NORM + 1;
 constexpr int PLANE_PLAYER_AGG_START = PLANE_POS0_Y_NORM + 1;
+constexpr int ACTION_FEATURE_DIM = 17;
 constexpr int PLAYER_AGG_OWNER_LEVEL_SUM = 0;
 constexpr int PLAYER_AGG_OWNER_LEVEL_VALUE_SUM = 1;
 constexpr int PLAYER_AGG_COMP_LEVEL_SUM = 2;
@@ -636,7 +648,7 @@ array<float, N * N> dist_to_sources(const array<unsigned char, N * N>& sources) 
     return out;
 }}
 
-torch::Tensor encode(
+pair<torch::Tensor, torch::Tensor> encode(
     const State& st,
     const vector<pair<int, int>>& candidates,
     const vector<ParticleFilterSmc>& pfilters
@@ -817,8 +829,116 @@ torch::Tensor encode(
         }}
     }}
 
-    return torch::from_blob(planes.data(), {{1, NUM_PLANES, N, N}}, torch::kFloat32)
-        .to(torch::kBFloat16);
+    vector<float> action_features(ACTION_FEATURE_DIM * N * N, 0.0f);
+    auto af_at = [&](int feat, int x, int y) -> float& {{
+        return action_features[(feat * N + x) * N + y];
+    }};
+    int top1_player = 0;
+    float second_ai_score = 0.0f;
+    for (int p = 1; p < st.m; ++p) {{
+        if (mapped[p] == 1) top1_player = p;
+        else if (mapped[p] == 2) second_ai_score = scores[p];
+    }}
+    const float cur_official = log2f(1.0f + player0_score / max(max_ai_score, 1.0f));
+    const float inv_u = 1.0f / static_cast<float>(max(st.u, 1));
+    const float inv_4mean = 1.0f / (4.0f * mean_values);
+    const auto [pos0_x, pos0_y] = st.pos[0];
+    for (auto [x, y] : candidates) {{
+        const int idx = x * N + y;
+        const int owner = st.owner[x][y];
+        const int level = st.level[x][y];
+        const float value = static_cast<float>(st.values[x][y]);
+        float delta_s0_raw = 0.0f;
+        float delta_s_enemy_raw = 0.0f;
+        float is_expand_empty = 0.0f;
+        float is_upgrade_own = 0.0f;
+        float is_wasted_move = 0.0f;
+        float is_capture_lv1 = 0.0f;
+        float is_bounce_attack = 0.0f;
+        int next_level = level;
+        if (owner == -1) {{
+            delta_s0_raw = value;
+            is_expand_empty = 1.0f;
+            next_level = 1;
+        }} else if (owner == 0) {{
+            if (level < st.u) {{
+                delta_s0_raw = value;
+                is_upgrade_own = 1.0f;
+                next_level = level + 1;
+            }} else {{
+                is_wasted_move = 1.0f;
+            }}
+        }} else if (level == 1) {{
+            delta_s0_raw = value;
+            delta_s_enemy_raw = value;
+            is_capture_lv1 = 1.0f;
+            next_level = 1;
+        }} else {{
+            delta_s_enemy_raw = value;
+            is_bounce_attack = 1.0f;
+            next_level = level - 1;
+        }}
+        const bool is_top1_owner = top1_player > 0 && owner == top1_player;
+        const float delta_s_top1_raw = is_top1_owner ? delta_s_enemy_raw : 0.0f;
+        const float new_max_ai = is_top1_owner
+            ? max(max_ai_score - delta_s_top1_raw, second_ai_score)
+            : max_ai_score;
+        const float new_official =
+            log2f(1.0f + (player0_score + delta_s0_raw) / max(new_max_ai, 1.0f));
+        const float delta_official = new_official - cur_official;
+
+        float p_none = 1.0f;
+        for (int p = 1; p < st.m; ++p) {{
+            float prob = min(max(next_planes[p][idx], 0.0f), 1.0f);
+            p_none *= (1.0f - prob);
+        }}
+        const float p_any = 1.0f - p_none;
+        const float p_top1 = top1_player > 0 ? next_planes[top1_player][idx] : 0.0f;
+        const float p_collision_fail = owner != 0 ? p_any : 0.0f;
+        const float p_defend_own = owner == 0 ? p_any : 0.0f;
+
+        const float dist_pos0 =
+            static_cast<float>(abs(x - pos0_x) + abs(y - pos0_y)) / 18.0f;
+        float adj_unowned_val = 0.0f;
+        float adj_own_cnt = 0.0f;
+        constexpr int dx[4] = {{-1, 1, 0, 0}};
+        constexpr int dy[4] = {{0, 0, -1, 1}};
+        for (int d = 0; d < 4; ++d) {{
+            int nx = x + dx[d];
+            int ny = y + dy[d];
+            if (0 <= nx && nx < N && 0 <= ny && ny < N) {{
+                if (st.owner[nx][ny] == 0) adj_own_cnt += 1.0f;
+                else adj_unowned_val += static_cast<float>(st.values[nx][ny]);
+            }}
+        }}
+        const float feats[ACTION_FEATURE_DIM] = {{
+            delta_official,
+            delta_s0_raw / total_capacity,
+            delta_s_top1_raw / total_capacity,
+            delta_s_enemy_raw / total_capacity,
+            is_expand_empty,
+            is_upgrade_own,
+            is_wasted_move,
+            is_capture_lv1,
+            is_bounce_attack,
+            static_cast<float>(next_level) * inv_u,
+            p_any,
+            p_top1,
+            p_collision_fail,
+            p_defend_own,
+            dist_pos0,
+            adj_unowned_val * inv_4mean,
+            adj_own_cnt * 0.25f,
+        }};
+        for (int f = 0; f < ACTION_FEATURE_DIM; ++f) af_at(f, x, y) = feats[f];
+    }}
+
+    return {{
+        torch::from_blob(planes.data(), {{1, NUM_PLANES, N, N}}, torch::kFloat32)
+            .to(torch::kBFloat16),
+        torch::from_blob(action_features.data(), {{1, ACTION_FEATURE_DIM, N, N}}, torch::kFloat32)
+            .to(torch::kBFloat16),
+    }};
 }}
 
 torch::jit::script::Module load_model() {{
@@ -840,8 +960,8 @@ pair<int, int> choose_action(
     vector<pair<int, int>> candidates = get_candidates(st, 0);
     if (candidates.empty()) return st.pos[0];
     torch::NoGradGuard no_grad;
-    torch::Tensor input = encode(st, candidates, pfilters);
-    auto output = module.forward({{input}}).toTuple();
+    auto [input, action_features] = encode(st, candidates, pfilters);
+    auto output = module.forward({{input, action_features}}).toTuple();
     torch::Tensor logits = output->elements()[0].toTensor()
         .to(torch::kFloat32)
         .reshape({{N * N}})
@@ -998,6 +1118,17 @@ Tensor qlinear(const Tensor& x, const Tensor& weight, const Tensor& bias = Tenso
     return bias.defined() ? y + bias : y;
 }
 
+Tensor layer_norm(const Tensor& input, const Tensor& weight, const Tensor& bias) {
+    Tensor mean = input.mean(-1, true);
+    Tensor centered = input - mean;
+    Tensor variance = (centered * centered).mean(-1, true);
+    return centered / torch::sqrt(variance + 1e-5) * weight + bias;
+}
+
+Tensor gelu(const Tensor& x) {
+    return 0.5 * x * (1.0 + torch::erf(x / std::sqrt(2.0)));
+}
+
 Tensor group_norm(const Tensor& input, const Tensor& weight, const Tensor& bias) {
     const auto sizes = input.sizes();
     Tensor grouped = input.view({
@@ -1045,11 +1176,11 @@ struct Q4Reader {
         for (int i = 0; i < 8; ++i) {
             if (data.at(pos++) != magic[i]) throw runtime_error("bad q4 model");
         }
-        if (data.at(pos++) != 3) throw runtime_error("unsupported q4 model");
+        if (data.at(pos++) != 4) throw runtime_error("unsupported q4 model");
         const uint16_t tensor_count =
             uint16_t(data.at(pos)) | (uint16_t(data.at(pos + 1)) << 8);
         pos += 2;
-        constexpr uint16_t expected_tensor_count = 15 + 9 * MODEL_BLOCKS;
+        constexpr uint16_t expected_tensor_count = 26 + 9 * MODEL_BLOCKS;
         if (tensor_count != expected_tensor_count) {
             throw runtime_error(
                 "q4 tensor count mismatch: got " + to_string(tensor_count)
@@ -1105,7 +1236,13 @@ struct Q4Policy {
     Tensor cell_encoder2_weight, cell_encoder2_bias;
     Tensor trunk_weight, trunk_norm_weight, trunk_norm_bias;
     vector<ConvNeXtBlock> blocks;
-    Tensor policy_weight, policy_norm_weight, policy_norm_bias;
+    Tensor query_mlp1_weight, query_mlp1_bias;
+    Tensor query_mlp2_weight, query_mlp2_bias;
+    Tensor query_norm_weight, query_norm_bias;
+    Tensor key_mlp1_weight, key_mlp1_bias;
+    Tensor key_mlp2_weight, key_mlp2_bias;
+    Tensor rel_proj_weight, rel_proj_bias;
+    Tensor key_norm_weight, key_norm_bias;
     Tensor readout_weight, readout_gain;
     Tensor mean, invstd;
     explicit Q4Policy(const vector<unsigned char>& bytes) {
@@ -1133,45 +1270,81 @@ struct Q4Policy {
             block.pointwise2_bias = reader.take({MODEL_CHANNELS});
             blocks.push_back(move(block));
         }
-        policy_weight = reader.take({MODEL_CHANNELS, MODEL_CHANNELS, 1, 1});
-        policy_norm_weight = reader.take({MODEL_CHANNELS});
-        policy_norm_bias = reader.take({MODEL_CHANNELS});
-        readout_weight = reader.take({1, MODEL_CHANNELS, 1, 1});
+        query_mlp1_weight = reader.take({MODEL_CHANNELS * 2, MODEL_CHANNELS * 3});
+        query_mlp1_bias = reader.take({MODEL_CHANNELS * 2});
+        query_mlp2_weight = reader.take({MODEL_CHANNELS, MODEL_CHANNELS * 2});
+        query_mlp2_bias = reader.take({MODEL_CHANNELS});
+        query_norm_weight = reader.take({MODEL_CHANNELS});
+        query_norm_bias = reader.take({MODEL_CHANNELS});
+        key_mlp1_weight = reader.take({MODEL_CHANNELS, MODEL_CHANNELS + ACTION_FEATURE_DIM});
+        key_mlp1_bias = reader.take({MODEL_CHANNELS});
+        key_mlp2_weight = reader.take({MODEL_CHANNELS, MODEL_CHANNELS});
+        key_mlp2_bias = reader.take({MODEL_CHANNELS});
+        rel_proj_weight = reader.take({MODEL_CHANNELS, MODEL_CHANNELS});
+        rel_proj_bias = reader.take({MODEL_CHANNELS});
+        key_norm_weight = reader.take({MODEL_CHANNELS});
+        key_norm_bias = reader.take({MODEL_CHANNELS});
+        readout_weight = reader.take({1, MODEL_CHANNELS});
         readout_gain = reader.take({1});
         mean = reader.take({1, NUM_PLANES, 1, 1});
         invstd = reader.take({1, NUM_PLANES, 1, 1});
         if (reader.pos != bytes.size()) throw runtime_error("q4 model has trailing data");
     }
-    Tensor forward(const Tensor& input) const {
+    Tensor forward(const Tensor& input, const Tensor& action_features_in) const {
         Tensor raw = input.to(torch::kFloat32);
-        Tensor x = (raw - mean) * invstd;
-        Tensor owner = x.slice(1, 1, 10).permute({0, 2, 3, 1});
-        Tensor level_source = x.slice(1, 10, 15);
+        Tensor af = action_features_in.to(torch::kFloat32);
+        Tensor x_norm = (raw - mean) * invstd;
+        Tensor owner = x_norm.slice(1, 1, 10).permute({0, 2, 3, 1});
+        Tensor level_source = x_norm.slice(1, 10, 15);
         Tensor level_zero = 1.0 - level_source.sum(1, true);
         Tensor level = torch::cat({level_zero, level_source}, 1)
             .permute({0, 2, 3, 1});
-        Tensor position_source = x.slice(1, 15, 23);
+        Tensor position_source = x_norm.slice(1, 15, 23);
         Tensor position_zero = 1.0 - position_source.sum(1, true);
         Tensor position = torch::cat({position_zero, position_source}, 1)
             .permute({0, 2, 3, 1});
         owner = torch::matmul(owner, owner_embedding).permute({0, 3, 1, 2});
         level = torch::matmul(level, level_embedding).permute({0, 3, 1, 2});
         position = torch::matmul(position, position_embedding).permute({0, 3, 1, 2});
-        x = torch::cat({x.slice(1, 0, 1), owner, level, position, x.slice(1, 23)}, 1);
+        Tensor x = torch::cat(
+            {x_norm.slice(1, 0, 1), owner, level, position, x_norm.slice(1, 23)}, 1
+        );
         x = x.permute({0, 2, 3, 1});
-        x = qlinear(x, cell_encoder1_weight, cell_encoder1_bias);
-        x = 0.5 * x * (1.0 + torch::erf(x / std::sqrt(2.0)));
+        x = gelu(qlinear(x, cell_encoder1_weight, cell_encoder1_bias));
         x = qlinear(x, cell_encoder2_weight, cell_encoder2_bias);
         x = x.permute({0, 3, 1, 2});
         x = group_norm(conv2d(x, trunk_weight, Tensor(), 1, 1), trunk_norm_weight, trunk_norm_bias);
         x = torch::relu(x);
         for (const auto& block : blocks) x = block.forward(x);
-        x = group_norm(
-            conv2d(x, policy_weight, Tensor(), 1, 0), policy_norm_weight, policy_norm_bias
+
+        Tensor avg_h = x.mean({2, 3});
+        Tensor max_h = x.amax({2, 3});
+        Tensor pos0_mask = x_norm.slice(1, 15, 16);
+        Tensor pos0_h = (x * pos0_mask).sum({2, 3});
+        Tensor global_ctx = torch::cat({avg_h, max_h, pos0_h}, 1);
+        Tensor q = gelu(qlinear(global_ctx, query_mlp1_weight, query_mlp1_bias));
+        q = layer_norm(
+            qlinear(q, query_mlp2_weight, query_mlp2_bias),
+            query_norm_weight,
+            query_norm_bias
         );
-        x = torch::relu(x);
-        x = conv2d(x, readout_weight, Tensor(), 1, 0) * readout_gain;
-        return x.reshape({1, N * N});
+
+        Tensor action_in = torch::cat({x, af}, 1).permute({0, 2, 3, 1});
+        Tensor k = gelu(qlinear(action_in, key_mlp1_weight, key_mlp1_bias));
+        k = qlinear(k, key_mlp2_weight, key_mlp2_bias);
+        Tensor legal = af.slice(1, 4, 9).sum(1).clamp(0.0, 1.0).unsqueeze(-1);
+        Tensor legal_count = legal.sum({1, 2}, true).clamp_min(1.0);
+        Tensor legal_mean = (k * legal).sum({1, 2}, true) / legal_count;
+        k = layer_norm(
+            k + qlinear(k - legal_mean, rel_proj_weight, rel_proj_bias),
+            key_norm_weight,
+            key_norm_bias
+        );
+
+        Tensor dot_logits = (k * q.unsqueeze(1).unsqueeze(1)).sum(-1)
+            / std::sqrt(static_cast<double>(MODEL_CHANNELS));
+        Tensor res_logits = (qlinear(k, readout_weight) * readout_gain).squeeze(-1);
+        return (dot_logits + res_logits).reshape({1, N * N});
     }
 };
 """
@@ -1194,12 +1367,13 @@ struct Q4Policy {
     )
     source = source.replace("torch::jit::script::Module& module,", "Q4Policy& module,")
     source = source.replace(
-        "auto output = module.forward({input}).toTuple();\n"
+        "auto output = module.forward({input, action_features}).toTuple();\n"
         "    torch::Tensor logits = output->elements()[0].toTensor()\n"
         "        .to(torch::kFloat32)\n"
         "        .reshape({N * N})\n"
         "        .contiguous();",
-        "torch::Tensor logits = module.forward(input).reshape({N * N}).contiguous();",
+        "torch::Tensor logits = module.forward(input, action_features)"
+        ".reshape({N * N}).contiguous();",
     )
     source = source.replace("auto module = load_model();", "Q4Policy module = load_model();")
     return source

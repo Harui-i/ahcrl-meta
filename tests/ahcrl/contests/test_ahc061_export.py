@@ -32,7 +32,7 @@ def test_q4_tensor_layout_contains_cell_encoder_before_trunk() -> None:
 
     names = exporter._q4_tensor_names(model)  # type: ignore[attr-defined]
 
-    assert len(names) == 15 + 9 * 2
+    assert len(names) == 26 + 9 * 2
     assert names[3:7] == [
         "policy.cell_encoder.0.weight",
         "policy.cell_encoder.0.bias",
@@ -66,8 +66,10 @@ def test_q4_pack_and_render_use_version_three_cell_encoder_layout(tmp_path: Path
         blocks=1,
     )
 
-    assert packed[:9] == b"AHC061Q4\x03"
-    assert int.from_bytes(packed[9:11], "little") == 15 + 9
+    assert packed[:9] == b"AHC061Q4\x04"
+    assert int.from_bytes(packed[9:11], "little") == 26 + 9
     assert "cell_encoder1_weight" in rendered
-    assert "expected_tensor_count = 15 + 9 * MODEL_BLOCKS" in rendered
+    assert "expected_tensor_count = 26 + 9 * MODEL_BLOCKS" in rendered
     assert "cell_encoder1_weight = reader.take({MODEL_CHANNELS * 4, TYPED_NUM_PLANES})" in rendered
+    assert "query_mlp1_weight" in rendered
+    assert "ACTION_FEATURE_DIM" in rendered

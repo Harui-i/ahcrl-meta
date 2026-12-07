@@ -299,19 +299,38 @@ def create_model(args: argparse.Namespace, device: torch.device) -> PPOModel:
 
 
 def _model_forward(
-    model: nn.Module, observations: torch.Tensor, critic_features: torch.Tensor
+    model: nn.Module,
+    observations: torch.Tensor,
+    critic_features: torch.Tensor,
+    action_features: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return model(observations, critic_features, False)  # type: ignore[call-arg]
+    if action_features is None:
+        return model(observations, critic_features, False)  # type: ignore[call-arg]
+    return model(observations, critic_features, False, action_features)  # type: ignore[call-arg]
 
 
-def _model_policy_logits(model: nn.Module, observations: torch.Tensor) -> torch.Tensor:
+def _model_policy_logits(
+    model: nn.Module,
+    observations: torch.Tensor,
+    action_features: torch.Tensor | None = None,
+) -> torch.Tensor:
     if hasattr(model, "policy_logits"):
-        return model.policy_logits(observations, False)  # type: ignore[attr-defined, call-arg]
-    return model(observations)  # type: ignore[call-arg]
+        if action_features is None:
+            return model.policy_logits(observations, False)  # type: ignore[attr-defined, call-arg]
+        return model.policy_logits(observations, False, action_features)  # type: ignore[attr-defined, call-arg]
+    if action_features is None:
+        return model(observations)  # type: ignore[call-arg]
+    return model(observations, action_features)  # type: ignore[call-arg]
 
 
-def _proximal_policy_logits(model: nn.Module, observations: torch.Tensor) -> torch.Tensor:
-    return model(observations)  # type: ignore[call-arg]
+def _proximal_policy_logits(
+    model: nn.Module,
+    observations: torch.Tensor,
+    action_features: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if action_features is None:
+        return model(observations)  # type: ignore[call-arg]
+    return model(observations, action_features)  # type: ignore[call-arg]
 
 
 def _model_value(
@@ -406,6 +425,10 @@ def _make_rollout_buffer(
         )
     else:
         fields["obs"] = RolloutFieldSpec(tuple(obs["planes"].shape[1:]), model_dtype, model_device)
+    if "action_features" in obs:
+        fields["action_features"] = RolloutFieldSpec(
+            tuple(obs["action_features"].shape[1:]), model_dtype, model_device
+        )
     fields |= {
         "critic_features": RolloutFieldSpec(
             tuple(obs["critic_oracle"].shape[1:]), model_dtype, model_device
@@ -508,6 +531,7 @@ def collect_rollout(
         rollout_buffer = _make_rollout_buffer(args, device, obs)
     rollout_buffer.reset()
     compact = "spatial_planes" in obs
+    has_action_features = "action_features" in obs
     actor = model if policy_model is None else policy_model
     critic = model if value_model is None else value_model
     normalizer = _observation_normalizer(model)
@@ -519,13 +543,16 @@ def collect_rollout(
         encoded = _obs_to_planes(obs, device)
         if normalizer is not None:
             encoded = normalizer.update_and_normalize(encoded)
+        action_features = (
+            _to_model_tensor(obs["action_features"], device) if has_action_features else None
+        )
         oracle = _to_model_tensor(obs["critic_oracle"], device)
         mask = torch.from_numpy(obs["mask"]).to(device=device)
         if device.type == "cpu":
             mask = mask.clone()
         started = time.perf_counter()
         with torch.inference_mode():
-            logits = _model_policy_logits(actor, encoded)
+            logits = _model_policy_logits(actor, encoded, action_features)
             all_logits_finite = all_logits_finite & torch.isfinite(logits).all()
             dist = Categorical(logits=logits.float().masked_fill(~mask, -1e9))
             action = dist.sample()
@@ -541,6 +568,8 @@ def collect_rollout(
             obs_fields = {"obs_spatial": spatial, "obs_scalars": scalars}
         else:
             obs_fields = {"obs": encoded}
+        if action_features is not None:
+            obs_fields["action_features"] = action_features
         rollout_buffer.store(
             step,
             **obs_fields,
@@ -603,6 +632,7 @@ def collect_rollout_double_buffered(
     half = env_a.num_envs
     rollout_buffer.reset()
     compact = "spatial_planes" in obs_a
+    has_action_features = "action_features" in obs_a
     actor = model if policy_model is None else policy_model
     critic = model if value_model is None else value_model
     normalizer = _observation_normalizer(model)
@@ -615,13 +645,16 @@ def collect_rollout_double_buffered(
         encoded_a = _obs_to_planes(obs_a, device)
         if normalizer is not None:
             encoded_a = normalizer.update_and_normalize(encoded_a)
+        action_features_a = (
+            _to_model_tensor(obs_a["action_features"], device) if has_action_features else None
+        )
         oracle_a = _to_model_tensor(obs_a["critic_oracle"], device)
         mask_a = torch.from_numpy(obs_a["mask"]).to(device=device)
         if device.type == "cpu":
             mask_a = mask_a.clone()
         started = time.perf_counter()
         with torch.inference_mode():
-            logits_a = _model_policy_logits(actor, encoded_a)
+            logits_a = _model_policy_logits(actor, encoded_a, action_features_a)
             all_logits_finite = all_logits_finite & torch.isfinite(logits_a).all()
             dist_a = Categorical(logits=logits_a.float().masked_fill(~mask_a, -1e9))
             action_a = dist_a.sample()
@@ -634,13 +667,16 @@ def collect_rollout_double_buffered(
         encoded_b = _obs_to_planes(obs_b, device)
         if normalizer is not None:
             encoded_b = normalizer.update_and_normalize(encoded_b)
+        action_features_b = (
+            _to_model_tensor(obs_b["action_features"], device) if has_action_features else None
+        )
         oracle_b = _to_model_tensor(obs_b["critic_oracle"], device)
         mask_b = torch.from_numpy(obs_b["mask"]).to(device=device)
         if device.type == "cpu":
             mask_b = mask_b.clone()
         started = time.perf_counter()
         with torch.inference_mode():
-            logits_b = _model_policy_logits(actor, encoded_b)
+            logits_b = _model_policy_logits(actor, encoded_b, action_features_b)
             all_logits_finite = all_logits_finite & torch.isfinite(logits_b).all()
             dist_b = Categorical(logits=logits_b.float().masked_fill(~mask_b, -1e9))
             action_b = dist_b.sample()
@@ -675,6 +711,8 @@ def collect_rollout_double_buffered(
             }
         else:
             obs_fields = {"obs": torch.cat((encoded_a, encoded_b), dim=0)}
+        if action_features_a is not None and action_features_b is not None:
+            obs_fields["action_features"] = torch.cat((action_features_a, action_features_b), dim=0)
         rollout_buffer.store(
             step,
             **obs_fields,
@@ -825,6 +863,11 @@ def update_model(
         static_coords = None
         batch_size = observations.shape[0]
     critic_features = rollout["critic_features"].flatten(0, 1).to(device)
+    all_action_features = (
+        rollout["action_features"].flatten(0, 1).to(device)
+        if "action_features" in rollout
+        else None
+    )
     actions = rollout["actions"].flatten().to(device)
     old_logprobs = rollout["logprobs"].flatten().to(device)
     advantages = _compute_advantages(rollout, args, device)
@@ -877,7 +920,10 @@ def update_model(
             else:
                 assert observations is not None
                 minibatch_obs = observations[index]
-            logits, value = _model_forward(model, minibatch_obs, critic_features[index])
+            minibatch_af = None if all_action_features is None else all_action_features[index]
+            logits, value = _model_forward(
+                model, minibatch_obs, critic_features[index], minibatch_af
+            )
             with torch.no_grad():
                 logits_max_abs_tensor = torch.maximum(
                     logits_max_abs_tensor, logits.detach().float().abs().max().to(torch.float64)
@@ -892,7 +938,9 @@ def update_model(
             if proximal_model is not None:
                 proximal_started = time.perf_counter()
                 with torch.inference_mode():
-                    proximal_logits = _proximal_policy_logits(proximal_model, minibatch_obs)
+                    proximal_logits = _proximal_policy_logits(
+                        proximal_model, minibatch_obs, minibatch_af
+                    )
                     proximal_dist = Categorical(
                         logits=proximal_logits.float().masked_fill(~masks[index], -1e9)
                     )
