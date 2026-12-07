@@ -12,6 +12,7 @@ from ahcrl.contests.ahc061.train_ppo import (
     _compute_advantages,
     _entropy_coef,
     _learning_rate,
+    _masked_categorical_kl,
     create_model,
     parse_args,
     update_model,
@@ -298,3 +299,30 @@ def test_parse_args_validates_adaptive_entropy_options() -> None:
     assert args.entropy_auto_lr == pytest.approx(0.5)
     with pytest.raises(ValueError, match="entropy_target_start"):
         parse_args(["--entropy-target-end", "0.3"])
+
+
+def test_masked_categorical_kl_matches_exact_kl_and_avoids_underflow_inf() -> None:
+    mask = torch.tensor([[True, True, False], [True, True, False]])
+    p_logits = torch.tensor([[1.0, 0.0, 5.0], [1.0, 0.0, 5.0]])
+    q_logits = torch.tensor([[0.5, -0.5, 10.0], [120.0, 0.0, 10.0]])
+    p_dist = torch.distributions.Categorical(logits=p_logits.masked_fill(~mask, -1e9))
+    q_dist = torch.distributions.Categorical(logits=q_logits.masked_fill(~mask, -1e9))
+
+    kl = _masked_categorical_kl(p_dist, q_dist, mask)
+
+    # First row matches exact KL over the two valid actions.
+    exact_0 = torch.distributions.kl_divergence(
+        torch.distributions.Categorical(logits=p_logits[0, :2]),
+        torch.distributions.Categorical(logits=q_logits[0, :2]),
+    )
+    assert kl[0].item() == pytest.approx(exact_0.item(), rel=1e-5, abs=1e-6)
+    # Second row has float32 prob underflow in q_dist (exp(-100) == 0), where
+    # PyTorch's kl_divergence returns inf, but log-space masked KL stays finite.
+    assert torch.isinf(torch.distributions.kl_divergence(p_dist, q_dist)[1])
+    assert torch.isfinite(kl[1])
+    p_probs_1 = torch.softmax(p_logits[1, :2], dim=-1)
+    expected_1 = (
+        p_probs_1
+        * (torch.log_softmax(p_logits[1, :2], dim=-1) - torch.log_softmax(q_logits[1, :2], dim=-1))
+    ).sum()
+    assert kl[1].item() == pytest.approx(expected_1.item(), rel=1e-5, abs=1e-5)

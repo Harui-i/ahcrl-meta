@@ -10,7 +10,7 @@ from typing import Any, cast
 import numpy as np
 import torch
 from torch import nn
-from torch.distributions import Categorical, kl_divergence
+from torch.distributions import Categorical
 
 from ahcrl.envs import RustVecEnv, cargo_server_command
 from ahcrl.training import (
@@ -518,6 +518,23 @@ def _entropy_coef(args: argparse.Namespace, global_step: int) -> float:
     return float(args.entropy_coef + (args.entropy_coef_end - args.entropy_coef) * progress)
 
 
+def _masked_categorical_kl(
+    p_dist: Categorical, q_dist: Categorical, mask: torch.Tensor
+) -> torch.Tensor:
+    """Compute KL(p || q) over valid actions in log-probability space.
+
+    PyTorch's ``kl_divergence`` for ``Categorical`` forces entries with
+    ``q.probs == 0`` to ``inf`` even when ``q.logits`` is finite (e.g. float32
+    underflow for sharp logits or masked-out actions). Evaluating in log-prob
+    space over the valid mask avoids spurious ``inf`` values.
+    """
+    log_p = p_dist.logits
+    log_q = q_dist.logits
+    p_probs = torch.where(mask, p_dist.probs, torch.zeros_like(p_dist.probs))
+    diff = torch.where(mask, log_p - log_q, torch.zeros_like(log_p))
+    return (p_probs * diff).sum(dim=-1)
+
+
 def _compute_advantages(
     rollout: dict[str, torch.Tensor], args: argparse.Namespace, device: torch.device
 ) -> torch.Tensor:
@@ -727,7 +744,7 @@ def update_model(
                 )
                 with torch.no_grad():
                     proximal_current_kl_total += float(
-                        kl_divergence(proximal_dist, dist).mean().item()
+                        _masked_categorical_kl(proximal_dist, dist, masks[index]).mean().item()
                     )
                 importance_weight = policy.proximal_behavior_ratio
                 proximal_behavior_ratio_sum += float(importance_weight.sum().item())
