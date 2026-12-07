@@ -14,6 +14,9 @@ from torch.distributions import Categorical, kl_divergence
 
 from ahcrl.envs import RustVecEnv, cargo_server_command
 from ahcrl.training import (
+    ENTROPY_CONFIG_DEFAULTS,
+    ENTROPY_FLOAT_OPTIONAL_KEYS,
+    ENTROPY_RESUME_OVERRIDE_KEYS,
     FixedSeedEvaluation,
     FP32MasterWeights,
     HybridModularOptimizer,
@@ -24,16 +27,19 @@ from ahcrl.training import (
     TrainingSeedCursor,
     WandbConfig,
     append_evaluation_record,
+    build_entropy_controller,
     build_evaluation_metrics,
     build_optimizer,
     build_standard_ppo_metrics,
     config_for_save,
+    entropy_metrics,
     evaluate_fixed_seeds,
     finish_wandb,
     get_wandb_run_id,
     init_wandb,
     load_initial_model,
     load_latest_training_checkpoint,
+    masked_normalized_entropy,
     optimizer_metrics,
     prepare_run_dir,
     resolve_config,
@@ -76,6 +82,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "epochs": 4,
     "minibatch_size": 1024,
     "entropy_coef": 0.01,
+    **ENTROPY_CONFIG_DEFAULTS,
     "value_coef": 0.5,
     "max_grad_norm": 0.5,
     "proximal_ewma": True,
@@ -643,11 +650,13 @@ def update_model(
     master_weights: FP32MasterWeights | None = None,
     proximal_ewma: ProximalPolicyEWMA | None = None,
     proximal_model: nn.Module | None = None,
+    entropy_coef: float | None = None,
 ) -> dict[str, float]:
     update_started = time.perf_counter()
     profile_timing = args.timing_log_interval > 0
     if (proximal_ewma is None) != (proximal_model is None):
         raise ValueError("proximal EWMA state and model must be provided together")
+    active_entropy_coef = args.entropy_coef if entropy_coef is None else entropy_coef
     observations = _flatten_observations(rollout, device=device, keys=OBSERVATION_KEYS[:-1])
     actions = rollout["actions"].flatten().to(device)
     old_logprobs = rollout["logprobs"].flatten().to(device)
@@ -661,6 +670,7 @@ def update_model(
         "policy_loss": 0.0,
         "value_loss": 0.0,
         "entropy": 0.0,
+        "normalized_entropy": 0.0,
         "clip_frac": 0.0,
         "weighted_policy_loss": 0.0,
         "weighted_value_loss": 0.0,
@@ -765,10 +775,16 @@ def update_model(
             assert policy.proximal_behavior_ratio is not None
             policy_loss = policy.loss
             value_loss = 0.5 * (value.float() - returns[index]).square().mean()
-            entropy = dist.entropy().mean()
+            raw_entropy = dist.entropy()
+            entropy = raw_entropy.mean()
+            norm_entropy = masked_normalized_entropy(raw_entropy, masks[index])
+            use_normalized_entropy = (
+                args.normalized_entropy or args.entropy_target_start is not None
+            )
+            entropy_term = norm_entropy if use_normalized_entropy else entropy
             weighted_policy_loss = policy_loss
             weighted_value_loss = args.value_coef * value_loss
-            entropy_loss = -args.entropy_coef * entropy
+            entropy_loss = -active_entropy_coef * entropy_term
             loss = weighted_policy_loss + weighted_value_loss + entropy_loss
             if profile_timing:
                 _synchronize_device(device)
@@ -858,6 +874,7 @@ def update_model(
             totals["policy_loss"] += float(policy_loss.item())
             totals["value_loss"] += float(value_loss.item())
             totals["entropy"] += float(entropy.item())
+            totals["normalized_entropy"] += float(norm_entropy.item())
             totals["clip_frac"] += float(
                 (clipping_ratio.sub(1.0).abs() > args.clip).float().mean().item()
             )
@@ -974,6 +991,7 @@ def main() -> None:
         else None
     )
     scaler = RunningRewardScaler() if args.reward_scale else None
+    entropy_controller = build_entropy_controller(vars(args))
     global_step = update = 0
     if args.resume_dir is not None:
         checkpoint = load_latest_training_checkpoint(
@@ -1001,6 +1019,11 @@ def main() -> None:
             if not isinstance(scaler_state, dict):
                 raise ValueError("checkpoint reward_scaler state must be an object")
             scaler.load_state_dict(scaler_state)
+        entropy_state = checkpoint.extras.get("entropy_controller")
+        if entropy_controller is not None and entropy_state is not None:
+            if not isinstance(entropy_state, dict):
+                raise ValueError("checkpoint entropy_controller state must be an object")
+            entropy_controller.load_state_dict(entropy_state)
         master_weights.copy_master_to_model()
         if args.total_steps <= global_step:
             raise ValueError(
@@ -1110,6 +1133,9 @@ def main() -> None:
                 seed_cursor=seed_cursor,
                 rollout_buffer=rollout_buffer,
             )
+            current_entropy_coef = (
+                entropy_controller.coef if entropy_controller is not None else args.entropy_coef
+            )
             stats = update_model(
                 model,
                 raw_model,
@@ -1120,6 +1146,15 @@ def main() -> None:
                 master_weights,
                 proximal_ewma,
                 proximal_model,
+                entropy_coef=current_entropy_coef,
+            )
+            entropy_update = (
+                entropy_controller.update(
+                    stats["normalized_entropy"],
+                    progress=global_step / max(args.total_steps, 1),
+                )
+                if entropy_controller is not None
+                else None
             )
             timing_totals["forward_seconds"] += (
                 rollout_timing["forward_seconds"] + stats["forward_seconds"]
@@ -1164,6 +1199,9 @@ def main() -> None:
                         "master_weights": master_weights.state_dict(),
                         "proximal_policy_ewma": (
                             None if proximal_ewma is None else proximal_ewma.state_dict()
+                        ),
+                        "entropy_controller": (
+                            None if entropy_controller is None else entropy_controller.state_dict()
                         ),
                     },
                 )
@@ -1234,6 +1272,9 @@ def main() -> None:
             }
             metrics |= evaluation_metrics
             metrics["train/next_seed_start"] = seed_cursor.next_seed_start
+            metrics |= entropy_metrics(
+                stats, entropy_coef=current_entropy_coef, entropy_update=entropy_update
+            )
             update_run_state(
                 args.run_dir,
                 global_step=global_step,
@@ -1269,6 +1310,8 @@ def main() -> None:
                 f"epochs={int(stats['training_epochs'])} "
                 f"policy_loss={stats['policy_loss']:.5f} value_loss={stats['value_loss']:.5f} "
                 f"entropy={stats['entropy']:.5f} "
+                f"norm_ent={stats['normalized_entropy']:.4f} "
+                f"ent_coef={current_entropy_coef:.6f} "
                 f"critic_forward_total={timing_totals['critic_forward_seconds']:.3f} "
                 f"{timing_suffix} "
                 f"checkpoint={checkpoint}",
@@ -1301,6 +1344,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         elif default is None:
             if key in OPTIONAL_INTEGER_CONFIG_KEYS:
                 parser.add_argument(option, dest=key, type=int, default=argparse.SUPPRESS)
+            elif key in ENTROPY_FLOAT_OPTIONAL_KEYS:
+                parser.add_argument(option, dest=key, type=float, default=argparse.SUPPRESS)
             else:
                 parser.add_argument(option, dest=key, default=argparse.SUPPRESS)
         elif isinstance(default, int):
@@ -1351,7 +1396,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         cli_values=cli,
         config_path=config_path,
         resume_dir=resume_dir,
-        allowed_resume_override_keys=RESUME_ALLOWED_OVERRIDE_KEYS,
+        allowed_resume_override_keys=RESUME_ALLOWED_OVERRIDE_KEYS | ENTROPY_RESUME_OVERRIDE_KEYS,
         path_keys=("artifact_dir",),
     )
     config["resume_dir"] = resume_dir
@@ -1394,6 +1439,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         > uint64_max
     ):
         raise ValueError("evaluation seed range must fit in uint64")
+    build_entropy_controller(config)
     return argparse.Namespace(**config)
 
 
