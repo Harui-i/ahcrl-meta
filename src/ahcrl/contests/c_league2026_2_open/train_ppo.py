@@ -15,16 +15,22 @@ from torch.distributions import Categorical
 from ahcrl.contests.ahc063.train_ppo import ProximalPolicyEWMA, RunningRewardScaler
 from ahcrl.envs import RustVecEnv, cargo_server_command
 from ahcrl.training import (
+    ENTROPY_CONFIG_DEFAULTS,
+    ENTROPY_FLOAT_OPTIONAL_KEYS,
+    ENTROPY_RESUME_OVERRIDE_KEYS,
     FP32MasterWeights,
     HybridModularOptimizer,
+    NormalizedEntropyAccumulator,
     RolloutBuffer,
     RolloutFieldSpec,
     TrainingProgress,
     TrainingSeedCursor,
     WandbConfig,
+    build_entropy_controller,
     build_optimizer,
     build_standard_ppo_metrics,
     config_for_save,
+    entropy_metrics,
     finish_wandb,
     get_wandb_run_id,
     init_wandb,
@@ -69,6 +75,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "epochs": 1,
     "minibatch_size": 32,
     "entropy_coef": 0.01,
+    **ENTROPY_CONFIG_DEFAULTS,
     "value_coef": 0.5,
     "max_grad_norm": 0.5,
     "proximal_ewma": True,
@@ -234,7 +241,9 @@ def update_model(
     device: torch.device,
     master: FP32MasterWeights,
     proximal: ProximalPolicyEWMA | None,
+    entropy_coef: float | None = None,
 ) -> dict[str, float]:
+    active_entropy_coef = args.entropy_coef if entropy_coef is None else entropy_coef
     target = rollout["target"].flatten(0, 1).to(device)
     occupied = rollout["occupied"].flatten(0, 1).to(device)
     actions = rollout["actions"].flatten().to(device)
@@ -256,6 +265,7 @@ def update_model(
             "total_loss",
         )
     }
+    norm_entropy_acc = NormalizedEntropyAccumulator()
     count = 0
     for _ in range(args.epochs):
         permutation = torch.randperm(target.shape[0], device=device)
@@ -292,8 +302,14 @@ def update_model(
                 continue
             policy_loss = result.loss
             value_loss = 0.5 * (value.float() - returns[index]).square().mean()
-            entropy = dist.entropy().mean()
-            loss = policy_loss + args.value_coef * value_loss - args.entropy_coef * entropy
+            raw_entropy = dist.entropy()
+            entropy = raw_entropy.mean()
+            norm_entropy = norm_entropy_acc.add(raw_entropy, masks[index])
+            use_normalized_entropy = (
+                args.normalized_entropy or args.entropy_target_start is not None
+            )
+            entropy_term = norm_entropy if use_normalized_entropy else entropy
+            loss = policy_loss + args.value_coef * value_loss - active_entropy_coef * entropy_term
             raw_model.zero_grad(set_to_none=True)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -315,7 +331,7 @@ def update_model(
             )
             total["weighted_policy_loss"] += float(policy_loss.item())
             total["weighted_value_loss"] += float(args.value_coef * value_loss.item())
-            total["entropy_loss"] += float(-args.entropy_coef * entropy.item())
+            total["entropy_loss"] += float(-active_entropy_coef * entropy_term.item())
             total["total_loss"] += float(loss.item())
             total["grad_norm"] = grad_norm
             total["current_behavior_approx_kl"] = (
@@ -324,12 +340,16 @@ def update_model(
                 else 0.0
             )
             count += 1
-    return {
-        key: value / max(count, 1)
-        if key not in {"grad_norm", "current_behavior_approx_kl"}
-        else value
-        for key, value in total.items()
-    } | optimizer_metrics(optimizer)
+    return (
+        {
+            key: value / max(count, 1)
+            if key not in {"grad_norm", "current_behavior_approx_kl"}
+            else value
+            for key, value in total.items()
+        }
+        | norm_entropy_acc.stats()
+        | optimizer_metrics(optimizer)
+    )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -352,7 +372,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         elif isinstance(default, Path):
             parser.add_argument(option, dest=key, type=Path, default=argparse.SUPPRESS)
         elif default is None:
-            parser.add_argument(option, dest=key, default=argparse.SUPPRESS)
+            arg_type = float if key in ENTROPY_FLOAT_OPTIONAL_KEYS else str
+            parser.add_argument(option, dest=key, type=arg_type, default=argparse.SUPPRESS)
         else:
             parser.add_argument(option, dest=key, type=type(default), default=argparse.SUPPRESS)
     parser.add_argument(
@@ -396,6 +417,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "env_workers",
             "lr",
             "epochs",
+            *ENTROPY_RESUME_OVERRIDE_KEYS,
             "wandb_enabled",
             "wandb_project",
             "wandb_entity",
@@ -411,6 +433,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError("checkpoint_interval_updates must be positive")
     if config["minibatch_size"] <= 0:
         raise ValueError("minibatch_size must be positive")
+    build_entropy_controller(config)
     return argparse.Namespace(**config)
 
 
@@ -450,6 +473,7 @@ def main() -> None:
         else None
     )
     scaler = RunningRewardScaler() if args.reward_scale else None
+    entropy_controller = build_entropy_controller(vars(args))
     global_step = update = 0
     if args.resume_dir is not None:
         checkpoint = load_latest_training_checkpoint(
@@ -461,6 +485,11 @@ def main() -> None:
         )
         master.load_state_dict(checkpoint.extras["master_weights"])
         master.copy_master_to_model()
+        if (
+            entropy_controller is not None
+            and checkpoint.extras.get("entropy_controller") is not None
+        ):
+            entropy_controller.load_state_dict(checkpoint.extras["entropy_controller"])
     env = RustVecEnv(
         cargo_server_command(RL_TOOLS_MANIFEST),
         args.num_envs,
@@ -493,8 +522,27 @@ def main() -> None:
             rollout, obs = collect_rollout(
                 model, env, obs, args, device, scaler, seed_cursor, buffer
             )
+            current_entropy_coef = (
+                entropy_controller.coef if entropy_controller is not None else args.entropy_coef
+            )
             stats = update_model(
-                model, raw_model, optimizer, rollout, args, device, master, proximal
+                model,
+                raw_model,
+                optimizer,
+                rollout,
+                args,
+                device,
+                master,
+                proximal,
+                entropy_coef=current_entropy_coef,
+            )
+            entropy_update = (
+                entropy_controller.update(
+                    stats["normalized_entropy"],
+                    progress=global_step / max(args.total_steps, 1),
+                )
+                if entropy_controller is not None and stats["normalized_entropy_valid_count"] > 0.0
+                else None
             )
             global_step += args.num_envs * args.rollout_steps
             update += 1
@@ -513,6 +561,9 @@ def main() -> None:
                             None if proximal is None else proximal.state_dict()
                         ),
                         "reward_scaler": None if scaler is None else scaler.state_dict(),
+                        "entropy_controller": (
+                            None if entropy_controller is None else entropy_controller.state_dict()
+                        ),
                     },
                 )
             metrics = build_standard_ppo_metrics(
@@ -523,6 +574,9 @@ def main() -> None:
                 update_stats=stats,
             )
             metrics["train/next_seed_start"] = seed_cursor.next_seed_start
+            metrics |= entropy_metrics(
+                stats, entropy_coef=current_entropy_coef, entropy_update=entropy_update
+            )
             update_run_state(
                 args.run_dir,
                 global_step=global_step,
@@ -532,7 +586,8 @@ def main() -> None:
             print(
                 f"update={update} step={global_step} fps={metrics['summary/fps']:.1f} "
                 f"mean_reward={metrics['train/mean_reward']:.5f} "
-                f"entropy={stats['entropy']:.5f} checkpoint={checkpoint}",
+                f"entropy={stats['entropy']:.5f} norm_ent={stats['normalized_entropy']:.4f} "
+                f"ent_coef={current_entropy_coef:.6f} checkpoint={checkpoint}",
                 flush=True,
             )
             if wandb_run is not None:
