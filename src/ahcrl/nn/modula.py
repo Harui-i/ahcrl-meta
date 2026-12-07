@@ -541,7 +541,7 @@ def _bounded_parameter_declarations(
                 BoundedRMSVectorGeometry(radius=DEFAULT_VECTOR_RADIUS),
             ),
         )
-    if isinstance(module, (nn.GroupNorm, nn.LayerNorm)):
+    if isinstance(module, (nn.GroupNorm, nn.LayerNorm, nn.RMSNorm)):
         if module.weight is not None and module.weight.requires_grad:
             declarations.setdefault(
                 "weight",
@@ -549,7 +549,8 @@ def _bounded_parameter_declarations(
                     BoundedDiagonalGeometry(radius=DEFAULT_NORM_GAIN_RADIUS, center=1.0),
                 ),
             )
-        if module.bias is not None and module.bias.requires_grad:
+        bias_param = getattr(module, "bias", None)
+        if bias_param is not None and bias_param.requires_grad:
             declarations.setdefault(
                 "bias",
                 _DeclaredParameterGeometry(

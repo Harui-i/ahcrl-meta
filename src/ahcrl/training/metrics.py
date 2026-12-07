@@ -169,6 +169,7 @@ def build_standard_ppo_metrics(
                 "episode/score_std": score_std,
             }
     optional_stats = {
+        "learning_rate": "train/learning_rate",
         "current_behavior_approx_kl": "train/current_behavior_approx_kl",
         "max_abs_log_ratio": "train/max_abs_log_ratio",
         "trust_region_stop_count": "train/trust_region_stop_count",

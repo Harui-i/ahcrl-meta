@@ -1,0 +1,50 @@
+[training]
+env_workers = 0
+num_envs = 4
+total_steps = 4096
+rollout_steps = 32
+seed_start = 0
+seed_stride = 1
+seed_group_size = 1
+device = "cpu"
+compile = false
+artifact_dir = "contests/ahc-058/artifacts/ppo"
+checkpoint_interval_updates = 1
+
+[ppo]
+lr = 0.0004
+lr_warmup = true
+lr_warmup_fraction = 0.1
+lr_min_ratio = 0.04
+optimizer = "modula"
+weight_decay = 0.0
+modula_momentum = 0.95
+modula_nesterov = true
+modula_initialize = true
+modula_project = false
+modula_target_kl = 0.03
+gamma = 1.0
+gae_lambda = 0.95
+clip = 0.2
+epochs = 1
+minibatch_size = 32
+entropy_coef = 0.01
+entropy_coef_end = 0.01
+value_coef = 0.5
+max_grad_norm = 0.5
+proximal_ewma = true
+proximal_ewma_com = 256.0
+reward_scale = false
+adv_norm_floor = 0.02
+grpo_weight = 0.0
+
+[wandb]
+enabled = false
+project = "ahcrl-meta-ahc058"
+name = "ahc058-ppo-ewma-smoke-com256"
+tags = ["ahc058", "ppo-ewma", "ewma", "smoke"]
+
+[model]
+channels = 32
+blocks = 2
+heads = 4

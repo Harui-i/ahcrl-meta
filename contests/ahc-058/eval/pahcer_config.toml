@@ -1,0 +1,38 @@
+[general]
+version = "0.3.1"
+
+[problem]
+problem_name = "ahc058"
+objective = "Max"
+score_regex = '(?m)^\s*Score\s*=\s*(?P<score>\d+)\s*$'
+
+[test]
+start_seed = 0
+end_seed = 100
+threads = 0
+out_dir = "./pahcer"
+
+[[test.compile_steps]]
+program = "bash"
+args = [
+  "-lc",
+  """
+set -euo pipefail
+mkdir -p ../tools/out ../tools/err
+g++ -std=c++20 -O2 main.cpp -o a.out
+""",
+]
+
+[[test.test_steps]]
+program = "./a.out"
+args = []
+stdin = "../tools/in/{SEED04}.txt"
+stdout = "../tools/out/{SEED04}.txt"
+stderr = "../tools/err/{SEED04}.txt"
+measure_time = true
+
+[[test.test_steps]]
+program = "./target/release/vis"
+args = ["./in/{SEED04}.txt", "./out/{SEED04}.txt"]
+current_dir = "../tools"
+measure_time = false
