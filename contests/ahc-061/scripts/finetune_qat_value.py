@@ -17,7 +17,11 @@ import torch.nn.functional as F
 from torch.func import functional_call
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from export_q4_search import _q4_value_tensor_names  # noqa: E402
+from export_q4_search import (  # noqa: E402
+    _FP16_MAX_ELEMENTS,
+    _q4_value_tensor_names,
+    resolve_q8_names,
+)
 from export_torchscript_submit import _q4_tensor_names, load_export_model  # noqa: E402
 
 from ahcrl.contests.ahc061.model import PPOModel  # noqa: E402
@@ -33,7 +37,7 @@ def fake_quantize_tensor(
     """Exact STE mirror of pack_q4_policy_value group-128 Q4/Q8/FP16 quantization."""
     flat = w.reshape(-1)
     n = flat.numel()
-    if n <= 4096:
+    if n < _FP16_MAX_ELEMENTS:
         q = flat.to(torch.float16).float()
         return w + (q.reshape(w.shape) - w).detach()
 
@@ -46,7 +50,7 @@ def fake_quantize_tensor(
     abs_max = groups.abs().amax(dim=-1, keepdim=True)
     if is_q8:
         scale = (abs_max / 127.0).clamp_min(1e-30)
-        q_groups = torch.clamp(torch.round(groups / scale), -128.0, 127.0) * scale
+        q_groups = torch.clamp(torch.round(groups / scale), -127.0, 127.0) * scale
     else:
         scale = (abs_max / 7.0).clamp_min(1e-30)
         scale_fp16 = scale.to(torch.float16).float().clamp_min(1e-30)
@@ -58,7 +62,7 @@ def fake_quantize_tensor(
 def build_qat_params(
     model: torch.nn.Module,
     quant_names: set[str],
-    q8_names: set[str],
+    q8_names: frozenset[str],
 ) -> dict[str, torch.Tensor]:
     params: dict[str, torch.Tensor] = {}
     for name, p in model.named_parameters():
@@ -202,6 +206,7 @@ def train_qat(
     *,
     q8_heads: bool,
     q8_attn: bool,
+    grid_attention: bool,
     value_target: str,
     epochs: int,
     batch_size: int,
@@ -214,19 +219,14 @@ def train_qat(
 
     p_names = _q4_tensor_names(student)
     v_names = _q4_value_tensor_names(student)
-    quant_names = set(p_names + v_names)
-    head_prefixes = (
-        "policy.policy.",
-        "value.mlp.",
-        "value.critic_player_encoder.",
-        "value.critic_encoder.",
+    all_names = p_names + v_names
+    quant_names = set(all_names)
+    q8_names = resolve_q8_names(
+        all_names,
+        q8_heads=q8_heads,
+        q8_attn=q8_attn,
+        grid_attention=grid_attention,
     )
-    q8_names: set[str] = set()
-    for name in quant_names:
-        if q8_heads and name.startswith(head_prefixes):
-            q8_names.add(name)
-        if q8_attn and (".qkv.weight" in name or ".proj.weight" in name):
-            q8_names.add(name)
 
     optimizer = torch.optim.AdamW(student.parameters(), lr=lr, weight_decay=1e-4)
     n_total = dataset["planes"].shape[0]
@@ -349,10 +349,14 @@ def main() -> None:
         args.checkpoint if args.checkpoint is not None else args.run_dir / "checkpoint_latest.pt"
     )
     raw_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-    rs = raw_ckpt.get("extras", {}).get("reward_scaler", {})
-    reward_std = (
-        math.sqrt(float(rs["m2"]) / max(float(rs["count"]), 1.0)) if rs.get("count") else 1.0
-    )
+    rs = (raw_ckpt.get("extras") or {}).get("reward_scaler")
+    if isinstance(rs, dict) and rs.get("count", 0) > 0:
+        reward_std = max(
+            math.sqrt(float(rs["m2"]) / float(rs["count"])),
+            float(rs.get("epsilon", 1e-8)),
+        )
+    else:
+        reward_std = 1.0
     gamma = float(config.get("gamma", 0.99))
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -370,12 +374,14 @@ def main() -> None:
         noisy_temp=0.5,
     )
 
+    grid_attention = bool(config.get("model_grid_attention", False))
     for variant in args.variants:
         student = train_qat(
             teacher,
             dataset,
             q8_heads=args.q8_heads,
             q8_attn=args.q8_attn,
+            grid_attention=grid_attention,
             value_target=variant,
             epochs=args.epochs,
             batch_size=args.batch_size,

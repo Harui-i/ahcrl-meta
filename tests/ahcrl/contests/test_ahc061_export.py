@@ -227,3 +227,40 @@ def test_pure_cpp_search_render_has_no_libtorch_and_supports_grid_attn(tmp_path:
     assert "constexpr int MODEL_VALUE_CHANNELS = 16;" in rendered
     assert "constexpr bool MODEL_GRID_ATTENTION = true;" in rendered
     assert "constexpr int SEARCH_TIME_LIMIT_MS = 1770;" in rendered
+    assert "if (SEARCH_THREE_STEP_GAP > 0.0" in rendered
+    assert "g_search_stats.three_step_turns += 1;" in rendered
+
+
+def test_qat_fake_quantize_matches_exporter_cutoff_and_q8_names() -> None:
+    export_q4_search = _load_script("export_q4_search.py", "ahc061_q4_search_qat")
+    finetune_qat_value = _load_script("finetune_qat_value.py", "ahc061_finetune_qat")
+
+    torch.manual_seed(0)
+    # 1024 < 2048 -> FP16 in both exporter and QAT
+    small = torch.randn(32, 32)
+    q_small = finetune_qat_value.fake_quantize_tensor(small, is_q8=False)
+    assert torch.equal(q_small, small.to(torch.float16).float())
+
+    # 2048 and 4096 >= 2048 -> Q4 (not FP16) in both exporter and QAT
+    for shape in ((32, 64), (64, 64)):
+        w = torch.randn(*shape)
+        q4 = finetune_qat_value.fake_quantize_tensor(w, is_q8=False)
+        fp16 = w.to(torch.float16).float()
+        assert not torch.allclose(q4, fp16, atol=1e-3)
+        packed = export_q4_search._pack_tensors_q4([w], names=["test"], q8_names=frozenset())
+        assert packed[0] == 0  # Q4 tag
+
+    # Shared q8 name resolution matches grid_attention exclusion and excludes value.mlp.0.weight
+    names = [
+        "policy.policy.query_mlp.0.weight",
+        "policy.policy.key_mlp.0.weight",
+        "value.mlp.0.weight",
+        "value.mlp.2.weight",
+        "policy.trunk.grid_attn.qkv.weight",
+    ]
+    q8 = export_q4_search.resolve_q8_names(names, q8_heads=True, q8_attn=True, grid_attention=True)
+    assert "policy.policy.query_mlp.0.weight" not in q8
+    assert "value.mlp.0.weight" not in q8
+    assert "policy.policy.key_mlp.0.weight" in q8
+    assert "value.mlp.2.weight" in q8
+    assert "policy.trunk.grid_attn.qkv.weight" in q8

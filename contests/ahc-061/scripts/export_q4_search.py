@@ -96,6 +96,8 @@ def _q4_value_tensor_names(model: PPOModel) -> list[str]:
     return names
 
 
+_FP16_MAX_ELEMENTS = 2048
+
 _Q8_HEAD_NAMES = frozenset(
     {
         "policy.policy.query_mlp.0.weight",
@@ -109,6 +111,23 @@ _Q8_HEAD_NAMES = frozenset(
 )
 
 
+def resolve_q8_names(
+    all_names: list[str],
+    *,
+    q8_heads: bool = False,
+    q8_attn: bool = False,
+    grid_attention: bool = False,
+) -> frozenset[str]:
+    q8_set: set[str] = set(_Q8_HEAD_NAMES) if q8_heads else set()
+    if q8_heads and grid_attention:
+        q8_set.discard("policy.policy.query_mlp.0.weight")
+    if q8_attn:
+        for name in all_names:
+            if ".qkv.weight" in name or ".proj.weight" in name:
+                q8_set.add(name)
+    return frozenset(q8_set)
+
+
 def _pack_tensors_q4(
     tensors: list[torch.Tensor],
     names: list[str] | None = None,
@@ -119,7 +138,7 @@ def _pack_tensors_q4(
         values = tensor.reshape(-1)
         n = values.numel()
         name = names[idx] if names is not None and idx < len(names) else ""
-        if n < 2048:
+        if n < _FP16_MAX_ELEMENTS:
             packed += b"\x01" + struct.pack("<I", n)
             packed += values.to(torch.float16).numpy().tobytes()
             continue
@@ -163,7 +182,7 @@ def pack_q4_policy_value(
     q8_attn: bool = False,
 ) -> tuple[bytes, float]:
     checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    rs = checkpoint.get("extras", {}).get("reward_scaler")
+    rs = (checkpoint.get("extras") or {}).get("reward_scaler")
     if isinstance(rs, dict) and rs.get("count", 0) > 0:
         reward_std = max(math.sqrt(float(rs["m2"]) / float(rs["count"])), float(rs["epsilon"]))
     else:
@@ -189,17 +208,16 @@ def pack_q4_policy_value(
     # Version 5: Policy + Value Q4 bundle
     packed = bytearray(b"AHC061Q4\x05")
     packed += struct.pack("<H", len(policy_names) + len(value_names))
-    q8_set: set[str] = set(_Q8_HEAD_NAMES) if q8_heads else set()
-    if q8_heads and bool(config.get("model_grid_attention", False)):
-        q8_set.discard("policy.policy.query_mlp.0.weight")
-    if q8_attn:
-        for name in all_names:
-            if ".qkv.weight" in name or ".proj.weight" in name:
-                q8_set.add(name)
+    q8_names = resolve_q8_names(
+        all_names,
+        q8_heads=q8_heads,
+        q8_attn=q8_attn,
+        grid_attention=bool(config.get("model_grid_attention", False)),
+    )
     packed += _pack_tensors_q4(
         tensors,
         names=tensor_names,
-        q8_names=frozenset(q8_set),
+        q8_names=q8_names,
     )
     return bytes(packed), reward_std
 
