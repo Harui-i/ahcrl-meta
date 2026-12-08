@@ -10,7 +10,11 @@ from typing import Any, cast
 
 import torch
 
-from ahcrl.contests.ahc061.encoder import CATEGORICAL_EXCLUDED_CHANNELS, NUM_PLANES
+from ahcrl.contests.ahc061.encoder import (
+    ACTION_FEATURE_DIM,
+    CATEGORICAL_EXCLUDED_CHANNELS,
+    NUM_PLANES,
+)
 from ahcrl.contests.ahc061.model import PPOModel
 from ahcrl.nn.observation import RunningObservationNormalizer
 
@@ -219,19 +223,42 @@ def pack_q4_ensemble(entries: list[tuple[Path, dict[str, object], float]]) -> by
         blocks = int(cast(Any, config["model_blocks"]))
         kernel_size = int(cast(Any, config.get("model_kernel_size", 3)))
         global_context = 1 if bool(config.get("model_global_context", False)) else 0
+        grid_attention = 1 if bool(config.get("model_grid_attention", False)) else 0
         payload = pack_q4_policy(checkpoint_path, config)
         packed += struct.pack(
-            "<HHBBfI", channels, blocks, kernel_size, global_context, float(weight), len(payload)
+            "<HHBBBfI",
+            channels,
+            blocks,
+            kernel_size,
+            global_context,
+            grid_attention,
+            float(weight),
+            len(payload),
         )
         packed += payload
     return bytes(packed)
 
 
+class _TorchScriptExportWrapper(torch.nn.Module):
+    def __init__(self, model: torch.nn.Module) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(
+        self, x: torch.Tensor, action_features: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return cast(
+            tuple[torch.Tensor, torch.Tensor], self.model(x, action_features=action_features)
+        )
+
+
 def export_torchscript(checkpoint_path: Path, config: dict[str, object]) -> bytes:
     model = load_export_model(checkpoint_path, config)
+    wrapper = _TorchScriptExportWrapper(model).eval()
     dummy = torch.zeros((1, NUM_PLANES, 10, 10), dtype=torch.bfloat16)
+    dummy_action_features = torch.zeros((1, ACTION_FEATURE_DIM, 10, 10), dtype=torch.bfloat16)
     with torch.no_grad():
-        traced = torch.jit.trace(model, dummy, strict=True)
+        traced = torch.jit.trace(wrapper, (dummy, dummy_action_features), strict=True)
         frozen = torch.jit.freeze(traced)
     with tempfile.NamedTemporaryFile(suffix=".pt") as f:
         frozen.save(f.name)
@@ -1572,13 +1599,14 @@ struct Q4Ensemble {
                 int blk = static_cast<int>(u16());
                 int ks = static_cast<int>(bytes.at(pos++));
                 bool gc = bytes.at(pos++) != 0;
+                bool ga = bytes.at(pos++) != 0;
                 uint32_t wbits = u32();
                 float w = 1.0f;
                 memcpy(&w, &wbits, sizeof(w));
                 uint32_t plen = u32();
                 vector<unsigned char> sub(bytes.begin() + pos, bytes.begin() + pos + plen);
                 pos += plen;
-                models.emplace_back(sub, ch, blk, ks, gc);
+                models.emplace_back(sub, ch, blk, ks, gc, ga);
                 weights.push_back(w);
             }
             if (pos != bytes.size()) throw runtime_error("q4 ensemble has trailing data");

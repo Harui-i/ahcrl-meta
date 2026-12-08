@@ -212,6 +212,7 @@ def render_q4_search_cpp(
     pf_particles: int,
     channels: int,
     blocks: int,
+    critic_channels: int | None = None,
     kernel_size: int = 3,
     global_context: bool = False,
     grid_attention: bool = False,
@@ -233,6 +234,9 @@ def render_q4_search_cpp(
     policy_temp: float = 1.0,
     adaptive_mu: bool = False,
 ) -> str:
+    v_channels = (
+        channels if critic_channels is None or critic_channels <= 0 else int(critic_channels)
+    )
     source = render_q4_cpp(
         encoded,
         checkpoint_name=checkpoint_name,
@@ -244,6 +248,13 @@ def render_q4_search_cpp(
         kernel_size=kernel_size,
         global_context=global_context,
         grid_attention=grid_attention,
+    )
+    old_ch_const = f"constexpr int MODEL_CHANNELS = {channels};"
+    assert old_ch_const in source
+    source = source.replace(
+        old_ch_const,
+        f"{old_ch_const}\nconstexpr int MODEL_VALUE_CHANNELS = {v_channels};",
+        1,
     )
     # 1. Update header version & tensor count in Q4Reader
     source = source.replace(
@@ -258,6 +269,8 @@ def render_q4_search_cpp(
     old_members = """    Tensor readout_weight, readout_gain;
     Tensor mean, invstd;"""
     new_members = """    Tensor readout_weight, readout_gain;
+    int v_channels = MODEL_VALUE_CHANNELS;
+    int v_groups = 1;
     Tensor v_owner_embedding, v_level_embedding, v_position_embedding;
     Tensor v_cell_encoder1_weight, v_cell_encoder1_bias;
     Tensor v_cell_encoder2_weight, v_cell_encoder2_bias;
@@ -279,60 +292,66 @@ def render_q4_search_cpp(
         invstd = reader.take({1, NUM_PLANES, 1, 1});"""
     new_load_tail = """        readout_weight = reader.take({1, channels});
         readout_gain = reader.take({1});
+        v_channels = MODEL_VALUE_CHANNELS;
+        v_groups = 1;
+        for (int g = min(8, v_channels); g >= 1; --g) {
+            if (v_channels % g == 0) { v_groups = g; break; }
+        }
+        const int v_gc_hidden = max(16, v_channels / 2);
         v_owner_embedding = reader.take({9, 9});
         v_level_embedding = reader.take({6, 6});
         v_position_embedding = reader.take({9, 9});
-        v_cell_encoder1_weight = reader.take({channels * 4, TYPED_NUM_PLANES});
-        v_cell_encoder1_bias = reader.take({channels * 4});
-        v_cell_encoder2_weight = reader.take({channels, channels * 4});
-        v_cell_encoder2_bias = reader.take({channels});
-        v_trunk_weight = reader.take({channels, channels, 3, 3});
-        v_trunk_norm_weight = reader.take({channels});
-        v_trunk_norm_bias = reader.take({channels});
+        v_cell_encoder1_weight = reader.take({v_channels * 4, TYPED_NUM_PLANES});
+        v_cell_encoder1_bias = reader.take({v_channels * 4});
+        v_cell_encoder2_weight = reader.take({v_channels, v_channels * 4});
+        v_cell_encoder2_bias = reader.take({v_channels});
+        v_trunk_weight = reader.take({v_channels, v_channels, 3, 3});
+        v_trunk_norm_weight = reader.take({v_channels});
+        v_trunk_norm_bias = reader.take({v_channels});
         for (int i = 0; i < num_blocks; ++i) {
             ConvNeXtBlock block;
-            block.channels = channels;
+            block.channels = v_channels;
             block.kernel_size = kernel_size;
             block.global_context = global_context;
             block.residual_branch_scale = branch_scale;
-            block.layer_scale = reader.take({channels});
-            block.depthwise_weight = reader.take({channels, 1, kernel_size, kernel_size});
-            block.depthwise_bias = reader.take({channels});
-            block.norm_weight = reader.take({channels});
-            block.norm_bias = reader.take({channels});
-            block.pointwise1_weight = reader.take({channels * 4, channels});
-            block.pointwise1_bias = reader.take({channels * 4});
-            block.pointwise2_weight = reader.take({channels, channels * 4});
-            block.pointwise2_bias = reader.take({channels});
+            block.layer_scale = reader.take({v_channels});
+            block.depthwise_weight = reader.take({v_channels, 1, kernel_size, kernel_size});
+            block.depthwise_bias = reader.take({v_channels});
+            block.norm_weight = reader.take({v_channels});
+            block.norm_bias = reader.take({v_channels});
+            block.pointwise1_weight = reader.take({v_channels * 4, v_channels});
+            block.pointwise1_bias = reader.take({v_channels * 4});
+            block.pointwise2_weight = reader.take({v_channels, v_channels * 4});
+            block.pointwise2_bias = reader.take({v_channels});
             if (global_context) {
-                block.gc1_weight = reader.take({gc_hidden, channels * 2});
-                block.gc1_bias = reader.take({gc_hidden});
-                block.gc2_weight = reader.take({channels, gc_hidden});
-                block.gc2_bias = reader.take({channels});
+                block.gc1_weight = reader.take({v_gc_hidden, v_channels * 2});
+                block.gc1_bias = reader.take({v_gc_hidden});
+                block.gc2_weight = reader.take({v_channels, v_gc_hidden});
+                block.gc2_bias = reader.take({v_channels});
             }
             v_blocks.push_back(move(block));
         }
         if (grid_attention) {
-            v_grid_attn.channels = channels;
+            v_grid_attn.channels = v_channels;
             v_grid_attn.residual_branch_scale = branch_scale;
-            v_grid_attn.norm_weight = reader.take({channels});
-            v_grid_attn.norm_bias = reader.take({channels});
-            v_grid_attn.qkv_weight = reader.take({channels * 3, channels});
-            v_grid_attn.qkv_bias = reader.take({channels * 3});
-            v_grid_attn.proj_weight = reader.take({channels, channels});
-            v_grid_attn.proj_bias = reader.take({channels});
-            v_grid_attn.layer_scale = reader.take({channels});
+            v_grid_attn.norm_weight = reader.take({v_channels});
+            v_grid_attn.norm_bias = reader.take({v_channels});
+            v_grid_attn.qkv_weight = reader.take({v_channels * 3, v_channels});
+            v_grid_attn.qkv_bias = reader.take({v_channels * 3});
+            v_grid_attn.proj_weight = reader.take({v_channels, v_channels});
+            v_grid_attn.proj_bias = reader.take({v_channels});
+            v_grid_attn.layer_scale = reader.take({v_channels});
         }
-        const int PLAYER_EMB = channels / MAX_PLAYERS > 8 ? channels / MAX_PLAYERS : 8;
+        const int PLAYER_EMB = v_channels / MAX_PLAYERS > 8 ? v_channels / MAX_PLAYERS : 8;
         v_cplayer_weight = reader.take({PLAYER_EMB, 5});
         v_cplayer_bias = reader.take({PLAYER_EMB});
-        v_cenc_weight = reader.take({channels, MAX_PLAYERS * PLAYER_EMB});
-        v_cenc_bias = reader.take({channels});
-        v_mlp1_weight = reader.take({channels * 2, channels * 3 + NUM_PLANES * 2});
-        v_mlp1_bias = reader.take({channels * 2});
-        v_mlp2_weight = reader.take({channels * 2, channels * 2});
-        v_mlp2_bias = reader.take({channels * 2});
-        v_readout_weight = reader.take({1, channels * 2});
+        v_cenc_weight = reader.take({v_channels, MAX_PLAYERS * PLAYER_EMB});
+        v_cenc_bias = reader.take({v_channels});
+        v_mlp1_weight = reader.take({v_channels * 2, v_channels * 3 + NUM_PLANES * 2});
+        v_mlp1_bias = reader.take({v_channels * 2});
+        v_mlp2_weight = reader.take({v_channels * 2, v_channels * 2});
+        v_mlp2_bias = reader.take({v_channels * 2});
+        v_readout_weight = reader.take({1, v_channels * 2});
         v_readout_gain = reader.take({1});
         mean = reader.take({1, NUM_PLANES, 1, 1});
         invstd = reader.take({1, NUM_PLANES, 1, 1});"""
@@ -367,7 +386,7 @@ def render_q4_search_cpp(
         x = qlinear(x, v_cell_encoder2_weight, v_cell_encoder2_bias);
         x = x.permute({0, 3, 1, 2});
         x = group_norm(
-            conv2d(x, v_trunk_weight, Tensor(), 1, 1), v_trunk_norm_weight, v_trunk_norm_bias, groups, channels
+            conv2d(x, v_trunk_weight, Tensor(), 1, 1), v_trunk_norm_weight, v_trunk_norm_bias, v_groups, v_channels
         );
         x = torch::relu(x);
         for (const auto& block : v_blocks) x = block.forward(x);
@@ -985,6 +1004,8 @@ def main() -> None:
         checkpoint_path, config, q8_heads=args.q8_heads, q8_attn=args.q8_attn
     )
     encoded = base91_encode(packed)
+    raw_critic_ch = int(config.get("model_critic_channels", 0) or 0)
+    critic_channels = raw_critic_ch if raw_critic_ch > 0 else int(config["model_channels"])
     cpp = render_q4_search_cpp(
         encoded,
         checkpoint_name=checkpoint_path.name,
@@ -992,6 +1013,7 @@ def main() -> None:
         pf_particles=args.pf_particles,
         channels=int(config["model_channels"]),
         blocks=int(config["model_blocks"]),
+        critic_channels=critic_channels,
         kernel_size=int(config.get("model_kernel_size", 3)),
         global_context=bool(config.get("model_global_context", False)),
         grid_attention=bool(config.get("model_grid_attention", False)),
