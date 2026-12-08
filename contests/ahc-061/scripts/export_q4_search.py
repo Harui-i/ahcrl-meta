@@ -233,7 +233,16 @@ def render_q4_search_cpp(
     value_tta: int = 1,
     policy_temp: float = 1.0,
     adaptive_mu: bool = False,
+    adaptive_mu_mode: str | None = None,
+    search_stats: bool = False,
 ) -> str:
+    resolved_mu_mode = (
+        adaptive_mu_mode if adaptive_mu_mode is not None else ("both" if adaptive_mu else "off")
+    )
+    if resolved_mu_mode not in {"off", "both", "m6_only", "u1m4_only"}:
+        raise ValueError(f"unsupported adaptive_mu_mode: {resolved_mu_mode!r}")
+    mu_enable_m6 = resolved_mu_mode in {"both", "m6_only"}
+    mu_enable_u1m4 = resolved_mu_mode in {"both", "u1m4_only"}
     v_channels = (
         channels if critic_channels is None or critic_channels <= 0 else int(critic_channels)
     )
@@ -438,9 +447,24 @@ constexpr double SEARCH_THREE_STEP_GAP = {three_step_tie_gap:.8f};
 constexpr int SEARCH_POLICY_TTA = {policy_tta};
 constexpr int SEARCH_VALUE_TTA = {value_tta};
 constexpr double SEARCH_POLICY_TEMP = {policy_temp:.6f};
-constexpr bool SEARCH_ADAPTIVE_MU = {"true" if adaptive_mu else "false"};
+constexpr bool SEARCH_ADAPTIVE_MU_M6 = {"true" if mu_enable_m6 else "false"};
+constexpr bool SEARCH_ADAPTIVE_MU_U1M4 = {"true" if mu_enable_u1m4 else "false"};
 constexpr bool SEARCH_DIRECT_FINAL = {"true" if direct_final_score else "false"};
+constexpr bool SEARCH_LOG_STATS = {"true" if search_stats else "false"};
 auto g_start_time = chrono::steady_clock::now();
+
+struct SearchStats {{
+    int policy_calls = 0;
+    int value_calls = 0;
+    int search_turns = 0;
+    int one_step_turns = 0;
+    int two_step_turns = 0;
+    int three_step_turns = 0;
+    int time_skip_turns = 0;
+    int time_throttle_turns = 0;
+    int total_candidates = 0;
+    int total_samples = 0;
+}} g_search_stats;
 
 double official_score_f64(const State& st) {{
     auto sc = player_scores(st);
@@ -623,6 +647,7 @@ pair<int, int> choose_action(
     if (candidates.size() == 1) return candidates[0];
     torch::NoGradGuard no_grad;
     auto [input, action_features] = encode(st, candidates, pfilters);
+    if constexpr (SEARCH_LOG_STATS) g_search_stats.policy_calls += SEARCH_POLICY_TTA;
     torch::Tensor logits = forward_policy_tta(module, input, action_features, st.pos[0], SEARCH_POLICY_TTA);
     auto acc = logits.accessor<float, 1>();
 
@@ -649,16 +674,14 @@ pair<int, int> choose_action(
     double eff_two_step_gap = SEARCH_TWO_STEP_GAP;
     int eff_two_step_k = SEARCH_TWO_STEP_K;
     double eff_two_step_weight = SEARCH_TWO_STEP_WEIGHT;
-    if (SEARCH_ADAPTIVE_MU) {{
-        if (st.m >= 6) {{
-            eff_policy_weight *= 1.35;
-            eff_skip_prob = min(eff_skip_prob, 0.72);
-            eff_two_step_gap *= 0.80;
-            eff_two_step_weight *= 0.75;
-        }}
-        if (st.u == 1 && st.m <= 4) {{
-            eff_num_samples = min(5, eff_num_samples + 1);
-        }}
+    if (SEARCH_ADAPTIVE_MU_M6 && st.m >= 6) {{
+        eff_policy_weight *= 1.35;
+        eff_skip_prob = min(eff_skip_prob, 0.72);
+        eff_two_step_gap *= 0.80;
+        eff_two_step_weight *= 0.75;
+    }}
+    if (SEARCH_ADAPTIVE_MU_U1M4 && st.u == 1 && st.m <= 4) {{
+        eff_num_samples = min(5, eff_num_samples + 1);
     }}
 
     auto elapsed_ms = chrono::duration_cast<chrono::milliseconds>(
@@ -668,15 +691,21 @@ pair<int, int> choose_action(
     long long remaining_ms = static_cast<long long>(eff_time_limit_ms) - elapsed_ms;
     // Reserve ~5ms/turn for policy+PF on remaining turns; pace search across all 100 turns.
     long long search_budget_ms = remaining_ms - static_cast<long long>(remaining_turns) * 5;
-    if (eff_top_k <= 1 || top1_prob >= eff_skip_prob || search_budget_ms <= 0) {{
+    if (eff_top_k <= 1 || top1_prob >= eff_skip_prob) {{
+        return scored[0].second;
+    }}
+    if (search_budget_ms <= 0) {{
+        if constexpr (SEARCH_LOG_STATS) g_search_stats.time_skip_turns += 1;
         return scored[0].second;
     }}
     double ms_per_turn = static_cast<double>(search_budget_ms) / static_cast<double>(remaining_turns);
     int active_top_k = eff_top_k;
     int active_samples = eff_num_samples;
     if (ms_per_turn < 2.5) {{
+        if constexpr (SEARCH_LOG_STATS) g_search_stats.time_skip_turns += 1;
         return scored[0].second;
     }} else if (ms_per_turn < 6.0) {{
+        if constexpr (SEARCH_LOG_STATS) g_search_stats.time_throttle_turns += 1;
         active_top_k = min(active_top_k, 3);
         active_samples = min(active_samples, 3);
     }}
@@ -805,6 +834,13 @@ pair<int, int> choose_action(
     }}
 
     if (!batch_planes.empty()) {{
+        if constexpr (SEARCH_LOG_STATS) {{
+            g_search_stats.search_turns += 1;
+            g_search_stats.one_step_turns += 1;
+            g_search_stats.total_candidates += static_cast<int>(top_actions.size());
+            g_search_stats.total_samples += static_cast<int>(unique_enemy_samples.size());
+            g_search_stats.value_calls += static_cast<int>(batch_planes.size()) * SEARCH_VALUE_TTA;
+        }}
         torch::Tensor vals = forward_value_tta(
             module, batch_planes, batch_cf, batch_pos0, SEARCH_VALUE_TTA
         );
@@ -838,6 +874,10 @@ pair<int, int> choose_action(
         && ms_per_turn > 4.5 && st.turn <= 98 && !SEARCH_DIRECT_FINAL) {{
         int k2 = min(static_cast<int>(ranked_actions.size()), max(2, eff_two_step_k));
         if (ms_per_turn < 7.0) k2 = 2;
+        if constexpr (SEARCH_LOG_STATS) {{
+            g_search_stats.two_step_turns += 1;
+            g_search_stats.policy_calls += k2;
+        }}
         vector<int> ais(k2);
         vector<State> s1_states;
         vector<vector<pair<int, int>>> s1_cands;
@@ -901,6 +941,9 @@ pair<int, int> choose_action(
         }}
         vector<double> q2_full = q2_base;
         if (!p2_planes.empty()) {{
+            if constexpr (SEARCH_LOG_STATS) {{
+                g_search_stats.value_calls += static_cast<int>(p2_planes.size()) * SEARCH_VALUE_TTA;
+            }}
             torch::Tensor v2 = forward_value_tta(
                 module, p2_planes, p2_cfs, p2_pos0, SEARCH_VALUE_TTA
             );
@@ -929,6 +972,10 @@ pair<int, int> choose_action(
             int j0 = ranked2[0].second;
             int j1 = ranked2[1].second;
             int pair_js[2] = {{j0, j1}};
+            if constexpr (SEARCH_LOG_STATS) {{
+                g_search_stats.three_step_turns += 1;
+                g_search_stats.policy_calls += 2;
+            }}
             vector<vector<pair<int, int>>> s2_cands;
             vector<torch::Tensor> p2p_planes, p2p_afs;
             for (int r = 0; r < 2; ++r) {{
@@ -981,6 +1028,9 @@ pair<int, int> choose_action(
                 }}
             }}
             if (!p3_planes.empty()) {{
+                if constexpr (SEARCH_LOG_STATS) {{
+                    g_search_stats.value_calls += static_cast<int>(p3_planes.size()) * SEARCH_VALUE_TTA;
+                }}
                 torch::Tensor v3 = forward_value_tta(
                     module, p3_planes, p3_cfs, p3_pos0, SEARCH_VALUE_TTA
                 );
@@ -1012,6 +1062,27 @@ pair<int, int> choose_action(
         "int main() {\n    g_start_time = chrono::steady_clock::now();\n",
         1,
     )
+    if search_stats:
+        old_ret = "    return 0;\n}"
+        new_ret = (
+            '    cerr << "SEARCH_STATS" '
+            '<< " m=" << st.m << " u=" << st.u'
+            ' << " policy_calls=" << g_search_stats.policy_calls'
+            ' << " value_calls=" << g_search_stats.value_calls'
+            ' << " search_turns=" << g_search_stats.search_turns'
+            ' << " one_step=" << g_search_stats.one_step_turns'
+            ' << " two_step=" << g_search_stats.two_step_turns'
+            ' << " three_step=" << g_search_stats.three_step_turns'
+            ' << " time_skip=" << g_search_stats.time_skip_turns'
+            ' << " time_throttle=" << g_search_stats.time_throttle_turns'
+            ' << " total_cands=" << g_search_stats.total_candidates'
+            ' << " total_samples=" << g_search_stats.total_samples'
+            ' << " elapsed_ms=" << chrono::duration_cast<chrono::milliseconds>('
+            "chrono::steady_clock::now() - g_start_time).count() << '\\n';\n"
+            "    return 0;\n}"
+        )
+        assert old_ret in source
+        source = source.replace(old_ret, new_ret, 1)
     return source
 
 
@@ -1037,6 +1108,12 @@ def main() -> None:
     parser.add_argument("--value-tta", type=int, default=1, choices=[1, 2])
     parser.add_argument("--policy-temp", type=float, default=1.0)
     parser.add_argument("--adaptive-mu", action="store_true")
+    parser.add_argument(
+        "--adaptive-mu-mode",
+        choices=["off", "both", "m6_only", "u1m4_only"],
+        default=None,
+    )
+    parser.add_argument("--search-stats", action="store_true")
     args = parser.parse_args()
 
     config: dict[str, Any] = json.loads((args.run_dir / "config.json").read_text())
@@ -1079,6 +1156,8 @@ def main() -> None:
         value_tta=args.value_tta,
         policy_temp=args.policy_temp,
         adaptive_mu=args.adaptive_mu,
+        adaptive_mu_mode=args.adaptive_mu_mode,
+        search_stats=args.search_stats,
     )
     args.output.write_text(cpp)
     print(f"direct_final_score={direct_final}")
