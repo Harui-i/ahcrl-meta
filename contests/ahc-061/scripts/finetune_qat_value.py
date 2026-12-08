@@ -85,6 +85,7 @@ def collect_rollouts(
     gamma: float,
     reward_std: float,
     device: torch.device,
+    direct_final_score: bool = False,
     noisy_fraction: float = 0.0,
     noisy_temp: float = 0.5,
 ) -> dict[str, torch.Tensor]:
@@ -136,14 +137,22 @@ def collect_rollouts(
                 planes_np = obs["planes"]
                 af_np = obs["action_features"]
                 mask_np = obs["mask"]
-                oracle_cf_np = obs["critic_oracle"]
-                # PF posterior mean lives in planes[:, 37:77, 0, 0] -> [B, 8, 5]
-                pf_cf_np = planes_np[:, 37:77, 0, 0].reshape(batch_envs, 8, 5).copy()
+                if direct_final_score:
+                    pf_cf_np = np.zeros((batch_envs, 8, 5), dtype=np.float32)
+                    oracle_cf_t = torch.zeros(
+                        (batch_envs, 8, 5), device=device, dtype=torch.float32
+                    )
+                else:
+                    oracle_cf_np = obs["critic_oracle"]
+                    # PF posterior mean lives in planes[:, 37:77, 0, 0] -> [B, 8, 5]
+                    pf_cf_np = planes_np[:, 37:77, 0, 0].reshape(batch_envs, 8, 5).copy()
+                    oracle_cf_t = torch.from_numpy(oracle_cf_np).to(
+                        device=device, dtype=torch.float32
+                    )
 
                 planes_t = torch.from_numpy(planes_np).to(device=device, dtype=torch.float32)
                 af_t = torch.from_numpy(af_np).to(device=device, dtype=torch.float32)
                 mask_t = torch.from_numpy(mask_np).to(device=device, dtype=torch.bool)
-                oracle_cf_t = torch.from_numpy(oracle_cf_np).to(device=device, dtype=torch.float32)
 
                 with torch.inference_mode():
                     logits, values = teacher(planes_t, oracle_cf_t, action_features=af_t)
@@ -397,6 +406,9 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     teacher = load_export_model(ckpt_path, config).to(device=device, dtype=torch.float32).eval()
 
+    direct_final_score = (raw_ckpt.get("extras") or {}).get(
+        "greedy_value_mode"
+    ) == "direct_final_score"
     dataset = collect_rollouts(
         teacher,
         num_episodes=args.num_episodes,
@@ -405,6 +417,7 @@ def main() -> None:
         gamma=gamma,
         reward_std=reward_std,
         device=device,
+        direct_final_score=direct_final_score,
         noisy_fraction=0.2,
         noisy_temp=0.5,
     )
