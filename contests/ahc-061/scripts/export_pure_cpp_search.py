@@ -91,10 +91,16 @@ def render_pure_cpp_search(
 
     return _compact_cpp(f"""// Pure C++20 AHC061 Q4/Q8 Expectimax submission (zero LibTorch)
 // checkpoint={checkpoint_name} packed_bytes={packed_size}
-#if defined(__x86_64__) && !defined(__APPLE__)
+#if defined(__x86_64__) && !defined(__APPLE__) && defined(__GNUC__) && !defined(__clang__)
 #pragma GCC optimize("O3")
 #pragma GCC target("avx2,fma")
+#define AHC_USE_AVX2 1
 #include <immintrin.h>
+#elif defined(__AVX2__) && defined(__FMA__)
+#define AHC_USE_AVX2 1
+#include <immintrin.h>
+#else
+#define AHC_USE_AVX2 0
 #endif
 
 #include <algorithm>
@@ -363,7 +369,7 @@ inline float exact_gelu(float x) {{
     return 0.5f * x * (1.0f + erff(x * 0.7071067811865475244f));
 }}
 
-#if defined(__AVX2__)
+#if AHC_USE_AVX2
 // Fast AVX2 GELU using Abramowitz-Stegun 7.1.26 erf approximation (max abs err < 1.5e-7)
 inline __m256 fast_gelu_avx2(__m256 x) {{
     const __m256 inv_sqrt2 = _mm256_set1_ps(0.7071067811865475244f);
@@ -412,7 +418,7 @@ void gemm_wt(
     bool apply_relu = false,
     bool apply_gelu = false
 ) {{
-#if defined(__AVX2__)
+#if AHC_USE_AVX2
     if ((N_out & 15) == 0) {{
         // Pack panel of WT[:, n:n+16] into contiguous [K, 16] stack/heap buffer for L1 hit rate
         alignas(32) float wpanel[1024 * 16];

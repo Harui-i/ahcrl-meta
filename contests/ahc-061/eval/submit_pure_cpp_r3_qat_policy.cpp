@@ -1,7 +1,13 @@
-#if defined(__x86_64__) && !defined(__APPLE__)
+#if defined(__x86_64__) && !defined(__APPLE__) && defined(__GNUC__) && !defined(__clang__)
 #pragma GCC optimize("O3")
 #pragma GCC target("avx2,fma")
+#define AHC_USE_AVX2 1
 #include <immintrin.h>
+#elif defined(__AVX2__) && defined(__FMA__)
+#define AHC_USE_AVX2 1
+#include <immintrin.h>
+#else
+#define AHC_USE_AVX2 0
 #endif
 #include <algorithm>
 #include <array>
@@ -252,7 +258,7 @@ bias.assign(out_dim, 0.0f);
 inline float exact_gelu(float x) {
 return 0.5f * x * (1.0f + erff(x * 0.7071067811865475244f));
 }
-#if defined(__AVX2__)
+#if AHC_USE_AVX2
 inline __m256 fast_gelu_avx2(__m256 x) {
 const __m256 inv_sqrt2 = _mm256_set1_ps(0.7071067811865475244f);
 const __m256 half = _mm256_set1_ps(0.5f);
@@ -296,7 +302,7 @@ int M, int K, int N_out,
 bool apply_relu = false,
 bool apply_gelu = false
 ) {
-#if defined(__AVX2__)
+#if AHC_USE_AVX2
 if ((N_out & 15) == 0) {
 alignas(32) float wpanel[1024 * 16];
 const bool use_panel = (K <= 1024 && M >= 16);
@@ -1868,6 +1874,78 @@ double sc2 = (1.0 - eff_two_step_weight) * ranked_actions[j].first
 ranked2.push_back({sc2, j});
 }
 sort(ranked2.begin(), ranked2.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+if (SEARCH_THREE_STEP_GAP > 0.0 && ranked2.size() >= 2
+&& (ranked2[0].first - ranked2[1].first) < SEARCH_THREE_STEP_GAP
+&& ms_per_turn > 7.5 && st.turn <= 96) {
+int j0 = ranked2[0].second;
+int j1 = ranked2[1].second;
+int pair_js[2] = {j0, j1};
+if constexpr (SEARCH_LOG_STATS) {
+g_search_stats.three_step_turns += 1;
+g_search_stats.policy_calls += 2;
+}
+vector<vector<pair<int, int>>> s2_cands;
+vector<vector<float>> p2p_planes, p2p_afs;
+for (int r = 0; r < 2; ++r) {
+const State& ns2 = s2_states[pair_js[r]];
+auto c2 = get_candidates(ns2, 0);
+auto [pl2, af2] = encode(ns2, c2, pfilters, SEARCH_CHILD_PF, true);
+s2_cands.push_back(move(c2));
+p2p_planes.push_back(move(pl2));
+p2p_afs.push_back(move(af2));
+}
+vector<float> l2 = model.forward_policy(p2p_planes, p2p_afs);
+vector<vector<float>> p3_planes;
+vector<array<float, MAX_PLAYERS * 5>> p3_cfs;
+vector<pair<int, int>> p3_pos0;
+vector<double> q3_val(2, 0.0);
+vector<int> eval3_r;
+for (int r = 0; r < 2; ++r) {
+int j = pair_js[r];
+const State& ns2 = s2_states[j];
+pair<int, int> best_mv3 = ns2.pos[0];
+float best_l = -numeric_limits<float>::infinity();
+for (auto xy : s2_cands[r]) {
+float lv = l2[r * HW + xy.first * N + xy.second];
+if (lv > best_l) { best_l = lv; best_mv3 = xy; }
+}
+vector<pair<int, int>> mv3(ns2.m);
+mv3[0] = best_mv3;
+for (int p = 1; p < ns2.m; ++p) {
+auto ed = pfilters[p - 1].predictive_distribution(ns2, p, SEARCH_CHILD_PF);
+pair<int, int> bm = ns2.pos[p];
+float bp = -1.0f;
+for (auto xy : get_candidates(ns2, p)) {
+float pr = ed[xy.first * N + xy.second];
+if (pr > bp) { bp = pr; bm = xy; }
+}
+mv3[p] = bm;
+}
+State ns3 = simulate_step(ns2, mv3);
+double imm3 = (official_score_f64(ns3) - official_score_f64(ns2)) / (100000.0 * SEARCH_REWARD_STD);
+q3_val[r] = q2_base[j] + SEARCH_GAMMA * SEARCH_GAMMA * imm3;
+if (ns3.turn < 100) {
+auto [pl3, _af3] = encode(ns3, get_candidates(ns3, 0), pfilters, SEARCH_CHILD_PF, false);
+p3_planes.push_back(move(pl3));
+p3_cfs.push_back(build_critic_features(ns3, pfilters));
+p3_pos0.push_back(ns3.pos[0]);
+eval3_r.push_back(r);
+}
+}
+if (!p3_planes.empty()) {
+if constexpr (SEARCH_LOG_STATS) {
+g_search_stats.value_calls += static_cast<int>(p3_planes.size()) * SEARCH_VALUE_TTA;
+}
+vector<float> v3 = forward_value_tta(model, p3_planes, p3_cfs, p3_pos0, SEARCH_VALUE_TTA);
+for (size_t idx = 0; idx < eval3_r.size(); ++idx) {
+int r = eval3_r[idx];
+q3_val[r] += SEARCH_GAMMA * SEARCH_GAMMA * SEARCH_GAMMA * static_cast<double>(v3[idx]);
+}
+}
+double f0 = 0.5 * ranked2[0].first + 0.5 * (q3_val[0] + eff_policy_weight * (static_cast<double>(top_actions[ais[j0]].first - max_logit) - log(sum_exp)));
+double f1 = 0.5 * ranked2[1].first + 0.5 * (q3_val[1] + eff_policy_weight * (static_cast<double>(top_actions[ais[j1]].first - max_logit) - log(sum_exp)));
+return (f1 > f0) ? top_actions[ais[j1]].second : top_actions[ais[j0]].second;
+}
 return top_actions[ais[ranked2[0].second]].second;
 }
 return top_actions[ranked_actions[0].second].second;
