@@ -37,7 +37,11 @@ def evaluate_checkpoint(
     config = payload["config"]
     args = argparse.Namespace(
         model_channels=int(config["model_channels"]),
+        model_critic_channels=int(config.get("model_critic_channels", 0)),
         model_blocks=int(config["model_blocks"]),
+        model_kernel_size=int(config.get("model_kernel_size", 3)),
+        model_global_context=bool(config.get("model_global_context", False)),
+        model_grid_attention=bool(config.get("model_grid_attention", False)),
         obs_norm=bool(config.get("obs_norm", True)),
         obs_norm_epsilon=float(config.get("obs_norm_epsilon", 1e-8)),
     )

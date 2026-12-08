@@ -54,6 +54,9 @@ class _FeatureNetwork(nn.Module):
         in_channels: int = NUM_PLANES,
         channels: int = 64,
         blocks: int = 4,
+        kernel_size: int = 3,
+        global_context: bool = False,
+        grid_attention: bool = False,
     ) -> None:
         super().__init__()
         if in_channels != NUM_PLANES:
@@ -70,6 +73,9 @@ class _FeatureNetwork(nn.Module):
             in_channels=channels,
             channels=channels,
             blocks=blocks,
+            kernel_size=kernel_size,
+            global_context=global_context,
+            grid_attention=grid_attention,
         )
 
     def _trunk_features(self, x: torch.Tensor) -> torch.Tensor:
@@ -165,8 +171,18 @@ class PolicyNetwork(_FeatureNetwork):
         in_channels: int = NUM_PLANES,
         channels: int = 64,
         blocks: int = 4,
+        kernel_size: int = 3,
+        global_context: bool = False,
+        grid_attention: bool = False,
     ) -> None:
-        super().__init__(in_channels=in_channels, channels=channels, blocks=blocks)
+        super().__init__(
+            in_channels=in_channels,
+            channels=channels,
+            blocks=blocks,
+            kernel_size=kernel_size,
+            global_context=global_context,
+            grid_attention=grid_attention,
+        )
         self.policy = QueryPolicyHead(channels=channels)
 
     def forward(
@@ -183,8 +199,18 @@ class ValueNetwork(_FeatureNetwork):
         in_channels: int = NUM_PLANES,
         channels: int = 64,
         blocks: int = 4,
+        kernel_size: int = 3,
+        global_context: bool = False,
+        grid_attention: bool = False,
     ) -> None:
-        super().__init__(in_channels=in_channels, channels=channels, blocks=blocks)
+        super().__init__(
+            in_channels=in_channels,
+            channels=channels,
+            blocks=blocks,
+            kernel_size=kernel_size,
+            global_context=global_context,
+            grid_attention=grid_attention,
+        )
         self.avg_pool = nn.AdaptiveAvgPool2d(1)
         # Keep the index-based max-pool backward. Replacing this with BF16
         # amax can make Inductor compare a rounded max with unrounded fused
@@ -243,17 +269,34 @@ class PPOModel(nn.Module):
         in_channels: int = NUM_PLANES,
         channels: int = 64,
         blocks: int = 4,
+        critic_channels: int | None = None,
+        kernel_size: int = 3,
+        global_context: bool = False,
+        grid_attention: bool = False,
     ) -> None:
         super().__init__()
         self.observation_normalizer: RunningObservationNormalizer | None = None
+        value_channels = (
+            channels if critic_channels is None or critic_channels <= 0 else critic_channels
+        )
         # actor と critic は名前付きの独立した network として保持する。
         # このコンテナが共有するのは前処理状態と PPO 用の補助 API だけである。
         self.policy = PolicyNetwork(
             in_channels=in_channels,
             channels=channels,
             blocks=blocks,
+            kernel_size=kernel_size,
+            global_context=global_context,
+            grid_attention=grid_attention,
         )
-        self.value = ValueNetwork(in_channels=in_channels, channels=channels, blocks=blocks)
+        self.value = ValueNetwork(
+            in_channels=in_channels,
+            channels=value_channels,
+            blocks=blocks,
+            kernel_size=kernel_size,
+            global_context=global_context,
+            grid_attention=grid_attention,
+        )
 
     def forward(
         self,

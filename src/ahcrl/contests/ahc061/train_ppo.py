@@ -112,8 +112,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "eval_seed_num": 256,
     "eval_seed_stride": 1,
     "eval_temperature": 0.0,
+    "eval_pf_particles": None,
     "model_channels": 64,
+    "model_critic_channels": 0,
     "model_blocks": 4,
+    "model_kernel_size": 3,
+    "model_global_context": False,
+    "model_grid_attention": False,
     "wandb_enabled": False,
     "wandb_project": "ahcrl-meta",
     "wandb_entity": None,
@@ -140,6 +145,8 @@ RESUME_ALLOWED_OVERRIDE_KEYS = {
     "eval_seed_num",
     "eval_seed_stride",
     "eval_temperature",
+    "eval_pf_particles",
+    "pf_particles",
     "wandb_name",
 }
 WANDB_CONFIG_KEYS = {
@@ -301,6 +308,10 @@ def create_model(args: argparse.Namespace, device: torch.device) -> PPOModel:
     model = PPOModel(
         channels=args.model_channels,
         blocks=args.model_blocks,
+        critic_channels=getattr(args, "model_critic_channels", 0),
+        kernel_size=getattr(args, "model_kernel_size", 3),
+        global_context=getattr(args, "model_global_context", False),
+        grid_attention=getattr(args, "model_grid_attention", False),
     ).to(device=device)
     if device.type == "cuda":
         model = model.to(dtype=MODEL_DTYPE)
@@ -1400,7 +1411,9 @@ def main() -> None:
         eval_env_config = {
             "fixed_m": args.fixed_m,
             "fixed_u": args.fixed_u,
-            "pf_particles": args.pf_particles,
+            "pf_particles": (
+                args.pf_particles if args.eval_pf_particles is None else args.eval_pf_particles
+            ),
             "seed_group_size": 1,
             "compact_obs": True,
         }
@@ -1683,7 +1696,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             )
         elif default is None:
             arg_type: type[int] | type[float] | type[str]
-            if key in {"fixed_m", "fixed_u", "eval_interval_updates"}:
+            if key in {"fixed_m", "fixed_u", "eval_interval_updates", "eval_pf_particles"}:
                 arg_type = int
             elif key in ENTROPY_FLOAT_OPTIONAL_KEYS or key == "entropy_coef_end":
                 arg_type = float
@@ -1746,6 +1759,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError("env_workers must be a non-negative integer")
     if config["model_channels"] % 4:
         raise ValueError("model_channels must be divisible by four")
+    if config["model_critic_channels"] < 0 or config["model_critic_channels"] % 4:
+        raise ValueError("model_critic_channels must be a non-negative multiple of four")
+    if config["model_kernel_size"] <= 0 or config["model_kernel_size"] % 2 == 0:
+        raise ValueError("model_kernel_size must be a positive odd integer")
     if config["checkpoint_interval_updates"] <= 0:
         raise ValueError("checkpoint_interval_updates must be positive")
     if config["eval_interval_updates"] is not None and config["eval_interval_updates"] <= 0:
@@ -1760,6 +1777,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError("eval_temperature must be finite and non-negative")
     if config["pf_particles"] <= 0:
         raise ValueError("pf_particles must be positive")
+    if config["eval_pf_particles"] is not None and config["eval_pf_particles"] <= 0:
+        raise ValueError("eval_pf_particles must be positive")
     if not math.isfinite(config["proximal_ewma_com"]) or config["proximal_ewma_com"] <= 0.0:
         raise ValueError("proximal_ewma_com must be finite and positive")
     if not 0.0 < config["lr_warmup_fraction"] <= 1.0:

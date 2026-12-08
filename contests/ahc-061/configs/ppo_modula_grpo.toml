@@ -20,18 +20,20 @@ artifact_dir = "contests/ahc-061/artifacts/ppo_modula_grpo"
 checkpoint_interval_updates = 40
 
 [ppo]
-# mass/sensitivity廃止前の全体更新RMSに合わせたlr。docs/modula_lr_migration.mdを参照。
+# mass/sensitivity廃止前の全体更新RMSに合わせた定数lr。docs/modula_lr_migration.mdを参照。
 lr = 0.00088296365
-lr_warmup = true
-lr_warmup_fraction = 0.04
-lr_min_ratio = 0.1
+lr_warmup = false
+lr_min_ratio = 1.0
 gamma = 0.99
 gae_lambda = 0.95
 clip = 0.2
 epochs = 1
 minibatch_size = 1024
-entropy_coef = 0.0001
-entropy_coef_end = 0.00001
+entropy_coef = 0.00005
+normalized_entropy = true
+entropy_target_start = 0.85
+entropy_target_end = 0.2
+entropy_auto_lr = 0.5
 value_coef = 0.5
 max_grad_norm = 0.5
 proximal_ewma = true
@@ -44,14 +46,14 @@ obs_norm = true
 obs_norm_epsilon = 1e-8
 
 [model]
-channels = 256
-blocks = 2
+channels = 64
+blocks = 4
 
 [contest]
 pf_particles = 16
 
 [wandb]
-enabled = false
+enabled = true
 project = "ahcrl-meta-ahc061"
-name = "ahc061-ppo-ewma-grpo-modula"
-tags = ["ahc061", "ppo-ewma", "grpo", "modula", "ahc058-port"]
+name = "ahc061-ppo-ewma-grpo-autoent-ch64"
+tags = ["ahc061", "ppo-ewma", "grpo", "modula", "adaptive-entropy"]
