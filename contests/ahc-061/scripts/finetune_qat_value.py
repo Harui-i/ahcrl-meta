@@ -49,12 +49,12 @@ def fake_quantize_tensor(
     groups = padded.reshape(-1, 128)
     abs_max = groups.abs().amax(dim=-1, keepdim=True)
     if is_q8:
-        scale = (abs_max / 127.0).clamp_min(1e-30)
+        scale = torch.where(abs_max == 0.0, torch.ones_like(abs_max), abs_max / 127.0)
         q_groups = torch.clamp(torch.round(groups / scale), -127.0, 127.0) * scale
     else:
-        scale = (abs_max / 7.0).clamp_min(1e-30)
-        scale_fp16 = scale.to(torch.float16).float().clamp_min(1e-30)
-        q_groups = torch.clamp(torch.round(groups / scale_fp16), -8.0, 7.0) * scale_fp16
+        scale = torch.where(abs_max == 0.0, torch.ones_like(abs_max), abs_max / 7.0)
+        scale_fp16 = scale.to(torch.float16).float()
+        q_groups = torch.clamp(torch.round(groups / scale), -8.0, 7.0) * scale_fp16
     q_flat = q_groups.reshape(-1)[:n]
     return w + (q_flat.reshape(w.shape) - w).detach()
 

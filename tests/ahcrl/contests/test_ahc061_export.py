@@ -250,6 +250,24 @@ def test_qat_fake_quantize_matches_exporter_cutoff_and_q8_names() -> None:
         packed = export_q4_search._pack_tensors_q4([w], names=["test"], q8_names=frozenset())
         assert packed[0] == 0  # Q4 tag
 
+    # Exact Q4 boundary parity: codes computed with unrounded FP32 scale, multiplied by FP16 scale
+    boundary = torch.zeros(2048, dtype=torch.float32)
+    boundary[0] = 1.0
+    boundary[1] = 0.07142
+    q4_boundary = finetune_qat_value.fake_quantize_tensor(boundary, is_q8=False)
+    packed_b = export_q4_search._pack_tensors_q4([boundary], names=["b"], q8_names=frozenset())
+    # Byte 0: tag(0), bytes 1..5: n(2048), bytes 5..1029: 1024 code bytes, bytes 1029..: fp16 scales
+    lo0 = packed_b[5] & 0xF
+    hi1 = (packed_b[5] >> 4) & 0xF
+    code0 = lo0 - 16 if lo0 >= 8 else lo0
+    code1 = hi1 - 16 if hi1 >= 8 else hi1
+    scale0 = float(
+        torch.frombuffer(bytearray(packed_b[5 + 1024 : 5 + 1026]), dtype=torch.float16)[0]
+    )
+    assert code0 == 7 and code1 == 0
+    assert q4_boundary[0].item() == code0 * scale0
+    assert q4_boundary[1].item() == code1 * scale0
+
     # Shared q8 name resolution matches grid_attention exclusion and excludes value.mlp.0.weight
     names = [
         "policy.policy.query_mlp.0.weight",
