@@ -3,6 +3,7 @@ from typing import Any, cast
 import torch
 
 from ahcrl.contests.ahc061.encoder import (
+    ACTION_FEATURE_DIM,
     BOARD_SIZE,
     CRITIC_FEATURE_SHAPE,
     NUM_PLANES,
@@ -250,3 +251,31 @@ def test_critic_features_only_affect_value_head() -> None:
         if name.startswith("value.critic_") and parameter.grad is not None
     )
     assert critic_grad_norm > 0.0
+
+
+def test_query_policy_head_uses_action_features_and_supports_modula() -> None:
+    model = PPOModel(channels=8, blocks=1)
+    specs = build_modula_parameter_specs(model)
+    assert len(specs) == sum(1 for p in model.parameters() if p.requires_grad)
+
+    x = torch.randn(2, NUM_PLANES, BOARD_SIZE, BOARD_SIZE)
+    af = torch.zeros(2, ACTION_FEATURE_DIM, BOARD_SIZE, BOARD_SIZE)
+    af[:, 4, 0, 0] = 1.0
+    af[:, 5, 1, 1] = 1.0
+    af[:, 0, 0, 0] = 0.5
+    af[:, 0, 1, 1] = -0.2
+
+    logits, value = model(x, action_features=af)
+    actor_logits = model.policy_logits(x, action_features=af)
+    assert logits.shape == (2, BOARD_SIZE * BOARD_SIZE)
+    assert value.shape == (2,)
+    torch.testing.assert_close(actor_logits, logits)
+
+    logits_no_af = model.policy_logits(x)
+    assert not torch.allclose(logits, logits_no_af)
+
+    logits.square().mean().backward()
+    for name, parameter in model.named_parameters():
+        if name.startswith("policy.policy."):
+            assert parameter.grad is not None
+            assert torch.isfinite(parameter.grad).all()

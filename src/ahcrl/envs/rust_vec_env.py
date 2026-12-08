@@ -115,23 +115,34 @@ class RustVecEnv:
         self.obs = result.obs
         return self.obs
 
-    def reset_done(
+    def reset_done_async(
         self,
         done: np.ndarray,
         seed_start: int = 0,
         seed_stride: int = 1,
-    ) -> dict[str, np.ndarray]:
+    ) -> None:
         self._validate_seed(seed_start, "seed_start")
         self._validate_seed(seed_stride, "seed_stride")
         mask = np.asarray(done, dtype=np.bool_)
         if mask.shape != (self.num_envs,):
             raise ValueError(f"done must have shape ({self.num_envs},), got {mask.shape}")
         self._send_line(f"RESET_MASK {seed_start} {seed_stride}", mask.view(np.uint8))
+
+    def reset_done_wait(self) -> dict[str, np.ndarray]:
         result = self._read_batch()
         self.obs = result.obs
         return self.obs
 
-    def step(self, actions: np.ndarray) -> StepResult:
+    def reset_done(
+        self,
+        done: np.ndarray,
+        seed_start: int = 0,
+        seed_stride: int = 1,
+    ) -> dict[str, np.ndarray]:
+        self.reset_done_async(done, seed_start, seed_stride)
+        return self.reset_done_wait()
+
+    def step_async(self, actions: np.ndarray) -> None:
         values = np.asarray(actions)
         if values.shape != (self.num_envs,):
             raise ValueError(f"actions must have shape ({self.num_envs},), got {values.shape}")
@@ -144,9 +155,15 @@ class RustVecEnv:
                 raise ValueError("actions must fit in uint32")
         encoded = np.asarray(values, dtype="<u4", order="C")
         self._send_line("STEP", encoded.view(np.uint8))
+
+    def step_wait(self) -> StepResult:
         result = self._read_batch()
         self.obs = result.obs
         return result
+
+    def step(self, actions: np.ndarray) -> StepResult:
+        self.step_async(actions)
+        return self.step_wait()
 
     def begin_search(self) -> np.ndarray:
         """Fork each real environment and return its root handle."""

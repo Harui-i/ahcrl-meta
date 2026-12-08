@@ -1,3 +1,4 @@
+# ruff: noqa: E501
 from __future__ import annotations
 
 import argparse
@@ -9,7 +10,11 @@ from typing import Any, cast
 
 import torch
 
-from ahcrl.contests.ahc061.encoder import CATEGORICAL_EXCLUDED_CHANNELS, NUM_PLANES
+from ahcrl.contests.ahc061.encoder import (
+    ACTION_FEATURE_DIM,
+    CATEGORICAL_EXCLUDED_CHANNELS,
+    NUM_PLANES,
+)
 from ahcrl.contests.ahc061.model import PPOModel
 from ahcrl.nn.observation import RunningObservationNormalizer
 
@@ -43,12 +48,16 @@ def base91_encode(data: bytes) -> str:
     return "".join(out)
 
 
-def c_string_literal_chunks(s: str, *, width: int = 120) -> str:
+def c_string_literal_chunks(s: str, *, width: int = 4096) -> str:
+    for idx in range(100):
+        delim = f"Q{idx}"
+        if f'){delim}"' not in s:
+            return f'R"{delim}({s}){delim}"'
     chunks = []
     for start in range(0, len(s), width):
         chunk = s[start : start + width]
         chunk = chunk.replace("\\", "\\\\").replace('"', '\\"')
-        chunks.append(f'    "{chunk}"')
+        chunks.append(f'"{chunk}"')
     return "\n".join(chunks)
 
 
@@ -59,6 +68,10 @@ def load_export_model(checkpoint_path: Path, config: dict[str, object]) -> PPOMo
     model = PPOModel(
         channels=int(cast(Any, config["model_channels"])),
         blocks=int(cast(Any, config["model_blocks"])),
+        critic_channels=int(cast(Any, config.get("model_critic_channels", 0))),
+        kernel_size=int(cast(Any, config.get("model_kernel_size", 3))),
+        global_context=bool(config.get("model_global_context", False)),
+        grid_attention=bool(config.get("model_grid_attention", False)),
     ).to(dtype=torch.bfloat16)
     if bool(config.get("obs_norm", True)):
         model.observation_normalizer = RunningObservationNormalizer(
@@ -72,7 +85,7 @@ def load_export_model(checkpoint_path: Path, config: dict[str, object]) -> PPOMo
 
 
 def _q4_tensor_names(model: PPOModel) -> list[str]:
-    """Return the version-3 actor tensor order used by the C++ reader."""
+    """Return the actor tensor order used by the C++ reader."""
     names = [
         "policy.input_adapter.embeddings.0.weight",
         "policy.input_adapter.embeddings.1.weight",
@@ -85,9 +98,22 @@ def _q4_tensor_names(model: PPOModel) -> list[str]:
         "policy.trunk.1.weight",
         "policy.trunk.1.bias",
     ]
-    block_count = len(model.policy.trunk) - 3
-    for block_index in range(block_count):
-        prefix = f"policy.trunk.{3 + block_index}"
+    for idx in range(3, len(model.policy.trunk)):
+        block = model.policy.trunk[idx]
+        prefix = f"policy.trunk.{idx}"
+        if hasattr(block, "qkv"):
+            names.extend(
+                (
+                    f"{prefix}.norm.weight",
+                    f"{prefix}.norm.bias",
+                    f"{prefix}.qkv.weight",
+                    f"{prefix}.qkv.bias",
+                    f"{prefix}.proj.weight",
+                    f"{prefix}.proj.bias",
+                    f"{prefix}.layer_scale",
+                )
+            )
+            continue
         names.extend(
             (
                 f"{prefix}.layer_scale",
@@ -101,40 +127,39 @@ def _q4_tensor_names(model: PPOModel) -> list[str]:
                 f"{prefix}.pointwise.2.bias",
             )
         )
+        if getattr(block, "global_context", False):
+            names.extend(
+                (
+                    f"{prefix}.gc_mlp.0.weight",
+                    f"{prefix}.gc_mlp.0.bias",
+                    f"{prefix}.gc_mlp.2.weight",
+                    f"{prefix}.gc_mlp.2.bias",
+                )
+            )
     names.extend(
         (
-            "policy.policy.0.weight",
-            "policy.policy.1.weight",
-            "policy.policy.1.bias",
-            "policy.policy.3.weight",
-            "policy.policy.3.output_gain",
+            "policy.policy.query_mlp.0.weight",
+            "policy.policy.query_mlp.0.bias",
+            "policy.policy.query_mlp.2.weight",
+            "policy.policy.query_mlp.2.bias",
+            "policy.policy.query_norm.weight",
+            "policy.policy.query_norm.bias",
+            "policy.policy.key_mlp.0.weight",
+            "policy.policy.key_mlp.0.bias",
+            "policy.policy.key_mlp.2.weight",
+            "policy.policy.key_mlp.2.bias",
+            "policy.policy.rel_proj.weight",
+            "policy.policy.rel_proj.bias",
+            "policy.policy.key_norm.weight",
+            "policy.policy.key_norm.bias",
+            "policy.policy.readout.weight",
+            "policy.policy.readout.output_gain",
         )
     )
     return names
 
 
-def pack_q4_policy(checkpoint_path: Path, config: dict[str, object]) -> bytes:
-    """Pack the actor-only network as symmetric int4, with fp16 group scales.
-
-    The value head is intentionally omitted: the submission only consumes policy
-    logits.  Small tensors stay fp16, while larger tensors use 128-value groups.
-    """
-    model = load_export_model(checkpoint_path, config)
-    state_dict = model.state_dict()
-    tensor_names = _q4_tensor_names(model)
-    missing = [name for name in tensor_names if name not in state_dict]
-    if missing:
-        raise ValueError("q4 model is missing tensors: " + ", ".join(missing))
-    tensors = [state_dict[name].detach().float().contiguous() for name in tensor_names]
-    obs_normalizer = model.observation_normalizer
-    if obs_normalizer is None:
-        raise ValueError("q4 submit requires observation normalization")
-    mean, invstd = obs_normalizer.effective_affine()
-    mean = mean.detach().float().contiguous()
-    invstd = invstd.detach().float().contiguous()
-
-    packed = bytearray(b"AHC061Q4\x03")
-    packed += struct.pack("<H", len(tensors))
+def _pack_q4_tensors(packed: bytearray, tensors: list[torch.Tensor]) -> None:
     for tensor in tensors:
         values = tensor.reshape(-1)
         n = values.numel()
@@ -157,6 +182,31 @@ def pack_q4_policy(checkpoint_path: Path, config: dict[str, object]) -> bytes:
                 hi = int(quantized[index + 1]) & 15 if index + 1 < quantized.numel() else 0
                 codes.append(lo | (hi << 4))
         packed += codes + scales
+
+
+def pack_q4_policy(checkpoint_path: Path, config: dict[str, object]) -> bytes:
+    """Pack the actor-only network as symmetric int4, with fp16 group scales.
+
+    The value head is intentionally omitted: the submission only consumes policy
+    logits.  Small tensors stay fp16, while larger tensors use 128-value groups.
+    """
+    model = load_export_model(checkpoint_path, config)
+    state_dict = model.state_dict()
+    tensor_names = _q4_tensor_names(model)
+    missing = [name for name in tensor_names if name not in state_dict]
+    if missing:
+        raise ValueError("q4 model is missing tensors: " + ", ".join(missing))
+    tensors = [state_dict[name].detach().float().contiguous() for name in tensor_names]
+    obs_normalizer = model.observation_normalizer
+    if obs_normalizer is None:
+        raise ValueError("q4 submit requires observation normalization")
+    mean, invstd = obs_normalizer.effective_affine()
+    mean = mean.detach().float().contiguous()
+    invstd = invstd.detach().float().contiguous()
+
+    packed = bytearray(b"AHC061Q4\x04")
+    packed += struct.pack("<H", len(tensors))
+    _pack_q4_tensors(packed, tensors)
     for tensor in (mean, invstd):
         values = tensor.reshape(-1)
         packed += b"\x01" + struct.pack("<I", values.numel())
@@ -164,11 +214,51 @@ def pack_q4_policy(checkpoint_path: Path, config: dict[str, object]) -> bytes:
     return bytes(packed)
 
 
+def pack_q4_ensemble(entries: list[tuple[Path, dict[str, object], float]]) -> bytes:
+    """Pack 1 or more heterogeneous actor-only Q4 models with weights."""
+    packed = bytearray(b"AHC061Q4\x06")
+    packed += struct.pack("<H", len(entries))
+    for checkpoint_path, config, weight in entries:
+        channels = int(cast(Any, config["model_channels"]))
+        blocks = int(cast(Any, config["model_blocks"]))
+        kernel_size = int(cast(Any, config.get("model_kernel_size", 3)))
+        global_context = 1 if bool(config.get("model_global_context", False)) else 0
+        grid_attention = 1 if bool(config.get("model_grid_attention", False)) else 0
+        payload = pack_q4_policy(checkpoint_path, config)
+        packed += struct.pack(
+            "<HHBBBfI",
+            channels,
+            blocks,
+            kernel_size,
+            global_context,
+            grid_attention,
+            float(weight),
+            len(payload),
+        )
+        packed += payload
+    return bytes(packed)
+
+
+class _TorchScriptExportWrapper(torch.nn.Module):
+    def __init__(self, model: torch.nn.Module) -> None:
+        super().__init__()
+        self.model = model
+
+    def forward(
+        self, x: torch.Tensor, action_features: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return cast(
+            tuple[torch.Tensor, torch.Tensor], self.model(x, action_features=action_features)
+        )
+
+
 def export_torchscript(checkpoint_path: Path, config: dict[str, object]) -> bytes:
     model = load_export_model(checkpoint_path, config)
+    wrapper = _TorchScriptExportWrapper(model).eval()
     dummy = torch.zeros((1, NUM_PLANES, 10, 10), dtype=torch.bfloat16)
+    dummy_action_features = torch.zeros((1, ACTION_FEATURE_DIM, 10, 10), dtype=torch.bfloat16)
     with torch.no_grad():
-        traced = torch.jit.trace(model, dummy, strict=True)
+        traced = torch.jit.trace(wrapper, (dummy, dummy_action_features), strict=True)
         frozen = torch.jit.freeze(traced)
     with tempfile.NamedTemporaryFile(suffix=".pt") as f:
         frozen.save(f.name)
@@ -236,6 +326,7 @@ constexpr int PLANE_Y_NORM = PLANE_X_NORM + 1;
 constexpr int PLANE_POS0_X_NORM = PLANE_Y_NORM + 1;
 constexpr int PLANE_POS0_Y_NORM = PLANE_POS0_X_NORM + 1;
 constexpr int PLANE_PLAYER_AGG_START = PLANE_POS0_Y_NORM + 1;
+constexpr int ACTION_FEATURE_DIM = 17;
 constexpr int PLAYER_AGG_OWNER_LEVEL_SUM = 0;
 constexpr int PLAYER_AGG_OWNER_LEVEL_VALUE_SUM = 1;
 constexpr int PLAYER_AGG_COMP_LEVEL_SUM = 2;
@@ -422,49 +513,31 @@ struct SplitMix64 {{
     }}
 }};
 
-double particle_score(const State& st, int player, int x, int y, const Particle& particle) {{
-    int owner = st.owner[x][y];
-    int level = st.level[x][y];
-    double value = static_cast<double>(st.values[x][y]);
-    if (owner == -1) return value * particle.wa;
-    if (owner == player) return level < st.u ? value * particle.wb : 0.0;
-    if (level == 1) return value * particle.wc;
-    return value * particle.wd;
-}}
+struct CandSummary {{
+    int nc = 0;
+    int max_val[4] = {{0, 0, 0, 0}};
+    int type_cnt[5] = {{0, 0, 0, 0, 0}};
+    int cand_type[N * N]{{}};
+    int cand_val[N * N]{{}};
+}};
 
-void add_policy_distribution(
-    const State& st,
-    int player,
-    const vector<pair<int, int>>& candidates,
-    const Particle& particle,
-    double weight,
-    array<double, N * N>& dist
-) {{
-    if (candidates.empty()) return;
-    double random_prob = particle.eps / static_cast<double>(candidates.size());
-    for (auto [x, y] : candidates) dist[x * N + y] += weight * random_prob;
-
-    vector<double> scores;
-    scores.reserve(candidates.size());
-    double best_score = -numeric_limits<double>::infinity();
-    for (auto [x, y] : candidates) {{
-        double score = particle_score(st, player, x, y, particle);
-        best_score = max(best_score, score);
-        scores.push_back(score);
+CandSummary summarize_candidates(const State& st, int player, const vector<pair<int, int>>& candidates) {{
+    CandSummary cs;
+    cs.nc = static_cast<int>(candidates.size());
+    for (int i = 0; i < cs.nc; ++i) {{
+        int x = candidates[i].first, y = candidates[i].second;
+        int owner = st.owner[x][y], level = st.level[x][y];
+        int v = st.values[x][y];
+        int t = (owner == -1) ? 0 : (owner == player ? (level < st.u ? 1 : 4) : (level == 1 ? 2 : 3));
+        cs.cand_type[i] = t;
+        cs.cand_val[i] = v;
+        if (t < 4 && v > cs.max_val[t]) cs.max_val[t] = v;
     }}
-    double tolerance = 1e-9 * max(abs(best_score), 1.0);
-    int best_count = 0;
-    for (double score : scores) {{
-        if (score >= best_score - tolerance) ++best_count;
+    for (int i = 0; i < cs.nc; ++i) {{
+        int t = cs.cand_type[i];
+        if (t == 4 || cs.cand_val[i] == cs.max_val[t]) ++cs.type_cnt[t];
     }}
-    best_count = max(best_count, 1);
-    double greedy_prob = (1.0 - particle.eps) / static_cast<double>(best_count);
-    for (int i = 0; i < static_cast<int>(candidates.size()); ++i) {{
-        if (scores[i] >= best_score - tolerance) {{
-            auto [x, y] = candidates[i];
-            dist[x * N + y] += weight * greedy_prob;
-        }}
-    }}
+    return cs;
 }}
 
 struct ParticleFilterSmc {{
@@ -523,16 +596,39 @@ struct ParticleFilterSmc {{
         auto it = find(candidates.begin(), candidates.end(), observed);
         if (it == candidates.end() || candidates.empty()) return;
         int obs_idx = static_cast<int>(it - candidates.begin());
+        CandSummary cs = summarize_candidates(st, player, candidates);
+        int obs_t = cs.cand_type[obs_idx];
+        bool obs_can_win = (obs_t == 4) || (cs.cand_val[obs_idx] == cs.max_val[obs_t]);
+        double inv_nc = 1.0 / static_cast<double>(cs.nc);
 
         vector<double> logs;
         logs.reserve(particles.size());
         double max_log = -numeric_limits<double>::infinity();
         for (int i = 0; i < static_cast<int>(particles.size()); ++i) {{
-            array<double, N * N> dist{{}};
-            add_policy_distribution(st, player, candidates, particles[i], 1.0, dist);
-            auto [x, y] = candidates[obs_idx];
-            double prob = max(dist[x * N + y], 1e-300);
-            double log_w = log(max(weights[i], 1e-300)) + log(prob);
+            const Particle& p = particles[i];
+            double prob = p.eps * inv_nc;
+            if (obs_can_win) {{
+                double s[4] = {{
+                    cs.max_val[0] > 0 ? cs.max_val[0] * p.wa : -1.0,
+                    cs.max_val[1] > 0 ? cs.max_val[1] * p.wb : -1.0,
+                    cs.max_val[2] > 0 ? cs.max_val[2] * p.wc : -1.0,
+                    cs.max_val[3] > 0 ? cs.max_val[3] * p.wd : -1.0,
+                }};
+                double best_s = max(max(s[0], s[1]), max(s[2], s[3]));
+                if (best_s < 0.0) {{
+                    prob += (1.0 - p.eps) / static_cast<double>(max(cs.type_cnt[4], 1));
+                }} else if (obs_t < 4) {{
+                    double tol = 1e-9 * max(best_s, 1.0);
+                    if (s[obs_t] >= best_s - tol) {{
+                        int best_cnt = 0;
+                        for (int t = 0; t < 4; ++t) {{
+                            if (s[t] >= best_s - tol) best_cnt += cs.type_cnt[t];
+                        }}
+                        prob += (1.0 - p.eps) / static_cast<double>(max(best_cnt, 1));
+                    }}
+                }}
+            }}
+            double log_w = log(max(weights[i], 1e-300)) + log(max(prob, 1e-300));
             max_log = max(max_log, log_w);
             logs.push_back(log_w);
         }}
@@ -584,14 +680,56 @@ struct ParticleFilterSmc {{
         fill(weights.begin(), weights.end(), 1.0 / static_cast<double>(n));
     }}
 
-    array<float, N * N> predictive_distribution(const State& st, int player) const {{
-        array<double, N * N> tmp{{}};
-        vector<pair<int, int>> candidates = get_candidates(st, player);
-        for (int i = 0; i < static_cast<int>(particles.size()); ++i) {{
-            add_policy_distribution(st, player, candidates, particles[i], weights[i], tmp);
-        }}
+    array<float, N * N> predictive_distribution(const State& st, int player, int max_particles = 0) const {{
         array<float, N * N> out{{}};
-        for (int i = 0; i < N * N; ++i) out[i] = static_cast<float>(tmp[i]);
+        vector<pair<int, int>> candidates = get_candidates(st, player);
+        if (candidates.empty()) return out;
+        CandSummary cs = summarize_candidates(st, player, candidates);
+        int n = static_cast<int>(particles.size());
+        int stride = (max_particles > 0 && max_particles < n) ? max(1, n / max_particles) : 1;
+        double inv_w = 1.0;
+        if (stride > 1) {{
+            double wsum = 0.0;
+            for (int i = 0; i < n; i += stride) wsum += weights[i];
+            if (wsum > 0.0) inv_w = 1.0 / wsum;
+        }}
+        double rand_sum = 0.0;
+        double type_prob[5] = {{0.0, 0.0, 0.0, 0.0, 0.0}};
+        for (int i = 0; i < n; i += stride) {{
+            const Particle& p = particles[i];
+            double w = weights[i] * inv_w;
+            rand_sum += w * p.eps;
+            double s[4] = {{
+                cs.max_val[0] > 0 ? cs.max_val[0] * p.wa : -1.0,
+                cs.max_val[1] > 0 ? cs.max_val[1] * p.wb : -1.0,
+                cs.max_val[2] > 0 ? cs.max_val[2] * p.wc : -1.0,
+                cs.max_val[3] > 0 ? cs.max_val[3] * p.wd : -1.0,
+            }};
+            double best_s = max(max(s[0], s[1]), max(s[2], s[3]));
+            if (best_s < 0.0) {{
+                type_prob[4] += w * (1.0 - p.eps);
+            }} else {{
+                double tol = 1e-9 * max(best_s, 1.0);
+                int best_cnt = 0;
+                for (int t = 0; t < 4; ++t) {{
+                    if (s[t] >= best_s - tol) best_cnt += cs.type_cnt[t];
+                }}
+                double g = w * (1.0 - p.eps) / static_cast<double>(max(best_cnt, 1));
+                for (int t = 0; t < 4; ++t) {{
+                    if (s[t] >= best_s - tol) type_prob[t] += g;
+                }}
+            }}
+        }}
+        double base_rand = rand_sum / static_cast<double>(cs.nc);
+        double t4_add = cs.type_cnt[4] > 0 ? type_prob[4] / static_cast<double>(cs.type_cnt[4]) : 0.0;
+        for (int i = 0; i < cs.nc; ++i) {{
+            auto [x, y] = candidates[i];
+            int t = cs.cand_type[i];
+            double add = base_rand;
+            if (t == 4) add += t4_add;
+            else if (cs.cand_val[i] == cs.max_val[t]) add += type_prob[t];
+            out[x * N + y] = static_cast<float>(add);
+        }}
         return out;
     }}
 }};
@@ -636,10 +774,12 @@ array<float, N * N> dist_to_sources(const array<unsigned char, N * N>& sources) 
     return out;
 }}
 
-torch::Tensor encode(
+pair<torch::Tensor, torch::Tensor> encode(
     const State& st,
     const vector<pair<int, int>>& candidates,
-    const vector<ParticleFilterSmc>& pfilters
+    const vector<ParticleFilterSmc>& pfilters,
+    int pf_max_particles = 0,
+    bool need_af = true
 ) {{
     vector<float> planes(NUM_PLANES * N * N, 0.0f);
     auto at = [&](int plane, int x, int y) -> float& {{
@@ -743,7 +883,7 @@ torch::Tensor encode(
             }}
             next_planes.push_back(own_next);
         }} else {{
-            next_planes.push_back(pfilters[p - 1].predictive_distribution(st, p));
+            next_planes.push_back(pfilters[p - 1].predictive_distribution(st, p, pf_max_particles));
         }}
     }}
 
@@ -817,8 +957,123 @@ torch::Tensor encode(
         }}
     }}
 
-    return torch::from_blob(planes.data(), {{1, NUM_PLANES, N, N}}, torch::kFloat32)
-        .to(torch::kBFloat16);
+    if (!need_af) {{
+        return {{
+            torch::from_blob(planes.data(), {{1, NUM_PLANES, N, N}}, torch::kFloat32).clone(),
+            torch::Tensor(),
+        }};
+    }}
+
+    vector<float> action_features(ACTION_FEATURE_DIM * N * N, 0.0f);
+    auto af_at = [&](int feat, int x, int y) -> float& {{
+        return action_features[(feat * N + x) * N + y];
+    }};
+    int top1_player = 0;
+    float second_ai_score = 0.0f;
+    for (int p = 1; p < st.m; ++p) {{
+        if (mapped[p] == 1) top1_player = p;
+        else if (mapped[p] == 2) second_ai_score = scores[p];
+    }}
+    const float cur_official = log2f(1.0f + player0_score / max(max_ai_score, 1.0f));
+    const float inv_u = 1.0f / static_cast<float>(max(st.u, 1));
+    const float inv_4mean = 1.0f / (4.0f * mean_values);
+    const auto [pos0_x, pos0_y] = st.pos[0];
+    for (auto [x, y] : candidates) {{
+        const int idx = x * N + y;
+        const int owner = st.owner[x][y];
+        const int level = st.level[x][y];
+        const float value = static_cast<float>(st.values[x][y]);
+        float delta_s0_raw = 0.0f;
+        float delta_s_enemy_raw = 0.0f;
+        float is_expand_empty = 0.0f;
+        float is_upgrade_own = 0.0f;
+        float is_wasted_move = 0.0f;
+        float is_capture_lv1 = 0.0f;
+        float is_bounce_attack = 0.0f;
+        int next_level = level;
+        if (owner == -1) {{
+            delta_s0_raw = value;
+            is_expand_empty = 1.0f;
+            next_level = 1;
+        }} else if (owner == 0) {{
+            if (level < st.u) {{
+                delta_s0_raw = value;
+                is_upgrade_own = 1.0f;
+                next_level = level + 1;
+            }} else {{
+                is_wasted_move = 1.0f;
+            }}
+        }} else if (level == 1) {{
+            delta_s0_raw = value;
+            delta_s_enemy_raw = value;
+            is_capture_lv1 = 1.0f;
+            next_level = 1;
+        }} else {{
+            delta_s_enemy_raw = value;
+            is_bounce_attack = 1.0f;
+            next_level = level - 1;
+        }}
+        const bool is_top1_owner = top1_player > 0 && owner == top1_player;
+        const float delta_s_top1_raw = is_top1_owner ? delta_s_enemy_raw : 0.0f;
+        const float new_max_ai = is_top1_owner
+            ? max(max_ai_score - delta_s_top1_raw, second_ai_score)
+            : max_ai_score;
+        const float new_official =
+            log2f(1.0f + (player0_score + delta_s0_raw) / max(new_max_ai, 1.0f));
+        const float delta_official = new_official - cur_official;
+
+        float p_none = 1.0f;
+        for (int p = 1; p < st.m; ++p) {{
+            float prob = min(max(next_planes[p][idx], 0.0f), 1.0f);
+            p_none *= (1.0f - prob);
+        }}
+        const float p_any = 1.0f - p_none;
+        const float p_top1 = top1_player > 0 ? next_planes[top1_player][idx] : 0.0f;
+        const float p_collision_fail = owner != 0 ? p_any : 0.0f;
+        const float p_defend_own = owner == 0 ? p_any : 0.0f;
+
+        const float dist_pos0 =
+            static_cast<float>(abs(x - pos0_x) + abs(y - pos0_y)) / 18.0f;
+        float adj_unowned_val = 0.0f;
+        float adj_own_cnt = 0.0f;
+        constexpr int dx[4] = {{-1, 1, 0, 0}};
+        constexpr int dy[4] = {{0, 0, -1, 1}};
+        for (int d = 0; d < 4; ++d) {{
+            int nx = x + dx[d];
+            int ny = y + dy[d];
+            if (0 <= nx && nx < N && 0 <= ny && ny < N) {{
+                if (st.owner[nx][ny] == 0) adj_own_cnt += 1.0f;
+                else adj_unowned_val += static_cast<float>(st.values[nx][ny]);
+            }}
+        }}
+        const float feats[ACTION_FEATURE_DIM] = {{
+            delta_official,
+            delta_s0_raw / total_capacity,
+            delta_s_top1_raw / total_capacity,
+            delta_s_enemy_raw / total_capacity,
+            is_expand_empty,
+            is_upgrade_own,
+            is_wasted_move,
+            is_capture_lv1,
+            is_bounce_attack,
+            static_cast<float>(next_level) * inv_u,
+            p_any,
+            p_top1,
+            p_collision_fail,
+            p_defend_own,
+            dist_pos0,
+            adj_unowned_val * inv_4mean,
+            adj_own_cnt * 0.25f,
+        }};
+        for (int f = 0; f < ACTION_FEATURE_DIM; ++f) af_at(f, x, y) = feats[f];
+    }}
+
+    return {{
+        torch::from_blob(planes.data(), {{1, NUM_PLANES, N, N}}, torch::kFloat32)
+            .to(torch::kBFloat16),
+        torch::from_blob(action_features.data(), {{1, ACTION_FEATURE_DIM, N, N}}, torch::kFloat32)
+            .to(torch::kBFloat16),
+    }};
 }}
 
 torch::jit::script::Module load_model() {{
@@ -840,8 +1095,8 @@ pair<int, int> choose_action(
     vector<pair<int, int>> candidates = get_candidates(st, 0);
     if (candidates.empty()) return st.pos[0];
     torch::NoGradGuard no_grad;
-    torch::Tensor input = encode(st, candidates, pfilters);
-    auto output = module.forward({{input}}).toTuple();
+    auto [input, action_features] = encode(st, candidates, pfilters);
+    auto output = module.forward({{input, action_features}}).toTuple();
     torch::Tensor logits = output->elements()[0].toTensor()
         .to(torch::kFloat32)
         .reshape({{N * N}})
@@ -957,6 +1212,10 @@ def render_q4_cpp(
     temperature: float,
     channels: int,
     blocks: int,
+    kernel_size: int = 3,
+    global_context: bool = False,
+    grid_attention: bool = False,
+    tta_folds: int = 1,
 ) -> str:
     """Render an actor-only, direct LibTorch q4 inference submission."""
     if channels <= 0 or blocks <= 0:
@@ -975,8 +1234,11 @@ using torch::Tensor;
 constexpr int MODEL_CHANNELS = __MODEL_CHANNELS__;
 constexpr int MODEL_BLOCKS = __MODEL_BLOCKS__;
 constexpr int MODEL_GROUPS = __MODEL_GROUPS__;
+constexpr int MODEL_KERNEL_SIZE = __MODEL_KERNEL_SIZE__;
+constexpr bool MODEL_GLOBAL_CONTEXT = __MODEL_GLOBAL_CONTEXT__;
+constexpr bool MODEL_GRID_ATTENTION = __MODEL_GRID_ATTENTION__;
 constexpr int TYPED_NUM_PLANES = NUM_PLANES + 2;
-constexpr double RESIDUAL_BRANCH_SCALE = 1.0 / MODEL_BLOCKS;
+constexpr double RESIDUAL_BRANCH_SCALE = 1.0 / (MODEL_BLOCKS + (MODEL_GRID_ATTENTION ? 1 : 0));
 
 Tensor conv2d(
     const Tensor& input,
@@ -994,66 +1256,100 @@ Tensor conv2d(
 }
 
 Tensor qlinear(const Tensor& x, const Tensor& weight, const Tensor& bias = Tensor()) {
-    Tensor y = torch::matmul(x, weight.t());
-    return bias.defined() ? y + bias : y;
+    return torch::nn::functional::linear(x, weight, bias);
 }
 
-Tensor group_norm(const Tensor& input, const Tensor& weight, const Tensor& bias) {
-    const auto sizes = input.sizes();
-    Tensor grouped = input.view({
-        sizes[0], MODEL_GROUPS, MODEL_CHANNELS / MODEL_GROUPS, sizes[2], sizes[3]
-    });
-    Tensor mean = grouped.mean({2, 3, 4}, true);
-    Tensor centered = grouped - mean;
-    Tensor variance = (centered * centered).mean({2, 3, 4}, true);
-    Tensor normalized = centered / torch::sqrt(variance + 1e-5);
-    return normalized.view_as(input) * weight.view({1, MODEL_CHANNELS, 1, 1})
-        + bias.view({1, MODEL_CHANNELS, 1, 1});
+Tensor layer_norm(const Tensor& input, const Tensor& weight, const Tensor& bias) {
+    return torch::layer_norm(input, {input.size(-1)}, weight, bias, 1e-5);
+}
+
+Tensor group_norm(const Tensor& input, const Tensor& weight, const Tensor& bias, int64_t groups, int64_t channels) {
+    (void)channels;
+    return torch::group_norm(input, groups, weight, bias, 1e-5);
 }
 
 struct ConvNeXtBlock {
+    int channels = MODEL_CHANNELS;
+    int kernel_size = MODEL_KERNEL_SIZE;
+    bool global_context = MODEL_GLOBAL_CONTEXT;
+    double residual_branch_scale = RESIDUAL_BRANCH_SCALE;
     Tensor layer_scale;
     Tensor depthwise_weight, depthwise_bias;
     Tensor norm_weight, norm_bias;
     Tensor pointwise1_weight, pointwise1_bias;
     Tensor pointwise2_weight, pointwise2_bias;
+    Tensor gc1_weight, gc1_bias;
+    Tensor gc2_weight, gc2_bias;
 
     Tensor forward(const Tensor& input) const {
         Tensor residual = input;
-        Tensor y = conv2d(input, depthwise_weight, depthwise_bias, MODEL_CHANNELS, 1);
-        y = y.permute({0, 2, 3, 1});
-        Tensor mean = y.mean(-1, true);
-        Tensor centered = y - mean;
-        Tensor variance = (centered * centered).mean(-1, true);
-        y = centered / torch::sqrt(variance + 1e-5);
-        y = y * norm_weight + norm_bias;
+        Tensor y = conv2d(input, depthwise_weight, depthwise_bias, channels, kernel_size / 2);
+        Tensor gate;
+        if (global_context) {
+            Tensor gc = torch::cat({y.mean({2, 3}), y.amax({2, 3})}, 1);
+            gc = torch::gelu(qlinear(gc, gc1_weight, gc1_bias));
+            gate = torch::sigmoid(qlinear(gc, gc2_weight, gc2_bias));
+        }
+        y = y.permute({0, 2, 3, 1}).contiguous();
+        y = torch::layer_norm(y, {channels}, norm_weight, norm_bias, 1e-5);
         y = qlinear(y, pointwise1_weight, pointwise1_bias);
-        y = 0.5 * y * (1.0 + torch::erf(y / std::sqrt(2.0)));
+        y = torch::gelu(y);
         y = qlinear(y, pointwise2_weight, pointwise2_bias);
+        if (global_context) {
+            y = y * gate.unsqueeze(1).unsqueeze(1);
+        }
         y = y * layer_scale;
         y = y.permute({0, 3, 1, 2});
-        return (1.0 - RESIDUAL_BRANCH_SCALE) * residual
-            + RESIDUAL_BRANCH_SCALE * y;
+        return (1.0 - residual_branch_scale) * residual
+            + residual_branch_scale * y;
+    }
+};
+
+struct GridAttentionBlock {
+    int channels = MODEL_CHANNELS;
+    int num_heads = 4;
+    double residual_branch_scale = RESIDUAL_BRANCH_SCALE;
+    Tensor norm_weight, norm_bias;
+    Tensor qkv_weight, qkv_bias;
+    Tensor proj_weight, proj_bias;
+    Tensor layer_scale;
+    Tensor forward(const Tensor& x) const {
+        const int64_t b = x.size(0);
+        const int64_t hdim = channels / num_heads;
+        Tensor tokens = x.flatten(2).transpose(1, 2).contiguous();
+        Tensor h = torch::layer_norm(tokens, {channels}, norm_weight, norm_bias, 1e-5);
+        Tensor qkv = qlinear(h, qkv_weight, qkv_bias)
+            .reshape({b, N * N, 3, num_heads, hdim})
+            .permute({2, 0, 3, 1, 4});
+        Tensor attn = at::scaled_dot_product_attention(qkv.select(0, 0), qkv.select(0, 1), qkv.select(0, 2));
+        Tensor out = attn.transpose(1, 2).contiguous().reshape({b, N * N, channels});
+        out = qlinear(out, proj_weight, proj_bias) * layer_scale;
+        Tensor y = out.transpose(1, 2).reshape({b, channels, N, N});
+        return (1.0 - residual_branch_scale) * x + residual_branch_scale * y;
     }
 };
 
 struct Q4Reader {
     const vector<unsigned char>& data;
     size_t pos = 0;
-    explicit Q4Reader(const vector<unsigned char>& source) : data(source) {
+    explicit Q4Reader(const vector<unsigned char>& source, int blocks_count = MODEL_BLOCKS, bool has_gc = MODEL_GLOBAL_CONTEXT, bool has_ga = MODEL_GRID_ATTENTION) : data(source) {
         const char magic[] = "AHC061Q4";
         for (int i = 0; i < 8; ++i) {
             if (data.at(pos++) != magic[i]) throw runtime_error("bad q4 model");
         }
-        if (data.at(pos++) != 3) throw runtime_error("unsupported q4 model");
+        if (data.at(pos++) != 4) throw runtime_error("unsupported q4 model");
         const uint16_t tensor_count =
             uint16_t(data.at(pos)) | (uint16_t(data.at(pos + 1)) << 8);
         pos += 2;
-        constexpr uint16_t expected_tensor_count = 15 + 9 * MODEL_BLOCKS;
-        if (tensor_count != expected_tensor_count) {
+        constexpr uint16_t expected_tensor_count = 26 + 9 * MODEL_BLOCKS;
+        const uint16_t active_expected = static_cast<uint16_t>(
+            (has_gc ? (26 + 13 * blocks_count) : (26 + 9 * blocks_count)) + (has_ga ? 7 : 0)
+        );
+        (void)expected_tensor_count;
+        if (tensor_count != active_expected) {
             throw runtime_error(
                 "q4 tensor count mismatch: got " + to_string(tensor_count)
-                + " expected " + to_string(expected_tensor_count)
+                + " expected " + to_string(active_expected)
             );
         }
     }
@@ -1069,6 +1365,12 @@ struct Q4Reader {
         memcpy(&value, &bits, sizeof(bits));
         return static_cast<float>(value);
     }
+    float f32() {
+        uint32_t bits = u32();
+        float value;
+        memcpy(&value, &bits, sizeof(bits));
+        return value;
+    }
     Tensor take(vector<int64_t> shape) {
         const int mode = data.at(pos++);
         const uint32_t n = u32();
@@ -1082,6 +1384,16 @@ struct Q4Reader {
         vector<float> values(n);
         if (mode == 1) {
             for (uint32_t i = 0; i < n; ++i) values[i] = half();
+        } else if (mode == 2) {
+            const uint32_t groups = (n + 127) / 128;
+            const size_t code_start = pos;
+            pos += n;
+            vector<float> scales(groups);
+            for (uint32_t g = 0; g < groups; ++g) scales[g] = f32();
+            for (uint32_t i = 0; i < n; ++i) {
+                int q = static_cast<int8_t>(data.at(code_start + i));
+                values[i] = static_cast<float>(q) * scales[i / 128];
+            }
         } else if (mode == 0) {
             const size_t codes = (n + 1) / 2;
             const size_t scales = (n + 127) / 128;
@@ -1100,78 +1412,223 @@ struct Q4Reader {
 };
 
 struct Q4Policy {
+    int channels = MODEL_CHANNELS;
+    int num_blocks = MODEL_BLOCKS;
+    int groups = MODEL_GROUPS;
+    int kernel_size = MODEL_KERNEL_SIZE;
+    bool global_context = MODEL_GLOBAL_CONTEXT;
+    bool grid_attention = MODEL_GRID_ATTENTION;
     Tensor owner_embedding, level_embedding, position_embedding;
     Tensor cell_encoder1_weight, cell_encoder1_bias;
     Tensor cell_encoder2_weight, cell_encoder2_bias;
     Tensor trunk_weight, trunk_norm_weight, trunk_norm_bias;
     vector<ConvNeXtBlock> blocks;
-    Tensor policy_weight, policy_norm_weight, policy_norm_bias;
+    GridAttentionBlock grid_attn;
+    Tensor query_mlp1_weight, query_mlp1_bias;
+    Tensor query_mlp2_weight, query_mlp2_bias;
+    Tensor query_norm_weight, query_norm_bias;
+    Tensor key_mlp1_weight, key_mlp1_bias;
+    Tensor key_mlp2_weight, key_mlp2_bias;
+    Tensor rel_proj_weight, rel_proj_bias;
+    Tensor key_norm_weight, key_norm_bias;
     Tensor readout_weight, readout_gain;
     Tensor mean, invstd;
-    explicit Q4Policy(const vector<unsigned char>& bytes) {
-        Q4Reader reader(bytes);
+    explicit Q4Policy(
+        const vector<unsigned char>& bytes,
+        int ch = MODEL_CHANNELS,
+        int blk = MODEL_BLOCKS,
+        int ks = MODEL_KERNEL_SIZE,
+        bool gc = MODEL_GLOBAL_CONTEXT,
+        bool ga = MODEL_GRID_ATTENTION
+    ) : channels(ch), num_blocks(blk), kernel_size(ks), global_context(gc), grid_attention(ga) {
+        groups = 1;
+        for (int g = min(8, ch); g >= 1; --g) {
+            if (ch % g == 0) { groups = g; break; }
+        }
+        Q4Reader reader(bytes, num_blocks, global_context, grid_attention);
         owner_embedding = reader.take({9, 9});
         level_embedding = reader.take({6, 6});
         position_embedding = reader.take({9, 9});
-        cell_encoder1_weight = reader.take({MODEL_CHANNELS * 4, TYPED_NUM_PLANES});
-        cell_encoder1_bias = reader.take({MODEL_CHANNELS * 4});
-        cell_encoder2_weight = reader.take({MODEL_CHANNELS, MODEL_CHANNELS * 4});
-        cell_encoder2_bias = reader.take({MODEL_CHANNELS});
-        trunk_weight = reader.take({MODEL_CHANNELS, MODEL_CHANNELS, 3, 3});
-        trunk_norm_weight = reader.take({MODEL_CHANNELS});
-        trunk_norm_bias = reader.take({MODEL_CHANNELS});
-        for (int i = 0; i < MODEL_BLOCKS; ++i) {
+        if (channels == MODEL_CHANNELS) {
+            cell_encoder1_weight = reader.take({MODEL_CHANNELS * 4, TYPED_NUM_PLANES});
+        } else {
+            cell_encoder1_weight = reader.take({channels * 4, TYPED_NUM_PLANES});
+        }
+        cell_encoder1_bias = reader.take({channels * 4});
+        cell_encoder2_weight = reader.take({channels, channels * 4});
+        cell_encoder2_bias = reader.take({channels});
+        trunk_weight = reader.take({channels, channels, 3, 3});
+        trunk_norm_weight = reader.take({channels});
+        trunk_norm_bias = reader.take({channels});
+        const int gc_hidden = max(16, channels / 2);
+        const double branch_scale = 1.0 / static_cast<double>(num_blocks + (grid_attention ? 1 : 0));
+        for (int i = 0; i < num_blocks; ++i) {
             ConvNeXtBlock block;
-            block.layer_scale = reader.take({MODEL_CHANNELS});
-            block.depthwise_weight = reader.take({MODEL_CHANNELS, 1, 3, 3});
-            block.depthwise_bias = reader.take({MODEL_CHANNELS});
-            block.norm_weight = reader.take({MODEL_CHANNELS});
-            block.norm_bias = reader.take({MODEL_CHANNELS});
-            block.pointwise1_weight = reader.take({MODEL_CHANNELS * 4, MODEL_CHANNELS});
-            block.pointwise1_bias = reader.take({MODEL_CHANNELS * 4});
-            block.pointwise2_weight = reader.take({MODEL_CHANNELS, MODEL_CHANNELS * 4});
-            block.pointwise2_bias = reader.take({MODEL_CHANNELS});
+            block.channels = channels;
+            block.kernel_size = kernel_size;
+            block.global_context = global_context;
+            block.residual_branch_scale = branch_scale;
+            block.layer_scale = reader.take({channels});
+            block.depthwise_weight = reader.take({channels, 1, kernel_size, kernel_size});
+            block.depthwise_bias = reader.take({channels});
+            block.norm_weight = reader.take({channels});
+            block.norm_bias = reader.take({channels});
+            block.pointwise1_weight = reader.take({channels * 4, channels});
+            block.pointwise1_bias = reader.take({channels * 4});
+            block.pointwise2_weight = reader.take({channels, channels * 4});
+            block.pointwise2_bias = reader.take({channels});
+            if (global_context) {
+                block.gc1_weight = reader.take({gc_hidden, channels * 2});
+                block.gc1_bias = reader.take({gc_hidden});
+                block.gc2_weight = reader.take({channels, gc_hidden});
+                block.gc2_bias = reader.take({channels});
+            }
             blocks.push_back(move(block));
         }
-        policy_weight = reader.take({MODEL_CHANNELS, MODEL_CHANNELS, 1, 1});
-        policy_norm_weight = reader.take({MODEL_CHANNELS});
-        policy_norm_bias = reader.take({MODEL_CHANNELS});
-        readout_weight = reader.take({1, MODEL_CHANNELS, 1, 1});
+        if (grid_attention) {
+            grid_attn.channels = channels;
+            grid_attn.residual_branch_scale = branch_scale;
+            grid_attn.norm_weight = reader.take({channels});
+            grid_attn.norm_bias = reader.take({channels});
+            grid_attn.qkv_weight = reader.take({channels * 3, channels});
+            grid_attn.qkv_bias = reader.take({channels * 3});
+            grid_attn.proj_weight = reader.take({channels, channels});
+            grid_attn.proj_bias = reader.take({channels});
+            grid_attn.layer_scale = reader.take({channels});
+        }
+        query_mlp1_weight = reader.take({channels * 2, channels * 3});
+        query_mlp1_bias = reader.take({channels * 2});
+        query_mlp2_weight = reader.take({channels, channels * 2});
+        query_mlp2_bias = reader.take({channels});
+        query_norm_weight = reader.take({channels});
+        query_norm_bias = reader.take({channels});
+        key_mlp1_weight = reader.take({channels, channels + ACTION_FEATURE_DIM});
+        key_mlp1_bias = reader.take({channels});
+        key_mlp2_weight = reader.take({channels, channels});
+        key_mlp2_bias = reader.take({channels});
+        rel_proj_weight = reader.take({channels, channels});
+        rel_proj_bias = reader.take({channels});
+        key_norm_weight = reader.take({channels});
+        key_norm_bias = reader.take({channels});
+        readout_weight = reader.take({1, channels});
         readout_gain = reader.take({1});
         mean = reader.take({1, NUM_PLANES, 1, 1});
         invstd = reader.take({1, NUM_PLANES, 1, 1});
         if (reader.pos != bytes.size()) throw runtime_error("q4 model has trailing data");
     }
-    Tensor forward(const Tensor& input) const {
+    Tensor forward(const Tensor& input, const Tensor& action_features_in) const {
         Tensor raw = input.to(torch::kFloat32);
-        Tensor x = (raw - mean) * invstd;
-        Tensor owner = x.slice(1, 1, 10).permute({0, 2, 3, 1});
-        Tensor level_source = x.slice(1, 10, 15);
+        Tensor af = action_features_in.to(torch::kFloat32);
+        Tensor x_norm = (raw - mean) * invstd;
+        Tensor owner = x_norm.slice(1, 1, 10).permute({0, 2, 3, 1});
+        Tensor level_source = x_norm.slice(1, 10, 15);
         Tensor level_zero = 1.0 - level_source.sum(1, true);
         Tensor level = torch::cat({level_zero, level_source}, 1)
             .permute({0, 2, 3, 1});
-        Tensor position_source = x.slice(1, 15, 23);
+        Tensor position_source = x_norm.slice(1, 15, 23);
         Tensor position_zero = 1.0 - position_source.sum(1, true);
         Tensor position = torch::cat({position_zero, position_source}, 1)
             .permute({0, 2, 3, 1});
         owner = torch::matmul(owner, owner_embedding).permute({0, 3, 1, 2});
         level = torch::matmul(level, level_embedding).permute({0, 3, 1, 2});
         position = torch::matmul(position, position_embedding).permute({0, 3, 1, 2});
-        x = torch::cat({x.slice(1, 0, 1), owner, level, position, x.slice(1, 23)}, 1);
+        Tensor x = torch::cat(
+            {x_norm.slice(1, 0, 1), owner, level, position, x_norm.slice(1, 23)}, 1
+        );
         x = x.permute({0, 2, 3, 1});
-        x = qlinear(x, cell_encoder1_weight, cell_encoder1_bias);
-        x = 0.5 * x * (1.0 + torch::erf(x / std::sqrt(2.0)));
+        x = torch::gelu(qlinear(x, cell_encoder1_weight, cell_encoder1_bias));
         x = qlinear(x, cell_encoder2_weight, cell_encoder2_bias);
         x = x.permute({0, 3, 1, 2});
-        x = group_norm(conv2d(x, trunk_weight, Tensor(), 1, 1), trunk_norm_weight, trunk_norm_bias);
+        x = group_norm(conv2d(x, trunk_weight, Tensor(), 1, 1), trunk_norm_weight, trunk_norm_bias, groups, channels);
         x = torch::relu(x);
         for (const auto& block : blocks) x = block.forward(x);
-        x = group_norm(
-            conv2d(x, policy_weight, Tensor(), 1, 0), policy_norm_weight, policy_norm_bias
+        if (grid_attention) x = grid_attn.forward(x);
+
+        Tensor avg_h = x.mean({2, 3});
+        Tensor max_h = x.amax({2, 3});
+        Tensor pos0_mask = x_norm.slice(1, 15, 16);
+        Tensor pos0_h = (x * pos0_mask).sum({2, 3});
+        Tensor global_ctx = torch::cat({avg_h, max_h, pos0_h}, 1);
+        Tensor q = torch::gelu(qlinear(global_ctx, query_mlp1_weight, query_mlp1_bias));
+        q = layer_norm(
+            qlinear(q, query_mlp2_weight, query_mlp2_bias),
+            query_norm_weight,
+            query_norm_bias
         );
-        x = torch::relu(x);
-        x = conv2d(x, readout_weight, Tensor(), 1, 0) * readout_gain;
-        return x.reshape({1, N * N});
+
+        Tensor action_in = torch::cat({x, af}, 1).permute({0, 2, 3, 1});
+        Tensor k = torch::gelu(qlinear(action_in, key_mlp1_weight, key_mlp1_bias));
+        k = qlinear(k, key_mlp2_weight, key_mlp2_bias);
+        Tensor legal = af.slice(1, 4, 9).sum(1).clamp(0.0, 1.0).unsqueeze(-1);
+        Tensor legal_count = legal.sum({1, 2}, true).clamp_min(1.0);
+        Tensor legal_mean = (k * legal).sum({1, 2}, true) / legal_count;
+        k = layer_norm(
+            k + qlinear(k - legal_mean, rel_proj_weight, rel_proj_bias),
+            key_norm_weight,
+            key_norm_bias
+        );
+
+        Tensor dot_logits = (k * q.unsqueeze(1).unsqueeze(1)).sum(-1)
+            / std::sqrt(static_cast<double>(channels));
+        Tensor res_logits = (qlinear(k, readout_weight) * readout_gain).squeeze(-1);
+        return (dot_logits + res_logits).reshape({input.size(0), N * N});
+    }
+};
+
+struct Q4Ensemble {
+    vector<Q4Policy> models;
+    vector<float> weights;
+    explicit Q4Ensemble(const vector<unsigned char>& bytes) {
+        if (bytes.size() >= 9 && bytes[8] == 6) {
+            size_t pos = 9;
+            auto u16 = [&]() {
+                uint16_t v = uint16_t(bytes.at(pos)) | (uint16_t(bytes.at(pos + 1)) << 8);
+                pos += 2;
+                return v;
+            };
+            auto u32 = [&]() {
+                uint32_t v = 0;
+                for (int i = 0; i < 4; ++i) v |= uint32_t(bytes.at(pos++)) << (8 * i);
+                return v;
+            };
+            uint16_t count = u16();
+            models.reserve(count);
+            weights.reserve(count);
+            for (uint16_t i = 0; i < count; ++i) {
+                int ch = static_cast<int>(u16());
+                int blk = static_cast<int>(u16());
+                int ks = static_cast<int>(bytes.at(pos++));
+                bool gc = bytes.at(pos++) != 0;
+                bool ga = bytes.at(pos++) != 0;
+                uint32_t wbits = u32();
+                float w = 1.0f;
+                memcpy(&w, &wbits, sizeof(w));
+                uint32_t plen = u32();
+                vector<unsigned char> sub(bytes.begin() + pos, bytes.begin() + pos + plen);
+                pos += plen;
+                models.emplace_back(sub, ch, blk, ks, gc, ga);
+                weights.push_back(w);
+            }
+            if (pos != bytes.size()) throw runtime_error("q4 ensemble has trailing data");
+        } else {
+            models.emplace_back(bytes);
+            weights.push_back(1.0f);
+        }
+    }
+    Tensor forward(const Tensor& input, const Tensor& action_features_in) const {
+        if (models.size() == 1) {
+            return models[0].forward(input, action_features_in);
+        }
+        Tensor legal_mask = action_features_in.to(torch::kFloat32).slice(1, 4, 9).sum(1)
+            .reshape({input.size(0), N * N}) > 0.5f;
+        Tensor acc = torch::zeros({input.size(0), N * N}, torch::kFloat32);
+        for (size_t i = 0; i < models.size(); ++i) {
+            Tensor logits = models[i].forward(input, action_features_in);
+            logits = logits.masked_fill(~legal_mask, -1e9f);
+            Tensor lp = torch::log_softmax(logits, -1);
+            acc = acc + weights[i] * lp;
+        }
+        return acc;
     }
 };
 """
@@ -1179,6 +1636,9 @@ struct Q4Policy {
     source = source.replace("__MODEL_CHANNELS__", str(channels))
     source = source.replace("__MODEL_BLOCKS__", str(blocks))
     source = source.replace("__MODEL_GROUPS__", str(groups))
+    source = source.replace("__MODEL_KERNEL_SIZE__", str(kernel_size))
+    source = source.replace("__MODEL_GLOBAL_CONTEXT__", "true" if global_context else "false")
+    source = source.replace("__MODEL_GRID_ATTENTION__", "true" if grid_attention else "false")
     source = source.replace(
         "torch::jit::script::Module load_model() {\n"
         "    vector<unsigned char> model_bytes = decode_base91(kEncodedModel);\n"
@@ -1190,18 +1650,94 @@ struct Q4Policy {
         "    module.eval();\n"
         "    return module;\n"
         "}",
-        "Q4Policy load_model() { return Q4Policy(decode_base91(kEncodedModel)); }",
+        "Q4Ensemble load_model() { return Q4Ensemble(decode_base91(kEncodedModel)); }",
     )
-    source = source.replace("torch::jit::script::Module& module,", "Q4Policy& module,")
+    source = source.replace("torch::jit::script::Module& module,", "Q4Ensemble& module,")
     source = source.replace(
-        "auto output = module.forward({input}).toTuple();\n"
+        "auto output = module.forward({input, action_features}).toTuple();\n"
         "    torch::Tensor logits = output->elements()[0].toTensor()\n"
         "        .to(torch::kFloat32)\n"
         "        .reshape({N * N})\n"
         "        .contiguous();",
-        "torch::Tensor logits = module.forward(input).reshape({N * N}).contiguous();",
+        "torch::Tensor logits = module.forward(input, action_features)"
+        ".reshape({N * N}).contiguous();",
     )
-    source = source.replace("auto module = load_model();", "Q4Policy module = load_model();")
+    # Also add TTA helper when tta_folds > 1
+    if tta_folds > 1:
+        tta_block = f"""
+constexpr int TTA_FOLDS = {tta_folds};
+
+Tensor apply_d4(const Tensor& t, int k) {{
+    Tensor out = t;
+    if (k >= 4) out = out.flip({{-1}});
+    int rot = k % 4;
+    if (rot > 0) out = torch::rot90(out, rot, {{-2, -1}});
+    return out;
+}}
+
+Tensor invert_d4(const Tensor& t, int k) {{
+    Tensor out = t;
+    int rot = k % 4;
+    if (rot > 0) out = torch::rot90(out, 4 - rot, {{-2, -1}});
+    if (k >= 4) out = out.flip({{-1}});
+    return out;
+}}
+
+pair<int, int> transform_pos_d4(int x, int y, int k) {{
+    if (k >= 4) y = (N - 1) - y;
+    int rot = k % 4;
+    for (int r = 0; r < rot; ++r) {{
+        int nx = (N - 1) - y;
+        int ny = x;
+        x = nx;
+        y = ny;
+    }}
+    return {{x, y}};
+}}
+
+Tensor forward_tta(
+    Q4Ensemble& module,
+    const Tensor& input,
+    const Tensor& action_features,
+    pair<int, int> pos0
+) {{
+    // 4-fold uses rotations 0,1,2,3; 8-fold uses all D4 symmetries 0..7.
+    vector<Tensor> inputs;
+    vector<Tensor> afs;
+    inputs.reserve(TTA_FOLDS);
+    afs.reserve(TTA_FOLDS);
+    Tensor orig_xy = input.slice(1, PLANE_X_NORM, PLANE_Y_NORM + 1);
+    const float inv_span = 1.0f / static_cast<float>(N - 1);
+    for (int k = 0; k < TTA_FOLDS; ++k) {{
+        Tensor ti = apply_d4(input, k).clone();
+        ti.slice(1, PLANE_X_NORM, PLANE_Y_NORM + 1).copy_(orig_xy);
+        auto [tx, ty] = transform_pos_d4(pos0.first, pos0.second, k);
+        ti.slice(1, PLANE_POS0_X_NORM, PLANE_POS0_X_NORM + 1).fill_(tx * inv_span);
+        ti.slice(1, PLANE_POS0_Y_NORM, PLANE_POS0_Y_NORM + 1).fill_(ty * inv_span);
+        inputs.push_back(move(ti));
+        afs.push_back(apply_d4(action_features, k));
+    }}
+    Tensor batch_logits = module.forward(torch::cat(inputs, 0), torch::cat(afs, 0))
+        .reshape({{TTA_FOLDS, N, N}});
+    Tensor acc_logits = torch::zeros({{N, N}}, torch::kFloat32);
+    for (int k = 0; k < TTA_FOLDS; ++k) {{
+        acc_logits = acc_logits + invert_d4(batch_logits[k], k);
+    }}
+    return (acc_logits / static_cast<float>(TTA_FOLDS)).reshape({{N * N}}).contiguous();
+}}
+"""
+        source = source.replace(
+            "pair<int, int> choose_action(",
+            tta_block + "\npair<int, int> choose_action(",
+            1,
+        )
+        source = source.replace(
+            "torch::Tensor logits = module.forward(input, action_features)"
+            ".reshape({N * N}).contiguous();",
+            "torch::Tensor logits = forward_tta(module, input, action_features, st.pos[0]);",
+            1,
+        )
+    source = source.replace("auto module = load_model();", "Q4Ensemble module = load_model();")
     return source
 
 
@@ -1222,6 +1758,25 @@ def main() -> None:
         default=1.0,
         help="Softmax sampling temperature. Use <= 0 for greedy argmax.",
     )
+    parser.add_argument(
+        "--tta-folds",
+        type=int,
+        default=1,
+        choices=(1, 4, 8),
+        help="Number of D4 test-time augmentation folds (1, 4, or 8).",
+    )
+    parser.add_argument(
+        "--extra-model",
+        action="append",
+        default=[],
+        help="Additional ensemble model as run_dir:checkpoint_path[:weight] (repeatable).",
+    )
+    parser.add_argument(
+        "--primary-weight",
+        type=float,
+        default=1.0,
+        help="Ensemble weight for the primary model.",
+    )
     args = parser.parse_args()
 
     run_dir = args.run_dir
@@ -1230,19 +1785,40 @@ def main() -> None:
     output = args.output or (run_dir / "submit.cpp")
 
     if args.quantized_q4:
-        packed = pack_q4_policy(checkpoint, config)
+        if args.extra_model:
+            entries: list[tuple[Path, dict[str, object], float]] = [
+                (checkpoint, config, float(args.primary_weight))
+            ]
+            for spec in args.extra_model:
+                parts = spec.split(":")
+                if len(parts) < 2 or len(parts) > 3:
+                    raise ValueError(f"invalid --extra-model spec: {spec}")
+                e_run_dir = Path(parts[0])
+                e_ckpt = Path(parts[1])
+                e_weight = float(parts[2]) if len(parts) == 3 else 1.0
+                e_cfg = json.loads((e_run_dir / "config.json").read_text())
+                entries.append((e_ckpt, e_cfg, e_weight))
+            packed = pack_q4_ensemble(entries)
+            ckpt_label = f"ens{len(entries)}"
+        else:
+            packed = pack_q4_policy(checkpoint, config)
+            ckpt_label = checkpoint.stem.replace("step_", "s").replace(
+                "checkpoint_latest",
+                "latest",
+            )
         encoded = base91_encode(packed)
         rendered = render_q4_cpp(
             encoded,
-            checkpoint_name=checkpoint.stem.replace("step_", "s").replace(
-                "checkpoint_latest",
-                "latest",
-            ),
+            checkpoint_name=ckpt_label,
             packed_size=len(packed),
             pf_particles=int(args.pf_particles or config.get("pf_particles", 16)),
             temperature=args.temperature,
             channels=int(cast(Any, config["model_channels"])),
             blocks=int(cast(Any, config["model_blocks"])),
+            kernel_size=int(cast(Any, config.get("model_kernel_size", 3))),
+            global_context=bool(config.get("model_global_context", False)),
+            grid_attention=bool(config.get("model_grid_attention", False)),
+            tta_folds=args.tta_folds,
         )
         print(f"q4_packed_bytes={len(packed)}")
     else:

@@ -12,6 +12,7 @@ ENTROPY_CONFIG_DEFAULTS: dict[str, Any] = {
     "normalized_entropy": False,
     "entropy_target_start": None,
     "entropy_target_end": None,
+    "entropy_target_schedule": "linear",
     "entropy_auto_lr": 0.3,
     "entropy_coef_min": 1e-6,
     "entropy_coef_max": 0.1,
@@ -22,8 +23,15 @@ ENTROPY_FLOAT_OPTIONAL_KEYS: frozenset[str] = frozenset(
 )
 
 ENTROPY_RESUME_OVERRIDE_KEYS: frozenset[str] = frozenset(
-    {"entropy_target_start", "entropy_target_end", "entropy_auto_lr"}
+    {
+        "entropy_target_start",
+        "entropy_target_end",
+        "entropy_target_schedule",
+        "entropy_auto_lr",
+    }
 )
+
+VALID_ENTROPY_TARGET_SCHEDULES: frozenset[str] = frozenset({"linear", "neg_sin"})
 
 
 def normalized_entropy(entropy: torch.Tensor, legal_counts: torch.Tensor) -> torch.Tensor:
@@ -61,31 +69,58 @@ class NormalizedEntropyAccumulator:
     """Accumulates valid-state-weighted normalized entropy across PPO minibatches."""
 
     def __init__(self) -> None:
-        self.weighted_sum = 0.0
-        self.valid_count = 0
+        self._weighted_sum: torch.Tensor | None = None
+        self._valid_count: torch.Tensor | None = None
 
     def add(self, entropy: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         """Return differentiable minibatch mean and accumulate exact valid-state totals."""
         legal_counts = mask.to(dtype=torch.int64).sum(dim=-1)
         per_sample = normalized_entropy(entropy, legal_counts)
-        valid_count = int((legal_counts >= 2).sum().item())
-        if valid_count == 0:
-            return per_sample.sum() * 0.0
+        valid_count = (legal_counts >= 2).sum()
         valid_sum = per_sample.sum()
-        self.weighted_sum += float(valid_sum.detach().item())
-        self.valid_count += valid_count
-        return valid_sum / float(valid_count)
+        if self._weighted_sum is None:
+            self._weighted_sum = valid_sum.detach().to(dtype=torch.float64)
+            self._valid_count = valid_count.detach().to(dtype=torch.int64)
+        else:
+            assert self._valid_count is not None
+            self._weighted_sum = self._weighted_sum + valid_sum.detach().to(dtype=torch.float64)
+            self._valid_count = self._valid_count + valid_count.detach().to(dtype=torch.int64)
+        denom = valid_count.clamp(min=1).to(dtype=per_sample.dtype)
+        return valid_sum / denom
+
+    @property
+    def weighted_sum(self) -> float:
+        if self._weighted_sum is None:
+            return 0.0
+        return float(self._weighted_sum.item())
+
+    @property
+    def valid_count(self) -> int:
+        if self._valid_count is None:
+            return 0
+        return int(self._valid_count.item())
 
     @property
     def mean(self) -> float | None:
-        if self.valid_count == 0:
+        count = self.valid_count
+        if count == 0:
             return None
-        return self.weighted_sum / self.valid_count
+        return self.weighted_sum / count
 
     def stats(self) -> dict[str, float]:
+        if self._weighted_sum is None or self._valid_count is None:
+            return {
+                "normalized_entropy": 0.0,
+                "normalized_entropy_valid_count": 0.0,
+            }
+        weighted_sum_value, valid_count_value = torch.stack(
+            (self._weighted_sum, self._valid_count.to(dtype=torch.float64))
+        ).tolist()
         return {
-            "normalized_entropy": 0.0 if self.mean is None else self.mean,
-            "normalized_entropy_valid_count": float(self.valid_count),
+            "normalized_entropy": (
+                0.0 if valid_count_value <= 0.0 else weighted_sum_value / valid_count_value
+            ),
+            "normalized_entropy_valid_count": valid_count_value,
         }
 
 
@@ -103,6 +138,7 @@ class AdaptiveEntropyController:
         initial_coef: float,
         target_start: float,
         target_end: float | None = None,
+        target_schedule: str = "linear",
         lr: float = 0.3,
         min_coef: float = 1e-6,
         max_coef: float = 0.1,
@@ -119,6 +155,11 @@ class AdaptiveEntropyController:
         resolved_end = target_start if target_end is None else target_end
         if not 0.0 < resolved_end < 1.0:
             raise ValueError("target_end must be in (0, 1)")
+        if target_schedule not in VALID_ENTROPY_TARGET_SCHEDULES:
+            raise ValueError(
+                f"target_schedule must be one of {sorted(VALID_ENTROPY_TARGET_SCHEDULES)}, "
+                f"got {target_schedule!r}"
+            )
         if not math.isfinite(lr) or lr <= 0.0:
             raise ValueError("lr must be finite and positive")
         if not math.isfinite(max_log_step) or max_log_step <= 0.0:
@@ -126,6 +167,7 @@ class AdaptiveEntropyController:
 
         self.target_start = float(target_start)
         self.target_end = float(resolved_end)
+        self.target_schedule = str(target_schedule)
         self.lr = float(lr)
         self.min_coef = float(min_coef)
         self.max_coef = float(max_coef)
@@ -141,7 +183,11 @@ class AdaptiveEntropyController:
 
     def target_at(self, progress: float) -> float:
         clamped = min(max(float(progress), 0.0), 1.0)
-        return self.target_start + (self.target_end - self.target_start) * clamped
+        if self.target_schedule == "neg_sin":
+            fraction = math.sin(0.5 * math.pi * clamped)
+        else:
+            fraction = clamped
+        return self.target_start + (self.target_end - self.target_start) * fraction
 
     def update(self, observed_normalized_entropy: float, *, progress: float) -> dict[str, float]:
         if not math.isfinite(observed_normalized_entropy):
@@ -156,11 +202,12 @@ class AdaptiveEntropyController:
             "normalized_entropy_error": error,
         }
 
-    def state_dict(self) -> dict[str, float]:
+    def state_dict(self) -> dict[str, float | str]:
         return {
             "log_coef": self.log_coef,
             "target_start": self.target_start,
             "target_end": self.target_end,
+            "target_schedule": self.target_schedule,
             "lr": self.lr,
             "min_coef": self.min_coef,
             "max_coef": self.max_coef,
@@ -175,6 +222,14 @@ def build_entropy_controller(config: Mapping[str, Any]) -> AdaptiveEntropyContro
     """Validate entropy config fields and build an ``AdaptiveEntropyController`` if enabled."""
     target_start = config.get("entropy_target_start")
     target_end = config.get("entropy_target_end")
+    target_schedule = str(
+        config.get("entropy_target_schedule", ENTROPY_CONFIG_DEFAULTS["entropy_target_schedule"])
+    )
+    if target_schedule not in VALID_ENTROPY_TARGET_SCHEDULES:
+        raise ValueError(
+            f"entropy_target_schedule must be one of {sorted(VALID_ENTROPY_TARGET_SCHEDULES)}, "
+            f"got {target_schedule!r}"
+        )
     if target_start is None:
         if target_end is not None:
             raise ValueError("entropy_target_end requires entropy_target_start")
@@ -183,6 +238,7 @@ def build_entropy_controller(config: Mapping[str, Any]) -> AdaptiveEntropyContro
         initial_coef=float(config["entropy_coef"]),
         target_start=float(target_start),
         target_end=None if target_end is None else float(target_end),
+        target_schedule=target_schedule,
         lr=float(config.get("entropy_auto_lr", ENTROPY_CONFIG_DEFAULTS["entropy_auto_lr"])),
         min_coef=float(config.get("entropy_coef_min", ENTROPY_CONFIG_DEFAULTS["entropy_coef_min"])),
         max_coef=float(config.get("entropy_coef_max", ENTROPY_CONFIG_DEFAULTS["entropy_coef_max"])),

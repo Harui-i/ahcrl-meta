@@ -1,3 +1,5 @@
+import io
+import struct
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import ModuleType
@@ -5,25 +7,23 @@ from typing import Any
 
 import torch
 
-from ahcrl.contests.ahc061.encoder import NUM_PLANES
+from ahcrl.contests.ahc061.encoder import ACTION_FEATURE_DIM, NUM_PLANES
 from ahcrl.contests.ahc061.model import PPOModel
 from ahcrl.nn.observation import RunningObservationNormalizer
 
 
-def _load_exporter() -> ModuleType:
-    path = (
-        Path(__file__).resolve().parents[3]
-        / "contests"
-        / "ahc-061"
-        / "scripts"
-        / "export_torchscript_submit.py"
-    )
-    spec = spec_from_file_location("ahc061_exporter", path)
+def _load_script(script_name: str, module_name: str) -> ModuleType:
+    path = Path(__file__).resolve().parents[3] / "contests" / "ahc-061" / "scripts" / script_name
+    spec = spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
-        raise AssertionError(f"failed to load exporter spec from {path}")
+        raise AssertionError(f"failed to load script spec from {path}")
     module = module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _load_exporter() -> ModuleType:
+    return _load_script("export_torchscript_submit.py", "ahc061_exporter")
 
 
 def test_q4_tensor_layout_contains_cell_encoder_before_trunk() -> None:
@@ -32,7 +32,7 @@ def test_q4_tensor_layout_contains_cell_encoder_before_trunk() -> None:
 
     names = exporter._q4_tensor_names(model)  # type: ignore[attr-defined]
 
-    assert len(names) == 15 + 9 * 2
+    assert len(names) == 26 + 9 * 2
     assert names[3:7] == [
         "policy.cell_encoder.0.weight",
         "policy.cell_encoder.0.bias",
@@ -66,8 +66,122 @@ def test_q4_pack_and_render_use_version_three_cell_encoder_layout(tmp_path: Path
         blocks=1,
     )
 
-    assert packed[:9] == b"AHC061Q4\x03"
-    assert int.from_bytes(packed[9:11], "little") == 15 + 9
+    assert packed[:9] == b"AHC061Q4\x04"
+    assert int.from_bytes(packed[9:11], "little") == 26 + 9
     assert "cell_encoder1_weight" in rendered
-    assert "expected_tensor_count = 15 + 9 * MODEL_BLOCKS" in rendered
+    assert "expected_tensor_count = 26 + 9 * MODEL_BLOCKS" in rendered
     assert "cell_encoder1_weight = reader.take({MODEL_CHANNELS * 4, TYPED_NUM_PLANES})" in rendered
+    assert "query_mlp1_weight" in rendered
+    assert "ACTION_FEATURE_DIM" in rendered
+
+
+def test_torchscript_export_traces_obs_and_action_features(tmp_path: Path) -> None:
+    exporter = _load_exporter()
+    model = PPOModel(channels=8, blocks=1).to(dtype=torch.bfloat16)
+    model.observation_normalizer = RunningObservationNormalizer(NUM_PLANES)
+    model.eval()
+    checkpoint_path = tmp_path / "checkpoint.pt"
+    torch.save({"format_version": 1, "model": model.state_dict()}, checkpoint_path)
+    config: dict[str, Any] = {
+        "model_channels": 8,
+        "model_blocks": 1,
+        "obs_norm": True,
+    }
+
+    ts_bytes = exporter.export_torchscript(checkpoint_path, config)
+    loaded = torch.jit.load(io.BytesIO(ts_bytes), map_location="cpu")
+    loaded.eval()
+
+    obs = torch.randn((1, NUM_PLANES, 10, 10), dtype=torch.bfloat16)
+    af = torch.randn((1, ACTION_FEATURE_DIM, 10, 10), dtype=torch.bfloat16)
+    with torch.no_grad():
+        ts_logits, ts_value = loaded(obs, af)
+        eager_logits, eager_value = model(obs, action_features=af)
+
+    assert torch.allclose(ts_logits.float(), eager_logits.float(), atol=1e-2, rtol=1e-2)
+    assert torch.allclose(ts_value.float(), eager_value.float(), atol=1e-2, rtol=1e-2)
+
+
+def test_q4_ensemble_packs_per_model_grid_attention(tmp_path: Path) -> None:
+    exporter = _load_exporter()
+    entries: list[tuple[Path, dict[str, object], float]] = []
+    for idx, use_ga in enumerate((False, True)):
+        model = PPOModel(channels=8, blocks=1, grid_attention=use_ga).to(dtype=torch.bfloat16)
+        model.observation_normalizer = RunningObservationNormalizer(NUM_PLANES)
+        ckpt = tmp_path / f"ckpt_{idx}.pt"
+        torch.save({"format_version": 1, "model": model.state_dict()}, ckpt)
+        cfg: dict[str, object] = {
+            "model_channels": 8,
+            "model_blocks": 1,
+            "model_grid_attention": use_ga,
+            "obs_norm": True,
+        }
+        entries.append((ckpt, cfg, 1.0))
+
+    packed = exporter.pack_q4_ensemble(entries)
+    assert packed[:9] == b"AHC061Q4\x06"
+    count = struct.unpack_from("<H", packed, 9)[0]
+    assert count == 2
+    pos = 11
+    ga_flags: list[int] = []
+    for _ in range(count):
+        _ch, _blk, _ks, _gc, ga, _w, plen = struct.unpack_from("<HHBBBfI", packed, pos)
+        pos += struct.calcsize("<HHBBBfI") + plen
+        ga_flags.append(ga)
+    assert pos == len(packed)
+    assert ga_flags == [0, 1]
+
+    rendered = exporter.render_q4_cpp(
+        "encoded",
+        checkpoint_name="test",
+        packed_size=len(packed),
+        pf_particles=1,
+        temperature=0.0,
+        channels=8,
+        blocks=1,
+    )
+    assert "models.emplace_back(sub, ch, blk, ks, gc, ga);" in rendered
+
+
+def test_q4_search_render_uses_distinct_critic_channels(tmp_path: Path) -> None:
+    search_exporter = _load_script("export_q4_search.py", "ahc061_search_exporter")
+    model = PPOModel(channels=8, critic_channels=16, blocks=1, grid_attention=True).to(
+        dtype=torch.bfloat16
+    )
+    model.observation_normalizer = RunningObservationNormalizer(NUM_PLANES)
+    ckpt = tmp_path / "ckpt_asym.pt"
+    torch.save({"format_version": 1, "model": model.state_dict()}, ckpt)
+    config: dict[str, object] = {
+        "model_channels": 8,
+        "model_critic_channels": 16,
+        "model_blocks": 1,
+        "model_grid_attention": True,
+        "obs_norm": True,
+    }
+
+    packed, reward_std = search_exporter.pack_q4_policy_value(ckpt, config)
+    assert reward_std > 0.0
+    rendered = search_exporter.render_q4_search_cpp(
+        "encoded",
+        checkpoint_name="ckpt_asym.pt",
+        packed_size=len(packed),
+        pf_particles=16,
+        channels=8,
+        critic_channels=16,
+        blocks=1,
+        grid_attention=True,
+        gamma=0.99,
+        reward_std=reward_std,
+        top_k=4,
+        num_samples=2,
+        policy_weight=0.05,
+        skip_prob=0.9,
+        time_limit_ms=1650,
+        value_tta=2,
+    )
+    assert "constexpr int MODEL_CHANNELS = 8;" in rendered
+    assert "constexpr int MODEL_VALUE_CHANNELS = 16;" in rendered
+    assert "constexpr int SEARCH_VALUE_TTA = 2;" in rendered
+    assert "v_cell_encoder1_weight = reader.take({v_channels * 4, TYPED_NUM_PLANES});" in rendered
+    assert "v_groups, v_channels" in rendered
+    assert rendered.count("forward_value_tta(") >= 4

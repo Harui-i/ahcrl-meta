@@ -160,3 +160,24 @@ def test_normalized_entropy_accumulator_weights_by_valid_state_count() -> None:
     assert acc.mean == pytest.approx(1.0, abs=1e-6)
     assert acc.stats()["normalized_entropy"] == pytest.approx(1.0, abs=1e-6)
     assert acc.stats()["normalized_entropy_valid_count"] == pytest.approx(1.0)
+
+
+def test_adaptive_entropy_controller_neg_sin_schedule() -> None:
+    controller = AdaptiveEntropyController(
+        initial_coef=1e-4,
+        target_start=0.85,
+        target_end=0.15,
+        target_schedule="neg_sin",
+    )
+    assert controller.target_at(0.0) == pytest.approx(0.85)
+    assert controller.target_at(0.5) == pytest.approx(0.85 - 0.70 * math.sin(math.pi / 4.0))
+    assert controller.target_at(1.0) == pytest.approx(0.15)
+    # Convex downward: drops faster in the first half than linear (0.50).
+    assert controller.target_at(0.5) < 0.50
+    with pytest.raises(ValueError, match="target_schedule"):
+        AdaptiveEntropyController(
+            initial_coef=1e-4,
+            target_start=0.85,
+            target_end=0.15,
+            target_schedule="invalid",
+        )
