@@ -575,6 +575,43 @@ torch::Tensor forward_policy_tta(
     return (acc / static_cast<float>(f)).reshape({{N * N}}).contiguous();
 }}
 
+torch::Tensor forward_value_tta(
+    Q4Ensemble& module,
+    const vector<torch::Tensor>& planes_list,
+    const vector<torch::Tensor>& cf_list,
+    const vector<pair<int, int>>& pos0_list,
+    int folds
+) {{
+    if (folds <= 1) {{
+        return module.forward_value(
+            torch::cat(planes_list, 0),
+            torch::cat(cf_list, 0)
+        ).to(torch::kFloat32).contiguous();
+    }}
+    static constexpr int kSyms2[2] = {{0, 3}};
+    static constexpr int kSyms4[4] = {{0, 1, 2, 3}};
+    static constexpr int kSyms8[8] = {{0, 1, 2, 3, 4, 5, 6, 7}};
+    const int* syms = (folds == 2) ? kSyms2 : (folds == 4 ? kSyms4 : kSyms8);
+    int f = (folds == 2) ? 2 : (folds == 4 ? 4 : 8);
+    const size_t batch_n = planes_list.size();
+    vector<torch::Tensor> all_planes, all_cfs;
+    all_planes.reserve(batch_n * f);
+    all_cfs.reserve(batch_n * f);
+    for (int i = 0; i < f; ++i) {{
+        for (size_t b = 0; b < batch_n; ++b) {{
+            all_planes.push_back(
+                apply_d4_planes(planes_list[b], syms[i], pos0_list[b].first, pos0_list[b].second)
+            );
+            all_cfs.push_back(cf_list[b]);
+        }}
+    }}
+    torch::Tensor vals = module.forward_value(
+        torch::cat(all_planes, 0),
+        torch::cat(all_cfs, 0)
+    ).to(torch::kFloat32).reshape({{f, static_cast<int64_t>(batch_n)}});
+    return vals.mean(0).contiguous();
+}}
+
 pair<int, int> choose_action(
     Q4Ensemble& module,
     const State& st,
@@ -733,10 +770,12 @@ pair<int, int> choose_action(
     double cur_score = official_score_f64(st);
     vector<torch::Tensor> batch_planes;
     vector<torch::Tensor> batch_cf;
+    vector<pair<int, int>> batch_pos0;
     struct EvalMeta {{ int ai; double imm; double weight; }};
     vector<EvalMeta> eval_meta;
     batch_planes.reserve(top_actions.size() * unique_enemy_samples.size());
     batch_cf.reserve(top_actions.size() * unique_enemy_samples.size());
+    batch_pos0.reserve(top_actions.size() * unique_enemy_samples.size());
 
     vector<double> action_q_sum(top_actions.size(), 0.0);
     for (int ai = 0; ai < static_cast<int>(top_actions.size()); ++ai) {{
@@ -759,16 +798,16 @@ pair<int, int> choose_action(
                 auto [nplanes, _naf] = encode(ns, ncands, pfilters, SEARCH_CHILD_PF, false);
                 batch_planes.push_back(nplanes);
                 batch_cf.push_back(build_critic_features(ns, pfilters));
+                batch_pos0.push_back(ns.pos[0]);
                 eval_meta.push_back({{ai, imm, w}});
             }}
         }}
     }}
 
     if (!batch_planes.empty()) {{
-        torch::Tensor vals = module.forward_value(
-            torch::cat(batch_planes, 0),
-            torch::cat(batch_cf, 0)
-        ).to(torch::kFloat32).contiguous();
+        torch::Tensor vals = forward_value_tta(
+            module, batch_planes, batch_cf, batch_pos0, SEARCH_VALUE_TTA
+        );
         auto vacc = vals.accessor<float, 1>();
         for (int idx = 0; idx < static_cast<int>(eval_meta.size()); ++idx) {{
             int ai = eval_meta[idx].ai;
@@ -823,6 +862,7 @@ pair<int, int> choose_action(
         auto l1_acc = l1.accessor<float, 2>();
         vector<State> s2_states;
         vector<torch::Tensor> p2_planes, p2_cfs;
+        vector<pair<int, int>> p2_pos0;
         vector<double> q2_base(k2, 0.0);
         vector<int> eval2_j;
         for (int j = 0; j < k2; ++j) {{
@@ -854,14 +894,16 @@ pair<int, int> choose_action(
                 auto [pl2, _af2] = encode(ns2, c2, pfilters, SEARCH_CHILD_PF, false);
                 p2_planes.push_back(move(pl2));
                 p2_cfs.push_back(build_critic_features(ns2, pfilters));
+                p2_pos0.push_back(ns2.pos[0]);
                 eval2_j.push_back(j);
             }}
             s2_states.push_back(move(ns2));
         }}
         vector<double> q2_full = q2_base;
         if (!p2_planes.empty()) {{
-            torch::Tensor v2 = module.forward_value(torch::cat(p2_planes, 0), torch::cat(p2_cfs, 0))
-                .to(torch::kFloat32).contiguous();
+            torch::Tensor v2 = forward_value_tta(
+                module, p2_planes, p2_cfs, p2_pos0, SEARCH_VALUE_TTA
+            );
             auto v2_acc = v2.accessor<float, 1>();
             for (size_t idx = 0; idx < eval2_j.size(); ++idx) {{
                 int j = eval2_j[idx];
@@ -901,6 +943,7 @@ pair<int, int> choose_action(
                 .reshape({{2, N * N}}).contiguous();
             auto l2_acc = l2.accessor<float, 2>();
             vector<torch::Tensor> p3_planes, p3_cfs;
+            vector<pair<int, int>> p3_pos0;
             vector<double> q3_val(2, 0.0);
             vector<int> eval3_r;
             for (int r = 0; r < 2; ++r) {{
@@ -933,12 +976,14 @@ pair<int, int> choose_action(
                     auto [pl3, _af3] = encode(ns3, c3, pfilters, SEARCH_CHILD_PF, false);
                     p3_planes.push_back(move(pl3));
                     p3_cfs.push_back(build_critic_features(ns3, pfilters));
+                    p3_pos0.push_back(ns3.pos[0]);
                     eval3_r.push_back(r);
                 }}
             }}
             if (!p3_planes.empty()) {{
-                torch::Tensor v3 = module.forward_value(torch::cat(p3_planes, 0), torch::cat(p3_cfs, 0))
-                    .to(torch::kFloat32).contiguous();
+                torch::Tensor v3 = forward_value_tta(
+                    module, p3_planes, p3_cfs, p3_pos0, SEARCH_VALUE_TTA
+                );
                 auto v3_acc = v3.accessor<float, 1>();
                 for (size_t idx = 0; idx < eval3_r.size(); ++idx) {{
                     int r = eval3_r[idx];

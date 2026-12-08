@@ -177,8 +177,11 @@ def test_q4_search_render_uses_distinct_critic_channels(tmp_path: Path) -> None:
         policy_weight=0.05,
         skip_prob=0.9,
         time_limit_ms=1650,
+        value_tta=2,
     )
     assert "constexpr int MODEL_CHANNELS = 8;" in rendered
     assert "constexpr int MODEL_VALUE_CHANNELS = 16;" in rendered
+    assert "constexpr int SEARCH_VALUE_TTA = 2;" in rendered
     assert "v_cell_encoder1_weight = reader.take({v_channels * 4, TYPED_NUM_PLANES});" in rendered
     assert "v_groups, v_channels" in rendered
+    assert rendered.count("forward_value_tta(") >= 4
