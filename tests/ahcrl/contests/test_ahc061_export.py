@@ -238,26 +238,31 @@ def test_qat_fake_quantize_matches_exporter_cutoff_and_q8_names() -> None:
     finetune_qat_value = _load_script("finetune_qat_value.py", "ahc061_finetune_qat")
 
     torch.manual_seed(0)
-    # 1024 < 2048 -> FP16 in both exporter and QAT
+    # 1024 < 2048 -> BF16 round-trip then FP16 in both exporter and QAT
     small = torch.randn(32, 32)
     q_small = finetune_qat_value.fake_quantize_tensor(small, is_q8=False)
-    assert torch.equal(q_small, small.to(torch.float16).float())
+    assert torch.equal(q_small, small.to(torch.bfloat16).float().to(torch.float16).float())
 
     # 2048 and 4096 >= 2048 -> Q4 (not FP16) in both exporter and QAT
     for shape in ((32, 64), (64, 64)):
         w = torch.randn(*shape)
         q4 = finetune_qat_value.fake_quantize_tensor(w, is_q8=False)
-        fp16 = w.to(torch.float16).float()
+        fp16 = w.to(torch.bfloat16).float().to(torch.float16).float()
         assert not torch.allclose(q4, fp16, atol=1e-3)
-        packed = export_q4_search._pack_tensors_q4([w], names=["test"], q8_names=frozenset())
+        packed = export_q4_search._pack_tensors_q4(
+            [w.to(torch.bfloat16).float()], names=["test"], q8_names=frozenset()
+        )
         assert packed[0] == 0  # Q4 tag
 
-    # Exact Q4 boundary parity: codes computed with unrounded FP32 scale, multiplied by FP16 scale
+    # Exact Q4 boundary parity including BF16 checkpoint round-trip:
+    # 0.07144 rounds to 0.0712890625 in BF16 -> code 0 in both QAT and exporter
     boundary = torch.zeros(2048, dtype=torch.float32)
     boundary[0] = 1.0
-    boundary[1] = 0.07142
+    boundary[1] = 0.07144
     q4_boundary = finetune_qat_value.fake_quantize_tensor(boundary, is_q8=False)
-    packed_b = export_q4_search._pack_tensors_q4([boundary], names=["b"], q8_names=frozenset())
+    packed_b = export_q4_search._pack_tensors_q4(
+        [boundary.to(torch.bfloat16).float()], names=["b"], q8_names=frozenset()
+    )
     # Byte 0: tag(0), bytes 1..5: n(2048), bytes 5..1029: 1024 code bytes, bytes 1029..: fp16 scales
     lo0 = packed_b[5] & 0xF
     hi1 = (packed_b[5] >> 4) & 0xF

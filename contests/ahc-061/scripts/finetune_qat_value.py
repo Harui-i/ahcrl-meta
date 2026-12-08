@@ -34,8 +34,8 @@ def fake_quantize_tensor(
     *,
     is_q8: bool,
 ) -> torch.Tensor:
-    """Exact STE mirror of pack_q4_policy_value group-128 Q4/Q8/FP16 quantization."""
-    flat = w.reshape(-1)
+    """Exact STE mirror of load_export_model (BF16) + pack_q4_policy_value quantization."""
+    flat = w.to(torch.bfloat16).float().reshape(-1)
     n = flat.numel()
     if n < _FP16_MAX_ELEMENTS:
         q = flat.to(torch.float16).float()
@@ -69,7 +69,8 @@ def build_qat_params(
         if name in quant_names:
             params[name] = fake_quantize_tensor(p, is_q8=(name in q8_names))
         else:
-            params[name] = p
+            p_bf16 = p.to(torch.bfloat16).float()
+            params[name] = p + (p_bf16 - p).detach()
     for name, b in model.named_buffers():
         params[name] = b
     return params
