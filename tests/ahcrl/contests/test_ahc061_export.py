@@ -289,3 +289,24 @@ def test_qat_fake_quantize_matches_exporter_cutoff_and_q8_names() -> None:
     assert "policy.policy.key_mlp.0.weight" in q8
     assert "value.mlp.2.weight" in q8
     assert "policy.trunk.grid_attn.qkv.weight" in q8
+
+    # export_qat_state_dict casts learned parameters to BF16 while preserving normalizer buffers
+    model = PPOModel(channels=8, blocks=1, critic_channels=8, grid_attention=True)
+    model.observation_normalizer = RunningObservationNormalizer(NUM_PLANES, 1e-8)
+    model.observation_normalizer.count.fill_(123456)
+    model.observation_normalizer.mean.fill_(1.25)
+    orig_sd = {k: v.clone() for k, v in model.state_dict().items()}
+    exported_sd = finetune_qat_value.export_qat_state_dict(model, orig_sd)
+    assert (
+        exported_sd["observation_normalizer.count"].dtype
+        == orig_sd["observation_normalizer.count"].dtype
+    )
+    assert exported_sd["observation_normalizer.count"].item() == 123456
+    assert (
+        exported_sd["observation_normalizer.mean"].dtype
+        == orig_sd["observation_normalizer.mean"].dtype
+    )
+    assert torch.equal(
+        exported_sd["observation_normalizer.mean"], orig_sd["observation_normalizer.mean"]
+    )
+    assert exported_sd["policy.trunk.0.weight"].dtype == torch.bfloat16

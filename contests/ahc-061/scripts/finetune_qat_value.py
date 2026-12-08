@@ -322,6 +322,22 @@ def train_qat(
     return student.cpu()
 
 
+def export_qat_state_dict(
+    student: PPOModel,
+    orig_state_dict: dict[str, torch.Tensor],
+) -> dict[str, torch.Tensor]:
+    """Convert learned parameters to BF16 while preserving original buffer values and dtypes."""
+    param_names = {name for name, _ in student.named_parameters()}
+    return {
+        k: (
+            v.detach().cpu().to(torch.bfloat16)
+            if k in param_names
+            else (orig_state_dict[k] if k in orig_state_dict else v.detach().cpu())
+        )
+        for k, v in student.state_dict().items()
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("run_dir", type=Path)
@@ -391,7 +407,7 @@ def main() -> None:
             device=device,
         )
         out_ckpt = dict(raw_ckpt)
-        out_ckpt["model"] = {k: v.to(torch.bfloat16) for k, v in student.state_dict().items()}
+        out_ckpt["model"] = export_qat_state_dict(student, raw_ckpt["model"])
         out_path = args.output_dir / f"r3_qat_{variant}.pt"
         torch.save(out_ckpt, out_path)
         print(f"Saved {out_path}", flush=True)
