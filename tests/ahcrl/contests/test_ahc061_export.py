@@ -231,6 +231,7 @@ def test_pure_cpp_search_render_has_no_libtorch_and_supports_grid_attn(tmp_path:
     assert "g_search_stats.three_step_turns += 1;" in rendered
     assert "#define AHC_USE_AVX2 1" in rendered
     assert "#if AHC_USE_AVX2" in rendered
+    assert "if constexpr (SEARCH_DIRECT_FINAL) return cf;" in rendered
 
 
 def test_qat_fake_quantize_matches_exporter_cutoff_and_q8_names() -> None:

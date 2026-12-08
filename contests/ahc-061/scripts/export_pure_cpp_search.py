@@ -1665,9 +1665,10 @@ pair<vector<float>, vector<float>> encode(
 }}
 
 array<float, MAX_PLAYERS * 5> build_critic_features(const State& st, const vector<ParticleFilterSmc>& pfilters) {{
+    array<float, MAX_PLAYERS * 5> cf{{}};
+    if constexpr (SEARCH_DIRECT_FINAL) return cf;
     auto scores = player_scores(st);
     auto mapped = player_id_map(scores, st.m);
-    array<float, MAX_PLAYERS * 5> cf{{}};
     for (int p = 1; p < st.m; ++p) {{
         int mp = mapped[p];
         if (mp < 0 || mp >= MAX_PLAYERS) continue;
