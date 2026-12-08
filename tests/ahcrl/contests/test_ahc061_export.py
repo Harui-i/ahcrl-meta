@@ -310,3 +310,13 @@ def test_qat_fake_quantize_matches_exporter_cutoff_and_q8_names() -> None:
         exported_sd["observation_normalizer.mean"], orig_sd["observation_normalizer.mean"]
     )
     assert exported_sd["policy.trunk.0.weight"].dtype == torch.bfloat16
+
+    # direct_final_score checkpoints allow teacher distillation but reject MC-return variants
+    direct_ckpt = {"extras": {"greedy_value_mode": "direct_final_score"}}
+    finetune_qat_value.validate_variants_for_checkpoint(["teacher"], direct_ckpt)
+    try:
+        finetune_qat_value.validate_variants_for_checkpoint(["blend"], direct_ckpt)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for blend on direct_final_score checkpoint")

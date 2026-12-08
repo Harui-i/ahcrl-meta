@@ -338,6 +338,23 @@ def export_qat_state_dict(
     }
 
 
+def validate_variants_for_checkpoint(
+    variants: list[str],
+    raw_ckpt: dict[str, Any],
+) -> None:
+    """Reject MC-return value variants for direct-final-score checkpoints."""
+    extras = raw_ckpt.get("extras") or {}
+    if extras.get("greedy_value_mode") == "direct_final_score":
+        incompatible = [v for v in variants if v != "teacher"]
+        if incompatible:
+            raise ValueError(
+                "Variants "
+                + ", ".join(incompatible)
+                + " use discounted reward-normalized MC returns and are incompatible with "
+                "direct_final_score checkpoints; use --variants teacher."
+            )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("run_dir", type=Path)
@@ -366,6 +383,7 @@ def main() -> None:
         args.checkpoint if args.checkpoint is not None else args.run_dir / "checkpoint_latest.pt"
     )
     raw_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    validate_variants_for_checkpoint(args.variants, raw_ckpt)
     rs = (raw_ckpt.get("extras") or {}).get("reward_scaler")
     if isinstance(rs, dict) and rs.get("count", 0) > 0:
         reward_std = max(
