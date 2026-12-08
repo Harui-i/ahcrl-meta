@@ -185,3 +185,45 @@ def test_q4_search_render_uses_distinct_critic_channels(tmp_path: Path) -> None:
     assert "v_cell_encoder1_weight = reader.take({v_channels * 4, TYPED_NUM_PLANES});" in rendered
     assert "v_groups, v_channels" in rendered
     assert rendered.count("forward_value_tta(") >= 4
+
+
+def test_pure_cpp_search_render_has_no_libtorch_and_supports_grid_attn(tmp_path: Path) -> None:
+    pure_exporter = _load_script("export_pure_cpp_search.py", "ahc061_pure_exporter")
+    search_exporter = _load_script("export_q4_search.py", "ahc061_search_exporter")
+    model = PPOModel(channels=8, critic_channels=16, blocks=1, grid_attention=True).to(
+        dtype=torch.bfloat16
+    )
+    model.observation_normalizer = RunningObservationNormalizer(NUM_PLANES)
+    ckpt = tmp_path / "ckpt_pure.pt"
+    torch.save({"format_version": 1, "model": model.state_dict()}, ckpt)
+    config: dict[str, object] = {
+        "model_channels": 8,
+        "model_critic_channels": 16,
+        "model_blocks": 1,
+        "model_grid_attention": True,
+        "obs_norm": True,
+    }
+    packed, reward_std = search_exporter.pack_q4_policy_value(ckpt, config, q8_attn=True)
+    rendered = pure_exporter.render_pure_cpp_search(
+        "encoded",
+        checkpoint_name="ckpt_pure.pt",
+        packed_size=len(packed),
+        pf_particles=16,
+        channels=8,
+        critic_channels=16,
+        blocks=1,
+        grid_attention=True,
+        gamma=0.99,
+        reward_std=reward_std,
+        top_k=5,
+        num_samples=3,
+        policy_weight=0.15,
+        skip_prob=0.8,
+        time_limit_ms=1770,
+    )
+    assert "torch/torch.h" not in rendered
+    assert "ATen/Parallel.h" not in rendered
+    assert "constexpr int MODEL_CHANNELS = 8;" in rendered
+    assert "constexpr int MODEL_VALUE_CHANNELS = 16;" in rendered
+    assert "constexpr bool MODEL_GRID_ATTENTION = true;" in rendered
+    assert "constexpr int SEARCH_TIME_LIMIT_MS = 1770;" in rendered
