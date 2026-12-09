@@ -1,0 +1,61 @@
+[training]
+optimizer = "adamw"
+weight_decay = 0.0
+num_envs = 1024
+env_workers = 0
+total_steps = 200000000
+rollout_steps = 100
+seed_start = 10000
+seed_stride = 1
+seed_group_size = 4
+device = "cuda"
+compile = true
+artifact_dir = "contests/ahc-061/artifacts/exp_rope_20261208"
+checkpoint_interval_updates = 40
+
+[ppo]
+lr = 0.0003
+lr_warmup = true
+lr_warmup_fraction = 0.04
+lr_min_ratio = 0.05
+gamma = 0.99
+gae_lambda = 0.95
+clip = 0.2
+epochs = 1
+minibatch_size = 1024
+entropy_coef = 0.00005
+normalized_entropy = true
+entropy_target_start = 0.85
+entropy_target_end = 0.27
+entropy_target_schedule = "linear"
+entropy_auto_lr = 0.5
+value_coef = 0.5
+max_grad_norm = 0.5
+proximal_ewma = true
+proximal_ewma_com = 256.0
+reward_scale = true
+per_step_adv_norm = true
+adv_norm_floor = 0.02
+grpo_weight = 0.2
+obs_norm = true
+obs_norm_epsilon = 1e-8
+
+[model]
+channels = 64
+blocks = 4
+token_heads = 2
+
+[contest]
+pf_particles = 64
+
+[evaluation]
+enabled = true
+interval_updates = 20
+pf_particles = 64
+seed_num = 256
+
+[wandb]
+enabled = true
+project = "ahcrl-meta-ahc061"
+name = "ahc061-rope-tokens"
+tags = ["ahc061", "rope", "player-tokens"]

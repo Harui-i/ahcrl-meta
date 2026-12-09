@@ -4,13 +4,21 @@ from __future__ import annotations
 
 import math
 import time
+from collections import defaultdict
 from collections.abc import Mapping
 from typing import Any, Protocol, runtime_checkable
 
 import torch
 from torch import nn
 
-from ahcrl.nn.modula import ModulaParameterSpec, build_modula_parameter_specs
+from ahcrl.nn.modula import (
+    BoundedDiagonalGeometry,
+    BoundedRMSVectorGeometry,
+    ConvKernelGeometry,
+    MatrixGeometry,
+    ModulaParameterSpec,
+    build_modula_parameter_specs,
+)
 
 MODULA_OPTIMIZER_FORMAT_VERSION = 6
 _BOUNDED_BETA1 = 0.9
@@ -176,6 +184,10 @@ class HybridModularOptimizer:
         assert self._modular_graph_neg_lr is not None
         neg_lr = self._modular_graph_neg_lr
         decay = self._modular_graph_decay
+        groups: dict[
+            tuple[MatrixGeometry | ConvKernelGeometry, torch.Size, torch.dtype, torch.device],
+            list[ModulaParameterSpec],
+        ] = defaultdict(list)
         for spec in self.specs:
             if spec.role != "modular" or spec.geometry is None:
                 continue
@@ -184,6 +196,10 @@ class HybridModularOptimizer:
             buffer = self.momentum_buffers.get(spec.name)
             if gradient is None or buffer is None:
                 continue
+            if isinstance(spec.geometry, (MatrixGeometry, ConvKernelGeometry)):
+                key = (spec.geometry, parameter.shape, parameter.dtype, parameter.device)
+                groups[key].append(spec)
+                continue
             direction = self._modular_direction(gradient, buffer)
             dualized = spec.geometry.dualize(direction)
             if decay is not None:
@@ -191,6 +207,28 @@ class HybridModularOptimizer:
             parameter.addcmul_(dualized, neg_lr)
             if self.project_enabled:
                 parameter.copy_(spec.geometry.project(parameter))
+
+        for (geometry, _, _, _), specs in groups.items():
+            names = [spec.name for spec in specs]
+            parameters: list[torch.Tensor] = [self.parameters_by_name[name] for name in names]
+            gradients = [self._modular_graph_gradients[name] for name in names]
+            buffers = [self.momentum_buffers[name] for name in names]
+            if len(specs) == 1:
+                weight, gradient, momentum = parameters[0], gradients[0], buffers[0]
+            else:
+                weight = torch.stack(parameters)
+                gradient = torch.stack(gradients)
+                momentum = torch.stack(buffers)
+            direction = self._modular_direction(gradient, momentum)
+            dualized = geometry.dualize(direction)
+            if decay is not None:
+                weight.mul_(decay)
+            weight.addcmul_(dualized, neg_lr)
+            if self.project_enabled:
+                weight.copy_(geometry.project(weight))
+            if len(specs) > 1:
+                torch._foreach_copy_(parameters, weight.unbind())  # pyright: ignore[reportPrivateImportUsage]
+                torch._foreach_copy_(buffers, momentum.unbind())  # pyright: ignore[reportPrivateImportUsage]
 
     def _step_modular_cuda_graph(self) -> bool:
         active_specs = [
@@ -315,6 +353,61 @@ class HybridModularOptimizer:
             parameter = self.parameters_by_name[spec.name]
             parameter.copy_(spec.geometry.initialize(parameter))
 
+    def _step_bounded_batches(
+        self,
+        groups: dict[
+            tuple[
+                BoundedDiagonalGeometry | BoundedRMSVectorGeometry,
+                torch.Size,
+                torch.dtype,
+                torch.device,
+            ],
+            list[tuple[str, nn.Parameter, torch.Tensor]],
+        ],
+    ) -> tuple[float, float]:
+        dualize_seconds = 0.0
+        project_seconds = 0.0
+        for (geometry, _, _, _), entries in groups.items():
+            names, parameters, gradients = zip(*entries, strict=True)
+            firsts = [self.bounded_first_moments[name] for name in names]
+            seconds = [self.bounded_second_moments[name] for name in names]
+            steps = [self.bounded_steps[name] for name in names]
+            gradient = torch.stack(gradients).flatten(1)
+            first = torch.stack(firsts).flatten(1)
+            second = torch.stack(seconds).flatten(1)
+            first.lerp_(gradient, 1.0 - _BOUNDED_BETA1)
+            second.mul_(_BOUNDED_BETA2).addcmul_(gradient, gradient, value=1.0 - _BOUNDED_BETA2)
+            if all(step == steps[0] for step in steps):
+                first_hat = first / (1.0 - _BOUNDED_BETA1 ** steps[0])
+                second_hat = second / (1.0 - _BOUNDED_BETA2 ** steps[0])
+            else:
+                first_scale = first.new_tensor([1.0 - _BOUNDED_BETA1**step for step in steps])
+                second_scale = second.new_tensor([1.0 - _BOUNDED_BETA2**step for step in steps])
+                first_hat = first / first_scale[:, None]
+                second_hat = second / second_scale[:, None]
+            direction = first_hat / (second_hat.sqrt() + _BOUNDED_EPSILON)
+            started = time.perf_counter()
+            if isinstance(geometry, BoundedRMSVectorGeometry):
+                dualized = geometry.dualize(direction, dim=1)
+            else:
+                dualized = geometry.dualize(direction)
+            dualize_seconds += time.perf_counter() - started
+            weight = torch.stack(parameters).flatten(1).add_(dualized, alpha=-self.lr)
+            started = time.perf_counter()
+            if isinstance(geometry, BoundedRMSVectorGeometry):
+                projected = geometry.project(weight, dim=1)
+            else:
+                projected = geometry.project(weight)
+            project_seconds += time.perf_counter() - started
+            for destinations, batch in (
+                (firsts, first),
+                (seconds, second),
+                (parameters, projected),
+            ):
+                sources = batch.reshape(len(entries), *parameters[0].shape).unbind()
+                torch._foreach_copy_(destinations, sources)  # pyright: ignore[reportPrivateImportUsage]
+        return dualize_seconds, project_seconds
+
     @torch.no_grad()
     def step(self) -> None:
         if not self._gradients_validated:
@@ -388,6 +481,15 @@ class HybridModularOptimizer:
                 totals[metric] = totals.get(metric, 0.0) + value
             counts[geometry] = counts.get(geometry, 0) + 1
 
+        bounded_groups: dict[
+            tuple[
+                BoundedDiagonalGeometry | BoundedRMSVectorGeometry,
+                torch.Size,
+                torch.dtype,
+                torch.device,
+            ],
+            list[tuple[str, nn.Parameter, torch.Tensor]],
+        ] = defaultdict(list)
         for spec in self.specs:
             if spec.role != "bounded" or spec.geometry is None:
                 continue
@@ -402,10 +504,20 @@ class HybridModularOptimizer:
                 second = torch.zeros_like(parameter)
                 self.bounded_first_moments[spec.name] = first
                 self.bounded_second_moments[spec.name] = second
-            first.lerp_(gradient, 1.0 - _BOUNDED_BETA1)
-            second.mul_(_BOUNDED_BETA2).addcmul_(gradient, gradient, value=1.0 - _BOUNDED_BETA2)
             bounded_step = self.bounded_steps.get(spec.name, 0) + 1
             self.bounded_steps[spec.name] = bounded_step
+            if (
+                self._cuda_graph_enabled
+                and not collect_diagnostics
+                and parameter.ndim > 0
+                and isinstance(spec.geometry, (BoundedRMSVectorGeometry, BoundedDiagonalGeometry))
+            ):
+                key = (spec.geometry, parameter.shape, parameter.dtype, parameter.device)
+                bounded_groups[key].append((spec.name, parameter, gradient))
+                bounded_parameters.append((spec.name, parameter))
+                continue
+            first.lerp_(gradient, 1.0 - _BOUNDED_BETA1)
+            second.mul_(_BOUNDED_BETA2).addcmul_(gradient, gradient, value=1.0 - _BOUNDED_BETA2)
             first_hat = first / (1.0 - _BOUNDED_BETA1**bounded_step)
             second_hat = second / (1.0 - _BOUNDED_BETA2**bounded_step)
             direction = first_hat / (second_hat.sqrt() + _BOUNDED_EPSILON)
@@ -448,6 +560,11 @@ class HybridModularOptimizer:
                 metric = f"optimizer/{geometry}/{key}"
                 totals[metric] = totals.get(metric, 0.0) + value
             counts[geometry] = counts.get(geometry, 0) + 1
+
+        if bounded_groups:
+            batch_dualize, batch_project = self._step_bounded_batches(bounded_groups)
+            dualize_seconds += batch_dualize
+            project_seconds += batch_project
 
         bounded_finite = [torch.isfinite(parameter).all() for _, parameter in bounded_parameters]
         if bounded_finite and not bool(torch.stack(bounded_finite).all().item()):
