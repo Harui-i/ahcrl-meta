@@ -9,6 +9,7 @@ modula_project = false
 modula_target_kl = 0.03
 num_envs = 1024
 env_workers = 0
+# 200M steps
 total_steps = 200000000
 rollout_steps = 100
 seed_start = 10000
@@ -16,14 +17,15 @@ seed_stride = 1
 seed_group_size = 4
 device = "cuda"
 compile = true
-artifact_dir = "contests/ahc-061/artifacts/exp_rope_modula_r3_pf_g099"
+artifact_dir = "contests/ahc-061/artifacts/exp_rope_modula_r3_pf_g100"
 checkpoint_interval_updates = 40
 
 [ppo]
 lr = 0.00088296365
 lr_warmup = false
 lr_min_ratio = 0.05
-gamma = 0.99
+# gamma 1.00が真の目的関数なので。50M steps位までは0.99の方が強い
+gamma = 1.00
 gae_lambda = 0.95
 clip = 0.2
 epochs = 1
@@ -57,7 +59,7 @@ pf_particles = 16
 enabled = true
 interval_updates = 20
 pf_particles = 64
-seed_num = 256
+seed_num = 512
 
 [wandb]
 enabled = true
