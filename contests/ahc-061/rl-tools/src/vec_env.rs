@@ -18,6 +18,7 @@ pub struct EnvSlot {
     pub action_history: Vec<(usize, usize)>,
     pub compact_obs: bool,
     pub(crate) encoded: Option<EncodedSlot>,
+    search_enemy_moves: Option<Vec<(usize, usize)>>,
 }
 
 impl EnvSlot {
@@ -70,6 +71,7 @@ impl EnvSlot {
             action_history: vec![],
             compact_obs: false,
             encoded: None,
+            search_enemy_moves: None,
         }
     }
 
@@ -88,14 +90,18 @@ impl EnvSlot {
         }
 
         let mut moves = vec![action_xy];
-        for (i, candidates) in candidates.iter().enumerate().skip(1) {
-            moves.push(decide_ai_move_from_candidates(
-                &self.input,
-                &self.state,
-                i - 1,
-                self.turn,
-                candidates,
-            ));
+        if let Some(predicted) = self.search_enemy_moves.take() {
+            moves.extend(predicted);
+        } else {
+            for (i, candidates) in candidates.iter().enumerate().skip(1) {
+                moves.push(decide_ai_move_from_candidates(
+                    &self.input,
+                    &self.state,
+                    i - 1,
+                    self.turn,
+                    candidates,
+                ));
+            }
         }
         for (i, candidates) in candidates.iter().enumerate().skip(1) {
             self.pfilters[i - 1].update_with_candidates(
@@ -118,6 +124,58 @@ impl EnvSlot {
         self.prev_score = score;
         self.done = self.turn >= self.input.T;
         Ok(())
+    }
+
+    pub(crate) fn fork_for_pf_search(&self) -> Self {
+        let mut input = self.input.clone();
+        let search_enemy_moves = self.search_enemy_moves.clone().or_else(|| {
+            let predicted = self
+                .pfilters
+                .iter()
+                .enumerate()
+                .map(|(i, pf)| {
+                    let player = i + 1;
+                    let candidates = get_candidates(&self.input, &self.state, player);
+                    let dist = pf.predictive_distribution_for_candidates(
+                        &self.input,
+                        &self.state,
+                        player,
+                        &candidates,
+                    );
+                    candidates
+                        .into_iter()
+                        .max_by(|&(ax, ay), &(bx, by)| {
+                            dist[ax * self.input.N + ay].total_cmp(&dist[bx * self.input.N + by])
+                        })
+                        .unwrap_or(self.state.pos[player])
+                })
+                .collect();
+            // Scratch positions use PF estimates for all opponent parameters.
+            for (i, pf) in self.pfilters.iter().enumerate() {
+                let estimate = pf.posterior_mean();
+                input.wa[i] = estimate.wa;
+                input.wb[i] = estimate.wb;
+                input.wc[i] = estimate.wc;
+                input.wd[i] = estimate.wd;
+                input.eps[i] = estimate.eps;
+                input.r[i].fill(0.5);
+            }
+            Some(predicted)
+        });
+        Self {
+            input,
+            state: self.state.clone(),
+            pfilters: self.pfilters.clone(),
+            turn: self.turn,
+            done: self.done,
+            prev_score: self.prev_score,
+            score_sums: self.score_sums.clone(),
+            reward: self.reward,
+            action_history: Vec::new(),
+            compact_obs: self.compact_obs,
+            encoded: None,
+            search_enemy_moves,
+        }
     }
 
     pub(crate) fn refresh_encoded(&mut self) {
