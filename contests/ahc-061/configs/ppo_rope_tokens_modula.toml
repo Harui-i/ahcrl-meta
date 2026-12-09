@@ -53,7 +53,7 @@ blocks = 4
 token_heads = 2
 
 [contest]
-pf_particles = 16
+pf_particles = 64
 
 [evaluation]
 enabled = true
@@ -64,5 +64,5 @@ seed_num = 512
 [wandb]
 enabled = true
 project = "ahcrl-meta-ahc061"
-name = "ahc061-rope-tokens-modula-r3-pf-g099"
+name = "ahc061-rope-tokens-modula-r3-pf-g100"
 tags = ["ahc061", "rope", "player-tokens", "modula"]
