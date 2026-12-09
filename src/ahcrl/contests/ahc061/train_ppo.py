@@ -980,6 +980,8 @@ def update_model(
     proximal_ewma: ProximalPolicyEWMA | None = None,
     proximal_model: nn.Module | None = None,
     entropy_coef: float | None = None,
+    *,
+    policy_model: nn.Module | None = None,
 ) -> dict[str, float]:
     if (proximal_ewma is None) != (proximal_model is None):
         raise ValueError("proximal EWMA state and model must be provided together")
@@ -1044,6 +1046,7 @@ def update_model(
     trust_region_stopped = False
     modula_trust_region = isinstance(optimizer, HybridModularOptimizer)
     use_normalized_entropy = args.normalized_entropy or args.entropy_target_start is not None
+    permutation = None
     for _ in range(args.epochs):
         permutation = torch.randperm(batch_size, device=device)
         for start in range(0, batch_size, minibatch_size):
@@ -1193,6 +1196,29 @@ def update_model(
             count += 1
         if trust_region_stopped:
             break
+    post_update_entropy_stats: dict[str, float] = {}
+    if args.entropy_target_start is not None and permutation is not None:
+        # Reuse the shuffled rollout indices without consuming additional training RNG.
+        post_update_entropy = NormalizedEntropyAccumulator()
+        actor = raw_model if policy_model is None else policy_model
+        started = time.perf_counter()
+        with torch.inference_mode():
+            for index in permutation[: 4 * minibatch_size].split(minibatch_size):
+                if compact_rollout:
+                    assert obs_spatial is not None and obs_scalars is not None
+                    sample_obs = reconstruct_planes(
+                        obs_spatial[index], obs_scalars[index], static_coords=static_coords
+                    )
+                else:
+                    assert observations is not None
+                    sample_obs = observations[index]
+                sample_af = None if all_action_features is None else all_action_features[index]
+                sample_mask = masks[index]
+                logits = _model_policy_logits(actor, sample_obs, sample_af)
+                dist = Categorical(logits=logits.float().masked_fill(~sample_mask, -1e9))
+                post_update_entropy.add(dist.entropy(), sample_mask)
+            post_update_entropy_stats = post_update_entropy.stats()
+        forward_seconds += time.perf_counter() - started
     summary_scalars = (
         torch.cat(
             (
@@ -1235,6 +1261,7 @@ def update_model(
     result = (
         totals
         | norm_entropy_acc.stats()
+        | {f"post_update_{key}": value for key, value in post_update_entropy_stats.items()}
         | {
             "grad_norm": grad_norm,
             "forward_seconds": forward_seconds,
@@ -1542,13 +1569,15 @@ def main() -> None:
                 proximal_ewma,
                 proximal_model,
                 entropy_coef=current_entropy_coef,
+                policy_model=policy_model,
             )
             entropy_update = (
                 entropy_controller.update(
-                    stats["normalized_entropy"],
+                    stats["post_update_normalized_entropy"],
                     progress=global_step / max(args.total_steps, 1),
                 )
-                if entropy_controller is not None and stats["normalized_entropy_valid_count"] > 0.0
+                if entropy_controller is not None
+                and stats.get("post_update_normalized_entropy_valid_count", 0.0) > 0.0
                 else None
             )
             timing_totals["forward_seconds"] += (
@@ -1614,6 +1643,10 @@ def main() -> None:
             metrics |= entropy_metrics(
                 stats, entropy_coef=current_entropy_coef, entropy_update=entropy_update
             )
+            if stats.get("post_update_normalized_entropy_valid_count", 0.0) > 0.0:
+                metrics["train/post_update_normalized_entropy"] = stats[
+                    "post_update_normalized_entropy"
+                ]
             eval_suffix = ""
             if eval_envs is not None and (update % eval_interval == 0 or global_step >= stop_step):
                 eval_result = run_fixed_seed_evaluation(
