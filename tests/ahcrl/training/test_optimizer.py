@@ -4,7 +4,13 @@ import pytest
 import torch
 from torch import nn
 
-from ahcrl.nn.modula import BoundedDiagonalGeometry, BoundedRMSVectorGeometry, ModularLinear
+from ahcrl.nn.modula import (
+    BoundedDiagonalGeometry,
+    BoundedRMSVectorGeometry,
+    ModularConv2d,
+    ModularDepthwiseConv2d,
+    ModularLinear,
+)
 from ahcrl.training.checkpoint import (
     TrainingProgress,
     load_initial_model,
@@ -187,7 +193,14 @@ def test_weight_projection_is_optional_after_zero_update(project: bool) -> None:
 @pytest.mark.parametrize("project", [False, True])
 @pytest.mark.parametrize("warmup_steps", [0, 2])
 def test_cuda_graph_matches_eager_updates(nesterov: bool, project: bool, warmup_steps: int) -> None:
-    model = _model().cuda()
+    model = nn.Sequential(
+        *_model().children(),
+        ModularLinear(3, 4),
+        ModularConv2d(4, 4, 3),
+        ModularConv2d(4, 4, 3),
+        ModularDepthwiseConv2d(4, 3),
+        ModularDepthwiseConv2d(4, 3),
+    ).cuda()
     eager_master = FP32MasterWeights(model)
     graph_master = FP32MasterWeights(model)
     config = _config(project=project)
@@ -201,8 +214,8 @@ def test_cuda_graph_matches_eager_updates(nesterov: bool, project: bool, warmup_
     for step in range(8):
         # Fresh storage exercises replay with replaced gradient tensors. Also
         # change the active set to require recapture after a missing gradient.
-        for index, (eager_parameter, graph_parameter) in enumerate(
-            zip(eager_master.parameters, graph_master.parameters, strict=True)
+        for (name, eager_parameter), graph_parameter in zip(
+            eager_master.named_parameters(), graph_master.parameters, strict=True
         ):
             gradient = torch.arange(
                 eager_parameter.numel(), device="cuda", dtype=torch.float32
@@ -210,7 +223,9 @@ def test_cuda_graph_matches_eager_updates(nesterov: bool, project: bool, warmup_
             gradient = (gradient + step).sin()
             # The first modular weight starts receiving gradients only after
             # warmup, during a non-diagnostic step that requires graph capture.
-            missing = index == 0 and (step < warmup_steps or step == 4)
+            missing = (name == "0.weight" and (step < warmup_steps or step == 4)) or (
+                name == "0.bias" and step == 1
+            )
             eager_parameter.grad = None if missing else gradient.clone()
             graph_parameter.grad = None if missing else gradient.clone()
         eager.step()

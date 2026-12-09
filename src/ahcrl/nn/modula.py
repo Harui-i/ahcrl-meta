@@ -120,7 +120,7 @@ class MatrixGeometry:
 
     @staticmethod
     def _scale(matrix: torch.Tensor) -> float:
-        return math.sqrt(matrix.shape[0] / matrix.shape[1])
+        return math.sqrt(matrix.shape[-2] / matrix.shape[-1])
 
     def dualize(self, gradient: torch.Tensor) -> torch.Tensor:
         return _polar_newton_schulz(gradient) * self._scale(gradient)
@@ -199,13 +199,13 @@ class BoundedRMSVectorGeometry:
     def __post_init__(self) -> None:
         _validate_positive_finite(self.radius, name="radius")
 
-    def dualize(self, gradient: torch.Tensor) -> torch.Tensor:
-        rms = gradient.square().mean().sqrt()
+    def dualize(self, gradient: torch.Tensor, *, dim: int | None = None) -> torch.Tensor:
+        rms = gradient.square().mean(dim=dim, keepdim=True).sqrt()
         normalized = gradient / rms.clamp_min(torch.finfo(gradient.dtype).tiny)
         return torch.where(rms > 0, normalized, torch.zeros_like(gradient))
 
-    def project(self, weight: torch.Tensor) -> torch.Tensor:
-        rms = weight.square().mean().sqrt()
+    def project(self, weight: torch.Tensor, *, dim: int | None = None) -> torch.Tensor:
+        rms = weight.square().mean(dim=dim, keepdim=True).sqrt()
         scale = self.radius / rms.clamp_min(torch.finfo(weight.dtype).tiny)
         return weight * scale.clamp(max=1.0)
 
@@ -264,12 +264,14 @@ class ConvKernelGeometry:
     name: str = "conv"
 
     def _matrices(self, tensor: torch.Tensor) -> torch.Tensor:
-        if tensor.ndim != 4:
-            raise ValueError(f"convolution weight must be OIHW, got {tuple(tensor.shape)}")
+        if tensor.ndim < 4:
+            raise ValueError(f"convolution weight must contain OIHW, got {tuple(tensor.shape)}")
+        batch_shape = tensor.shape[:-4]
+        out_channels = tensor.shape[-4]
         if self.depthwise:
-            return tensor.reshape(tensor.shape[0], 1, -1)
-        out_per_group = tensor.shape[0] // self.groups
-        return tensor.reshape(self.groups, out_per_group, -1)
+            return tensor.reshape(*batch_shape, out_channels, 1, -1)
+        out_per_group = out_channels // self.groups
+        return tensor.reshape(*batch_shape, self.groups, out_per_group, -1)
 
     def _restore(self, matrices: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
         return matrices.reshape(reference.shape)
