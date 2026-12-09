@@ -42,6 +42,7 @@ def evaluate_checkpoint(
         model_kernel_size=int(config.get("model_kernel_size", 3)),
         model_global_context=bool(config.get("model_global_context", False)),
         model_grid_attention=bool(config.get("model_grid_attention", False)),
+        model_token_heads=int(config.get("model_token_heads", 0)),
         obs_norm=bool(config.get("obs_norm", True)),
         obs_norm_epsilon=float(config.get("obs_norm_epsilon", 1e-8)),
     )

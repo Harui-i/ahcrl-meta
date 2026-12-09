@@ -16,6 +16,7 @@ from ahcrl.contests.ahc061.encoder import (
     POSITION_PLANE_START,
     TYPED_NUM_PLANES,
 )
+from ahcrl.contests.ahc061.token_model import TokenPolicy, TokenValue
 from ahcrl.nn.modula import ModularLinear, ModularReadoutLinear
 from ahcrl.nn.observation import (
     CategoricalPlaneAdapter,
@@ -273,6 +274,7 @@ class PPOModel(nn.Module):
         kernel_size: int = 3,
         global_context: bool = False,
         grid_attention: bool = False,
+        token_heads: int = 0,
     ) -> None:
         super().__init__()
         self.observation_normalizer: RunningObservationNormalizer | None = None
@@ -281,6 +283,10 @@ class PPOModel(nn.Module):
         )
         # actor と critic は名前付きの独立した network として保持する。
         # このコンテナが共有するのは前処理状態と PPO 用の補助 API だけである。
+        if token_heads:
+            self.policy = TokenPolicy(channels, blocks, token_heads)
+            self.value = TokenValue(value_channels, blocks, token_heads)
+            return
         self.policy = PolicyNetwork(
             in_channels=in_channels,
             channels=channels,

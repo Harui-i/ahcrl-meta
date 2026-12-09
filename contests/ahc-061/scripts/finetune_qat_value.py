@@ -88,6 +88,7 @@ def collect_rollouts(
     direct_final_score: bool = False,
     noisy_fraction: float = 0.0,
     noisy_temp: float = 0.5,
+    use_teacher_critic_features: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Collect real states, FP32 teacher logits/values, PF critic features, and MC returns."""
     t0 = time.perf_counter()
@@ -168,7 +169,10 @@ def collect_rollouts(
                 ep_planes.append(torch.from_numpy(planes_np).to(torch.float16).clone())
                 ep_afs.append(torch.from_numpy(af_np).to(torch.float16).clone())
                 ep_masks.append(torch.from_numpy(mask_np).to(torch.bool).clone())
-                ep_pf_cfs.append(torch.from_numpy(pf_cf_np).to(torch.float32).clone())
+                critic_input = (
+                    oracle_cf_t.cpu() if use_teacher_critic_features else torch.from_numpy(pf_cf_np)
+                )
+                ep_pf_cfs.append(critic_input.to(torch.float32).clone())
                 ep_t_logits.append(logits.cpu().to(torch.float32))
                 ep_t_values.append(values.cpu().to(torch.float32))
 

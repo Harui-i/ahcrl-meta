@@ -119,6 +119,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "model_kernel_size": 3,
     "model_global_context": False,
     "model_grid_attention": False,
+    "model_token_heads": 0,
     "wandb_enabled": False,
     "wandb_project": "ahcrl-meta",
     "wandb_entity": None,
@@ -126,7 +127,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "wandb_mode": "online",
     "wandb_tags": [],
 }
-RUNTIME_KEYS = {"run_dir", "resume_dir", "init_checkpoint"}
+RUNTIME_KEYS = {"run_dir", "resume_dir", "init_checkpoint", "stop_after_steps"}
 RESUME_ALLOWED_OVERRIDE_KEYS = {
     "total_steps",
     "epochs",
@@ -312,6 +313,7 @@ def create_model(args: argparse.Namespace, device: torch.device) -> PPOModel:
         kernel_size=getattr(args, "model_kernel_size", 3),
         global_context=getattr(args, "model_global_context", False),
         grid_attention=getattr(args, "model_grid_attention", False),
+        token_heads=getattr(args, "model_token_heads", 0),
     ).to(device=device)
     if device.type == "cuda":
         model = model.to(dtype=MODEL_DTYPE)
@@ -1334,6 +1336,9 @@ def main() -> None:
             entropy_controller.load_state_dict(entropy_state)
         if args.total_steps <= global_step:
             raise ValueError("total_steps must exceed resumed global_step")
+    stop_step = args.total_steps if args.stop_after_steps is None else args.stop_after_steps
+    if stop_step <= global_step:
+        raise ValueError("stop_after_steps must exceed resumed global_step")
     if isinstance(optimizer, HybridModularOptimizer) and device.type == "cuda":
         optimizer.enable_cuda_graph()
     env_config = {
@@ -1491,7 +1496,7 @@ def main() -> None:
             update=update,
             wandb_run_id=None if wandb_run is None else wandb_run.id,
         )
-        while global_step < args.total_steps:
+        while global_step < stop_step:
             if env_pair is not None and obs_pair is not None:
                 rollout, obs_pair, rollout_timing = collect_rollout_double_buffered(
                     model,
@@ -1556,7 +1561,7 @@ def main() -> None:
             global_step += args.num_envs * args.rollout_steps
             update += 1
             checkpoint_path = None
-            if update % args.checkpoint_interval_updates == 0 or global_step >= args.total_steps:
+            if update % args.checkpoint_interval_updates == 0 or global_step >= stop_step:
                 checkpoint_path = save_training_checkpoint(
                     args.run_dir,
                     model=raw_model,
@@ -1610,9 +1615,7 @@ def main() -> None:
                 stats, entropy_coef=current_entropy_coef, entropy_update=entropy_update
             )
             eval_suffix = ""
-            if eval_envs is not None and (
-                update % eval_interval == 0 or global_step >= args.total_steps
-            ):
+            if eval_envs is not None and (update % eval_interval == 0 or global_step >= stop_step):
                 eval_result = run_fixed_seed_evaluation(
                     model,
                     raw_model,
@@ -1680,6 +1683,11 @@ def main() -> None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, default=None)
+    parser.add_argument(
+        "--stop-after-steps",
+        type=int,
+        help="Checkpoint and exit early without rescaling schedules.",
+    )
     parser.add_argument("--resume-dir", type=Path, default=argparse.SUPPRESS)
     parser.add_argument("--init-checkpoint", type=Path, default=argparse.SUPPRESS)
     for key, default in DEFAULT_CONFIG.items():
@@ -1741,6 +1749,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     cli = vars(parser.parse_args(argv))
     config_path = cli.pop("config", None)
+    stop_after_steps = cli.pop("stop_after_steps", None)
     resume_dir = cli.pop("resume_dir", None)
     init_checkpoint = cli.pop("init_checkpoint", None)
     if resume_dir is not None and init_checkpoint is not None:
@@ -1755,6 +1764,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     config["resume_dir"] = resume_dir
     config["init_checkpoint"] = init_checkpoint
+    config["stop_after_steps"] = stop_after_steps
+    if stop_after_steps is not None and not 0 < stop_after_steps <= config["total_steps"]:
+        raise ValueError("stop_after_steps must be positive and at most total_steps")
     if not isinstance(config["env_workers"], int) or config["env_workers"] < 0:
         raise ValueError("env_workers must be a non-negative integer")
     if config["model_channels"] % 4:

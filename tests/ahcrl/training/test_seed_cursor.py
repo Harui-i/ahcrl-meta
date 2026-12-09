@@ -151,7 +151,13 @@ def test_trainer_seed_paths_with_fake_env(contest: str) -> None:
     env_call = next(
         n
         for n in ast.walk(main)
-        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "RustVecEnv"
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id == "RustVecEnv"
+        and any(
+            keyword.arg == "seed_start" and "args.num_envs" in ast.unparse(keyword.value)
+            for keyword in n.keywords
+        )
     )
     initial_seed = next(k.value for k in env_call.keywords if k.arg == "seed_start")
     reset = next(
