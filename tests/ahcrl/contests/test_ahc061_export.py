@@ -185,3 +185,139 @@ def test_q4_search_render_uses_distinct_critic_channels(tmp_path: Path) -> None:
     assert "v_cell_encoder1_weight = reader.take({v_channels * 4, TYPED_NUM_PLANES});" in rendered
     assert "v_groups, v_channels" in rendered
     assert rendered.count("forward_value_tta(") >= 4
+
+
+def test_pure_cpp_search_render_has_no_libtorch_and_supports_grid_attn(tmp_path: Path) -> None:
+    pure_exporter = _load_script("export_pure_cpp_search.py", "ahc061_pure_exporter")
+    search_exporter = _load_script("export_q4_search.py", "ahc061_search_exporter")
+    model = PPOModel(channels=8, critic_channels=16, blocks=1, grid_attention=True).to(
+        dtype=torch.bfloat16
+    )
+    model.observation_normalizer = RunningObservationNormalizer(NUM_PLANES)
+    ckpt = tmp_path / "ckpt_pure.pt"
+    torch.save({"format_version": 1, "model": model.state_dict()}, ckpt)
+    config: dict[str, object] = {
+        "model_channels": 8,
+        "model_critic_channels": 16,
+        "model_blocks": 1,
+        "model_grid_attention": True,
+        "obs_norm": True,
+    }
+    packed, reward_std = search_exporter.pack_q4_policy_value(ckpt, config, q8_attn=True)
+    rendered = pure_exporter.render_pure_cpp_search(
+        "encoded",
+        checkpoint_name="ckpt_pure.pt",
+        packed_size=len(packed),
+        pf_particles=16,
+        channels=8,
+        critic_channels=16,
+        blocks=1,
+        grid_attention=True,
+        gamma=0.99,
+        reward_std=reward_std,
+        top_k=5,
+        num_samples=3,
+        policy_weight=0.15,
+        skip_prob=0.8,
+        time_limit_ms=1770,
+    )
+    assert "torch/torch.h" not in rendered
+    assert "ATen/Parallel.h" not in rendered
+    assert "constexpr int MODEL_CHANNELS = 8;" in rendered
+    assert "constexpr int MODEL_VALUE_CHANNELS = 16;" in rendered
+    assert "constexpr bool MODEL_GRID_ATTENTION = true;" in rendered
+    assert "constexpr int SEARCH_TIME_LIMIT_MS = 1770;" in rendered
+    assert "if (SEARCH_THREE_STEP_GAP > 0.0" in rendered
+    assert "g_search_stats.three_step_turns += 1;" in rendered
+    assert "#define AHC_USE_AVX2 1" in rendered
+    assert "#if AHC_USE_AVX2" in rendered
+    assert "if constexpr (SEARCH_DIRECT_FINAL) return cf;" in rendered
+
+
+def test_qat_fake_quantize_matches_exporter_cutoff_and_q8_names() -> None:
+    export_q4_search = _load_script("export_q4_search.py", "ahc061_q4_search_qat")
+    finetune_qat_value = _load_script("finetune_qat_value.py", "ahc061_finetune_qat")
+
+    torch.manual_seed(0)
+    # 1024 < 2048 -> BF16 round-trip then FP16 in both exporter and QAT
+    small = torch.randn(32, 32)
+    q_small = finetune_qat_value.fake_quantize_tensor(small, is_q8=False)
+    assert torch.equal(q_small, small.to(torch.bfloat16).float().to(torch.float16).float())
+
+    # 2048 and 4096 >= 2048 -> Q4 (not FP16) in both exporter and QAT
+    for shape in ((32, 64), (64, 64)):
+        w = torch.randn(*shape)
+        q4 = finetune_qat_value.fake_quantize_tensor(w, is_q8=False)
+        fp16 = w.to(torch.bfloat16).float().to(torch.float16).float()
+        assert not torch.allclose(q4, fp16, atol=1e-3)
+        packed = export_q4_search._pack_tensors_q4(
+            [w.to(torch.bfloat16).float()], names=["test"], q8_names=frozenset()
+        )
+        assert packed[0] == 0  # Q4 tag
+
+    # Exact Q4 boundary parity including BF16 checkpoint round-trip:
+    # 0.07144 rounds to 0.0712890625 in BF16 -> code 0 in both QAT and exporter
+    boundary = torch.zeros(2048, dtype=torch.float32)
+    boundary[0] = 1.0
+    boundary[1] = 0.07144
+    q4_boundary = finetune_qat_value.fake_quantize_tensor(boundary, is_q8=False)
+    packed_b = export_q4_search._pack_tensors_q4(
+        [boundary.to(torch.bfloat16).float()], names=["b"], q8_names=frozenset()
+    )
+    # Byte 0: tag(0), bytes 1..5: n(2048), bytes 5..1029: 1024 code bytes, bytes 1029..: fp16 scales
+    lo0 = packed_b[5] & 0xF
+    hi1 = (packed_b[5] >> 4) & 0xF
+    code0 = lo0 - 16 if lo0 >= 8 else lo0
+    code1 = hi1 - 16 if hi1 >= 8 else hi1
+    scale0 = float(
+        torch.frombuffer(bytearray(packed_b[5 + 1024 : 5 + 1026]), dtype=torch.float16)[0]
+    )
+    assert code0 == 7 and code1 == 0
+    assert q4_boundary[0].item() == code0 * scale0
+    assert q4_boundary[1].item() == code1 * scale0
+
+    # Shared q8 name resolution matches grid_attention exclusion and excludes value.mlp.0.weight
+    names = [
+        "policy.policy.query_mlp.0.weight",
+        "policy.policy.key_mlp.0.weight",
+        "value.mlp.0.weight",
+        "value.mlp.2.weight",
+        "policy.trunk.grid_attn.qkv.weight",
+    ]
+    q8 = export_q4_search.resolve_q8_names(names, q8_heads=True, q8_attn=True, grid_attention=True)
+    assert "policy.policy.query_mlp.0.weight" not in q8
+    assert "value.mlp.0.weight" not in q8
+    assert "policy.policy.key_mlp.0.weight" in q8
+    assert "value.mlp.2.weight" in q8
+    assert "policy.trunk.grid_attn.qkv.weight" in q8
+
+    # export_qat_state_dict casts learned parameters to BF16 while preserving normalizer buffers
+    model = PPOModel(channels=8, blocks=1, critic_channels=8, grid_attention=True)
+    model.observation_normalizer = RunningObservationNormalizer(NUM_PLANES, 1e-8)
+    model.observation_normalizer.count.fill_(123456)
+    model.observation_normalizer.mean.fill_(1.25)
+    orig_sd = {k: v.clone() for k, v in model.state_dict().items()}
+    exported_sd = finetune_qat_value.export_qat_state_dict(model, orig_sd)
+    assert (
+        exported_sd["observation_normalizer.count"].dtype
+        == orig_sd["observation_normalizer.count"].dtype
+    )
+    assert exported_sd["observation_normalizer.count"].item() == 123456
+    assert (
+        exported_sd["observation_normalizer.mean"].dtype
+        == orig_sd["observation_normalizer.mean"].dtype
+    )
+    assert torch.equal(
+        exported_sd["observation_normalizer.mean"], orig_sd["observation_normalizer.mean"]
+    )
+    assert exported_sd["policy.trunk.0.weight"].dtype == torch.bfloat16
+
+    # direct_final_score checkpoints allow teacher distillation but reject MC-return variants
+    direct_ckpt = {"extras": {"greedy_value_mode": "direct_final_score"}}
+    finetune_qat_value.validate_variants_for_checkpoint(["teacher"], direct_ckpt)
+    try:
+        finetune_qat_value.validate_variants_for_checkpoint(["blend"], direct_ckpt)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for blend on direct_final_score checkpoint")
