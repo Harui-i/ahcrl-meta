@@ -232,6 +232,12 @@ def main() -> None:
         scores = {label: np.array(values) for label, values in score_buffers.items()}
         for label, values in scores.items():
             run.summary[f"held_out/{label}/greedy_mean"] = float(values.mean())
+        extras = payload.get("extras")
+        preserved_extras = (
+            {"reward_scaler": extras["reward_scaler"]}
+            if isinstance(extras, dict) and "reward_scaler" in extras
+            else {}
+        )
         torch.save(
             {
                 **payload,
@@ -240,7 +246,7 @@ def main() -> None:
                     for name, tensor in models["qat"].state_dict().items()
                 },
                 "optimizer": {},
-                "extras": {},
+                "extras": preserved_extras,
             },
             args.output / "policy_qat_dequantized_bf16.pt",
         )
