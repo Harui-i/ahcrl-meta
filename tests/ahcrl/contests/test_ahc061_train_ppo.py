@@ -61,15 +61,25 @@ def test_parse_args_supports_proximal_ewma_and_rejects_invalid_com() -> None:
         parse_args(["--proximal-ewma-com", "0"])
 
 
-@pytest.mark.parametrize("config_name", ["ppo_smoke.toml", "ppo_train.toml", "ppo_modula.toml"])
-def test_tracked_ppo_configs_explicitly_enable_proximal_ewma(config_name: str) -> None:
+@pytest.mark.parametrize(
+    "config_name",
+    [
+        "ppo_smoke.toml",
+        "ppo_train.toml",
+        "ppo_modula.toml",
+        "ppo_modula_grpo.toml",
+        "ppo_rope_tokens.toml",
+        "ppo_rope_tokens_modula.toml",
+    ],
+)
+def test_tracked_ppo_configs_explicitly_disable_proximal_ewma(config_name: str) -> None:
     config_path = (
         Path(__file__).resolve().parents[3] / "contests" / "ahc-061" / "configs" / config_name
     )
 
     args = parse_args(["--config", str(config_path)])
 
-    assert args.proximal_ewma is True
+    assert args.proximal_ewma is False
     assert args.proximal_ewma_com == 256.0
 
 
@@ -162,13 +172,13 @@ def test_update_model_records_proximal_diagnostics_for_identical_policies() -> N
             "1",
             "--minibatch-size",
             "2",
-            "--lr",
-            "0",
+            "--entropy-target-start",
+            "0.85",
         ]
     )
     model = create_model(args, torch.device("cpu"))
     master_weights = FP32MasterWeights(model)
-    optimizer = torch.optim.AdamW(master_weights.parameters, lr=0.0)
+    optimizer = torch.optim.AdamW(master_weights.parameters, lr=0.01)
     proximal = ProximalPolicyEWMA(model, master_weights.parameters, center_of_mass=2.0)
     observations = torch.randn(1, 2, NUM_PLANES, 8, 8)
     critic_features = torch.zeros(1, 2, *CRITIC_FEATURE_SHAPE)
@@ -209,6 +219,12 @@ def test_update_model_records_proximal_diagnostics_for_identical_policies() -> N
     assert stats["proximal_behavior_ratio_mean"] == pytest.approx(1.0)
     assert stats["proximal_behavior_ratio_std"] == pytest.approx(0.0)
     assert stats["proximal_behavior_ratio_ess_fraction"] == pytest.approx(1.0)
+    with torch.inference_mode():
+        updated_logits = model.policy_logits(observations.flatten(0, 1), False)
+        updated_entropy = torch.distributions.Categorical(logits=updated_logits.float()).entropy()
+    expected = (updated_entropy / masks.sum(dim=-1).log().flatten()).mean().item()
+    assert stats["post_update_normalized_entropy_valid_count"] == 2
+    assert stats["post_update_normalized_entropy"] == pytest.approx(expected)
 
 
 def test_grpo_per_step_advantages_and_schedules() -> None:

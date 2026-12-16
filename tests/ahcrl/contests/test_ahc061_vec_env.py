@@ -124,3 +124,20 @@ def test_action_features_match_legal_mask_and_are_finite() -> None:
             np.testing.assert_allclose(type_sum[mask], 1.0, atol=1e-4)
             actions = np.argmax(env.obs["mask"], axis=1).astype(np.uint32)
             env.step(actions)
+
+
+def test_pf_search_forks_without_exposing_real_opponent_parameters() -> None:
+    with create_env() as env, create_env() as control:
+        planes = env.obs["planes"].copy()
+        oracle = env.obs["critic_oracle"].copy()
+        action = env.obs["mask"].argmax(axis=1).astype(np.uint32)
+        roots = env.begin_search()
+        _, children = env.search_expand(np.repeat(roots, 2), np.repeat(action, 2))
+        env.end_search()
+        np.testing.assert_array_equal(env.obs["planes"], planes)
+        np.testing.assert_array_equal(env.obs["critic_oracle"], oracle)
+        np.testing.assert_array_equal(children.obs["planes"][0], children.obs["planes"][1])
+        assert not np.array_equal(children.obs["critic_oracle"][:1], oracle)
+        np.testing.assert_array_equal(
+            env.step(action).obs["planes"], control.step(action).obs["planes"]
+        )

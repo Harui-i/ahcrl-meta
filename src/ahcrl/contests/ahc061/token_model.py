@@ -5,13 +5,13 @@ import torch.nn.functional as F
 from torch import nn
 
 from ahcrl.contests.ahc061.encoder import (
-    ACTION_FEATURE_DIM,
     BOARD_SIZE,
     CRITIC_FEATURE_SHAPE,
     MAX_PLAYERS,
     NUM_SPATIAL_PLANES,
     POSITION_PLANE_START,
 )
+from ahcrl.contests.ahc061.query_policy_head import QueryPolicyHead
 from ahcrl.nn.modula import (
     ModularConv2d,
     ModularDepthwiseConv2d,
@@ -128,17 +128,12 @@ class TokenPolicy(nn.Module):
     def __init__(self, width: int, blocks: int, heads: int) -> None:
         super().__init__()
         self.backbone = TokenBackbone(width, blocks, heads)
-        self.head = nn.Sequential(
-            ModularLinear(width + ACTION_FEATURE_DIM, width), nn.GELU(), ModularLinear(width, 1)
-        )
+        self.head = QueryPolicyHead(width)
 
     def forward(self, x: torch.Tensor, action_features: torch.Tensor | None = None) -> torch.Tensor:
         cells = self.backbone(x)[:, :CELL_COUNT]
-        if action_features is None:
-            actions = cells.new_zeros((cells.shape[0], CELL_COUNT, ACTION_FEATURE_DIM))
-        else:
-            actions = action_features.flatten(2).transpose(1, 2)
-        return self.head(torch.cat((cells, actions), dim=-1)).squeeze(-1)
+        grid = cells.transpose(1, 2).reshape(x.shape[0], -1, BOARD_SIZE, BOARD_SIZE)
+        return self.head(grid, x, action_features)
 
     @torch.no_grad()
     def trunk_feature_norm_stats(self, x: torch.Tensor) -> dict[str, float]:

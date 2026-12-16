@@ -984,6 +984,10 @@ impl EnvFactory for Ahc061Factory {
 }
 
 impl ContestEnv for EnvSlot {
+    fn fork_for_search(&self) -> Result<Self, String> {
+        Ok(self.fork_for_pf_search())
+    }
+
     fn validate_action(&self, action: u32) -> Result<(), String> {
         let action = action as usize;
         if self.done {
