@@ -61,15 +61,25 @@ def test_parse_args_supports_proximal_ewma_and_rejects_invalid_com() -> None:
         parse_args(["--proximal-ewma-com", "0"])
 
 
-@pytest.mark.parametrize("config_name", ["ppo_smoke.toml", "ppo_train.toml", "ppo_modula.toml"])
-def test_tracked_ppo_configs_explicitly_enable_proximal_ewma(config_name: str) -> None:
+@pytest.mark.parametrize(
+    "config_name",
+    [
+        "ppo_smoke.toml",
+        "ppo_train.toml",
+        "ppo_modula.toml",
+        "ppo_modula_grpo.toml",
+        "ppo_rope_tokens.toml",
+        "ppo_rope_tokens_modula.toml",
+    ],
+)
+def test_tracked_ppo_configs_explicitly_disable_proximal_ewma(config_name: str) -> None:
     config_path = (
         Path(__file__).resolve().parents[3] / "contests" / "ahc-061" / "configs" / config_name
     )
 
     args = parse_args(["--config", str(config_path)])
 
-    assert args.proximal_ewma is True
+    assert args.proximal_ewma is False
     assert args.proximal_ewma_com == 256.0
 
 
