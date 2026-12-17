@@ -38,21 +38,56 @@ def pack_tensor(name: str, tensor: torch.Tensor) -> bytes:
     return bytes(packed)
 
 
-def render(weights: bytes, gamma: float, reward_std: float, time_limit_ms: int) -> str:
+def render(
+    weights: bytes,
+    gamma: float,
+    reward_std: float,
+    time_limit_ms: int,
+    *,
+    pf_particles: int = 64,
+    top_k: int = 5,
+    policy_weight: float = 0.15,
+    skip_prob: float = 1.0,
+    policy_tta: int = 1,
+    value_tta: int = 1,
+    two_step_k: int = 0,
+    two_step_child_k: int = 3,
+    two_step_tie_gap: float = 0.25,
+    two_step_weight: float = 0.5,
+    two_step_child_pw: float = 0.0,
+    endgame_turns: int = 0,
+    endgame_beam: int = 12,
+    endgame_k: int = 5,
+    endgame_pw: float = 0.0,
+    endgame_step_pw: float = 0.0,
+    endgame_value_prune: bool = False,
+    two_step_max_m: int = 8,
+    late_three_step_turn: int = 100,
+    u1_fast_beam_turns: int = 0,
+    u1_fast_beam_max_m: int = 2,
+    u1_beam_width: int = 32,
+    u1_beam_k: int = 6,
+    u1_beam_pw: float = 0.0,
+) -> str:
     # Reuse the existing AVX2 kernels, game implementation, feature encoder and protocol.
     cpp = render_pure_cpp_search(
         base91_encode(weights),
         checkpoint_name="",
         packed_size=len(weights),
-        pf_particles=64,
+        pf_particles=pf_particles,
         channels=64,
         blocks=4,
         gamma=gamma,
         reward_std=reward_std,
-        top_k=5,
+        top_k=top_k,
         num_samples=1,
-        policy_weight=0.15,
-        skip_prob=1.0,
+        policy_weight=policy_weight,
+        skip_prob=skip_prob,
+        policy_tta=policy_tta,
+        value_tta=value_tta,
+        two_step_tie_gap=two_step_tie_gap,
+        two_step_k=two_step_k,
+        two_step_weight=two_step_weight,
         time_limit_ms=time_limit_ms,
     )
     cpp = cpp.replace("#include <vector>", "#include <vector>\n#include <unordered_map>")
@@ -66,11 +101,7 @@ def render(weights: bytes, gamma: float, reward_std: float, time_limit_ms: int) 
         "RESIDUAL_BRANCH_SCALE",
         "SEARCH_NUM_SAMPLES",
         "SEARCH_CHILD_PF",
-        "SEARCH_SKIP_PROB",
-        "SEARCH_TWO_STEP_",
         "SEARCH_THREE_STEP_",
-        "SEARCH_POLICY_TTA",
-        "SEARCH_VALUE_TTA",
         "SEARCH_POLICY_TEMP",
         "SEARCH_ADAPTIVE_",
         "SEARCH_LOG_STATS",
@@ -97,7 +128,25 @@ def render(weights: bytes, gamma: float, reward_std: float, time_limit_ms: int) 
         "struct SplitMix64",
         _compact_cpp((SCRIPTS / "rope_submit_model.inc").read_text()),
     )
-    replace("inline pair<int, int> d4_coord", "double official_score_f64")
+    eg_val_prune = "true" if endgame_value_prune else "false"
+    extra_constants = (
+        f"constexpr int SEARCH_TWO_STEP_CHILD_K = {two_step_child_k};\n"
+        f"constexpr double SEARCH_TWO_STEP_CHILD_PW = {two_step_child_pw};\n"
+        f"constexpr int SEARCH_TWO_STEP_MAX_M = {two_step_max_m};\n"
+        f"constexpr int SEARCH_LATE_THREE_STEP_TURN = {late_three_step_turn};\n"
+        f"constexpr int SEARCH_ENDGAME_TURNS = {endgame_turns};\n"
+        f"constexpr int SEARCH_ENDGAME_BEAM = {endgame_beam};\n"
+        f"constexpr int SEARCH_ENDGAME_K = {endgame_k};\n"
+        f"constexpr double SEARCH_ENDGAME_PW = {endgame_pw};\n"
+        f"constexpr double SEARCH_ENDGAME_STEP_PW = {endgame_step_pw};\n"
+        f"constexpr bool SEARCH_ENDGAME_VALUE_PRUNE = {eg_val_prune};\n"
+        f"constexpr int SEARCH_U1_FAST_BEAM_TURNS = {u1_fast_beam_turns};\n"
+        f"constexpr int SEARCH_U1_FAST_BEAM_MAX_M = {u1_fast_beam_max_m};\n"
+        f"constexpr int SEARCH_U1_BEAM_WIDTH = {u1_beam_width};\n"
+        f"constexpr int SEARCH_U1_BEAM_K = {u1_beam_k};\n"
+        f"constexpr double SEARCH_U1_BEAM_PW = {u1_beam_pw};\n"
+    )
+    replace("inline pair<int, int> d4_coord", "double official_score_f64", extra_constants)
     replace(
         "pair<int, int> choose_action",
         "int main()",
@@ -126,6 +175,30 @@ def main() -> None:
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--time-limit-ms", type=int, default=1600)
+    parser.add_argument("--pf-particles", type=int, default=64)
+    parser.add_argument("--top-k", type=int, default=5)
+    parser.add_argument("--policy-weight", type=float, default=0.15)
+    parser.add_argument("--skip-prob", type=float, default=1.0)
+    parser.add_argument("--policy-tta", type=int, default=1, choices=[1, 2, 4, 8])
+    parser.add_argument("--value-tta", type=int, default=1, choices=[1, 2, 4, 8])
+    parser.add_argument("--two-step-k", type=int, default=0)
+    parser.add_argument("--two-step-child-k", type=int, default=3)
+    parser.add_argument("--two-step-tie-gap", type=float, default=0.25)
+    parser.add_argument("--two-step-weight", type=float, default=0.5)
+    parser.add_argument("--two-step-child-pw", type=float, default=0.0)
+    parser.add_argument("--endgame-turns", type=int, default=0)
+    parser.add_argument("--endgame-beam", type=int, default=12)
+    parser.add_argument("--endgame-k", type=int, default=5)
+    parser.add_argument("--endgame-pw", type=float, default=0.0)
+    parser.add_argument("--endgame-step-pw", type=float, default=0.0)
+    parser.add_argument("--endgame-value-prune", action="store_true")
+    parser.add_argument("--two-step-max-m", type=int, default=8)
+    parser.add_argument("--late-three-step-turn", type=int, default=100)
+    parser.add_argument("--u1-fast-beam-turns", type=int, default=0)
+    parser.add_argument("--u1-fast-beam-max-m", type=int, default=2)
+    parser.add_argument("--u1-beam-width", type=int, default=32)
+    parser.add_argument("--u1-beam-k", type=int, default=6)
+    parser.add_argument("--u1-beam-pw", type=float, default=0.0)
     args = parser.parse_args()
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     config = argparse.Namespace(**checkpoint["config"])
@@ -149,7 +222,36 @@ def main() -> None:
         )
     )
 
-    source = render(weights, config.gamma, reward_std, args.time_limit_ms)
+    source = render(
+        weights,
+        config.gamma,
+        reward_std,
+        args.time_limit_ms,
+        pf_particles=args.pf_particles,
+        top_k=args.top_k,
+        policy_weight=args.policy_weight,
+        skip_prob=args.skip_prob,
+        policy_tta=args.policy_tta,
+        value_tta=args.value_tta,
+        two_step_k=args.two_step_k,
+        two_step_child_k=args.two_step_child_k,
+        two_step_tie_gap=args.two_step_tie_gap,
+        two_step_weight=args.two_step_weight,
+        two_step_child_pw=args.two_step_child_pw,
+        endgame_turns=args.endgame_turns,
+        endgame_beam=args.endgame_beam,
+        endgame_k=args.endgame_k,
+        endgame_pw=args.endgame_pw,
+        endgame_step_pw=args.endgame_step_pw,
+        endgame_value_prune=args.endgame_value_prune,
+        two_step_max_m=args.two_step_max_m,
+        late_three_step_turn=args.late_three_step_turn,
+        u1_fast_beam_turns=args.u1_fast_beam_turns,
+        u1_fast_beam_max_m=args.u1_fast_beam_max_m,
+        u1_beam_width=args.u1_beam_width,
+        u1_beam_k=args.u1_beam_k,
+        u1_beam_pw=args.u1_beam_pw,
+    )
     encoded = source.encode("ascii")
     if len(encoded) > SOURCE_LIMIT:
         parser.error(f"source is {len(encoded)} bytes, over the {SOURCE_LIMIT}-byte limit")
