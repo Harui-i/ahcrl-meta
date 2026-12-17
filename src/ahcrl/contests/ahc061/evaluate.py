@@ -10,6 +10,11 @@ import numpy as np
 import torch
 from torch.distributions import Categorical
 
+from ahcrl.contests.ahc061.encoder import (
+    CRITIC_FEATURE_SHAPE,
+    ORACLE_PARAMS_PER_PLAYER,
+    PLANE_ORACLE_PARAM_START,
+)
 from ahcrl.contests.ahc061.train_ppo import (
     EPISODE_STEPS,
     MODEL_DTYPE,
@@ -29,7 +34,11 @@ def evaluate_checkpoint(
     device_name: str = "cuda",
     pf_particles: int | None = None,
     rng_seed: int = 42,
-) -> dict[str, float | int | str]:
+    policy_params: str = "pf",
+    include_seed_scores: bool = False,
+) -> dict[str, object]:
+    if policy_params not in {"pf", "oracle"}:
+        raise ValueError("policy_params must be 'pf' or 'oracle'")
     device = torch.device(
         device_name if device_name != "cuda" or torch.cuda.is_available() else "cpu"
     )
@@ -72,6 +81,19 @@ def evaluate_checkpoint(
             planes = torch.from_numpy(obs["planes"]).to(
                 device=device, dtype=MODEL_DTYPE if device.type == "cuda" else torch.float32
             )
+            if policy_params == "oracle":
+                oracle = torch.from_numpy(obs["critic_oracle"]).to(
+                    device=device, dtype=planes.dtype
+                )
+                expected_shape = (num_seeds, *CRITIC_FEATURE_SHAPE)
+                if tuple(oracle.shape) != expected_shape:
+                    raise ValueError(
+                        f"critic_oracle has shape {tuple(oracle.shape)}, expected {expected_shape}"
+                    )
+                oracle_planes = oracle.reshape(num_seeds, -1)[..., None, None]
+                start = PLANE_ORACLE_PARAM_START
+                end = start + ORACLE_PARAMS_PER_PLAYER * CRITIC_FEATURE_SHAPE[0]
+                planes[:, start:end] = oracle_planes
             action_features = torch.from_numpy(obs["action_features"]).to(
                 device=device, dtype=MODEL_DTYPE if device.type == "cuda" else torch.float32
             )
@@ -89,17 +111,21 @@ def evaluate_checkpoint(
             obs = result.obs
             scores = result.score.copy()
 
-    return {
+    summary: dict[str, object] = {
         "checkpoint": str(checkpoint_path),
         "seed_start": seed_start,
         "num_seeds": num_seeds,
         "temperature": temperature,
+        "policy_params": policy_params,
         "score_mean": float(scores.mean()),
         "score_std": float(scores.std()),
         "score_min": int(scores.min()),
         "score_max": int(scores.max()),
         "total_score": int(scores.sum()),
     }
+    if include_seed_scores:
+        summary["seed_scores"] = scores.tolist()
+    return summary
 
 
 def main() -> None:
@@ -111,6 +137,13 @@ def main() -> None:
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--pf-particles", type=int, default=None)
     parser.add_argument("--rng-seed", type=int, default=42)
+    parser.add_argument(
+        "--policy-params",
+        choices=("pf", "oracle"),
+        default="pf",
+        help="enemy parameter planes passed to the policy: PF posterior means or true parameters",
+    )
+    parser.add_argument("--include-seed-scores", action="store_true")
     args = parser.parse_args()
     result = evaluate_checkpoint(
         args.checkpoint,
@@ -120,6 +153,8 @@ def main() -> None:
         device_name=args.device,
         pf_particles=args.pf_particles,
         rng_seed=args.rng_seed,
+        policy_params=args.policy_params,
+        include_seed_scores=args.include_seed_scores,
     )
     print(json.dumps(result))
 
