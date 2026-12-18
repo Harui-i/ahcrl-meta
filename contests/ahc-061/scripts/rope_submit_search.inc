@@ -115,7 +115,7 @@ pair<int, int> endgame_beam_search(
         double logit_sum;
         double score;
     };
-    const double reward_scale = 100000.0 * SEARCH_REWARD_STD;
+    const double reward_scale = 100000.0 * SEARCH_REWARD_STD_TABLE[(st.u - 1) * 7 + (st.m - 2)];
     vector<ParticleFilterSmc> child_filters;
     auto root_moves = predict_opponent_moves(st, pfilters, &child_filters);
     vector<BeamNode> beam;
@@ -253,7 +253,7 @@ pair<int, int> u1_fast_beam_search(
     };
     vector<Particle> mp(st.m);
     for (int p = 1; p < st.m; ++p) mp[p] = pfilters[p - 1].mean();
-    const double reward_scale = 100000.0 * SEARCH_REWARD_STD;
+    const double reward_scale = 100000.0 * SEARCH_REWARD_STD_TABLE[(st.u - 1) * 7 + (st.m - 2)];
     vector<pair<int, int>> root_moves(st.m);
     for (int p = 1; p < st.m; ++p) root_moves[p] = fast_opp_move(st, p, mp[p]);
 
@@ -354,7 +354,7 @@ pair<int, int> choose_action(
     auto moves = predict_opponent_moves(st, pfilters, &child_filters);
 
     ++g_stats.one_ply;
-    const double reward_scale = 100000.0 * SEARCH_REWARD_STD;
+    const double reward_scale = 100000.0 * SEARCH_REWARD_STD_TABLE[(st.u - 1) * 7 + (st.m - 2)];
     const bool use_two_step = (SEARCH_TWO_STEP_K >= 2 && st.m <= SEARCH_TWO_STEP_MAX_M);
     vector<double> scores(count);
     vector<State> children;

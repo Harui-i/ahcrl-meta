@@ -44,6 +44,7 @@ def render(
     reward_std: float,
     time_limit_ms: int,
     *,
+    reward_std_table: list[float] | None = None,
     pf_particles: int = 64,
     top_k: int = 5,
     policy_weight: float = 0.15,
@@ -129,7 +130,10 @@ def render(
         _compact_cpp((SCRIPTS / "rope_submit_model.inc").read_text()),
     )
     eg_val_prune = "true" if endgame_value_prune else "false"
+    std_table = [reward_std] * 35 if reward_std_table is None else reward_std_table
+    std_table_literal = ", ".join(f"{v:.8g}" for v in std_table)
     extra_constants = (
+        f"constexpr double SEARCH_REWARD_STD_TABLE[35] = {{{std_table_literal}}};\n"
         f"constexpr int SEARCH_TWO_STEP_CHILD_K = {two_step_child_k};\n"
         f"constexpr double SEARCH_TWO_STEP_CHILD_PW = {two_step_child_pw};\n"
         f"constexpr int SEARCH_TWO_STEP_MAX_M = {two_step_max_m};\n"
@@ -211,7 +215,25 @@ def main() -> None:
     if normalizer is None:
         parser.error("expected trained observation normalization")
     stats = checkpoint["extras"]["reward_scaler"]
-    reward_std = max(math.sqrt(stats["m2"] / stats["count"]), stats["epsilon"])
+    if stats.get("per_mu"):
+        counts = stats["count"]
+        m2s = stats["m2"]
+        if len(counts) != 35 or len(m2s) != 35:
+            parser.error(f"expected 35 per-MU reward_scaler buckets, got {len(counts)}")
+        observed = [
+            max(math.sqrt(m2 / cnt), stats["epsilon"])
+            for cnt, m2 in zip(counts, m2s, strict=True)
+            if cnt > 0
+        ]
+        fallback = sum(observed) / len(observed) if observed else max(stats["epsilon"], 1.0)
+        reward_std_table = [
+            max(math.sqrt(m2 / cnt), stats["epsilon"]) if cnt > 0 else fallback
+            for cnt, m2 in zip(counts, m2s, strict=True)
+        ]
+        reward_std = fallback
+    else:
+        reward_std = max(math.sqrt(stats["m2"] / stats["count"]), stats["epsilon"])
+        reward_std_table = [reward_std] * 35
     mean, invstd = normalizer.effective_affine()
     weights = b"".join(
         pack_tensor(name, tensor)
@@ -227,6 +249,7 @@ def main() -> None:
         config.gamma,
         reward_std,
         args.time_limit_ms,
+        reward_std_table=reward_std_table,
         pf_particles=args.pf_particles,
         top_k=args.top_k,
         policy_weight=args.policy_weight,
