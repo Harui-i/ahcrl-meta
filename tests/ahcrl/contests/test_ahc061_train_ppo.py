@@ -7,6 +7,7 @@ from ahcrl.contests.ahc061.encoder import CRITIC_FEATURE_SHAPE, NUM_PLANES
 from ahcrl.contests.ahc061.train_ppo import (
     RUNTIME_KEYS,
     FP32MasterWeights,
+    PerMURewardScaler,
     ProximalPolicyEWMA,
     RunningRewardScaler,
     _compute_advantages,
@@ -85,6 +86,7 @@ def test_tracked_ppo_configs_explicitly_disable_proximal_ewma(config_name: str) 
 
     assert args.proximal_ewma is False
     assert args.proximal_ewma_com == 256.0
+    assert args.per_mu_reward_scale is True
 
 
 def test_proximal_policy_ewma_uses_bias_corrected_fp32_weights_and_round_trips() -> None:
@@ -642,3 +644,26 @@ def test_resume_lr_linear_warmup_interpolates_from_previous_lr_to_schedule(tmp_p
         assert _learning_rate(resumed, step) == pytest.approx(_learning_rate(fresh_1p5g, step))
     with pytest.raises(ValueError, match="lr_resume_warmup_steps"):
         parse_args(["--lr-resume-warmup-steps", "-1"])
+
+
+def test_per_mu_reward_scaler_scales_buckets_independently_and_round_trips() -> None:
+    assert parse_args([]).per_mu_reward_scale is True
+    assert parse_args(["--no-per-mu-reward-scale"]).per_mu_reward_scale is False
+
+    scaler = PerMURewardScaler()
+    rewards = torch.tensor([[10.0, -10.0, 1.0, -1.0], [10.0, -10.0, 1.0, -1.0]])
+    buckets = torch.tensor([[0, 0, 34, 34], [0, 0, 34, 34]])
+    scaled = scaler.scale(rewards, buckets)
+    assert torch.allclose(scaled[:, :2], torch.tensor([[1.0, -1.0], [1.0, -1.0]]), atol=1e-5)
+    assert torch.allclose(scaled[:, 2:], torch.tensor([[1.0, -1.0], [1.0, -1.0]]), atol=1e-5)
+
+    restored = PerMURewardScaler()
+    restored.load_state_dict(scaler.state_dict())
+    assert restored.count[0] == 4
+    assert restored.count[34] == 4
+    assert restored.count[1] == 0
+
+    with pytest.raises(ValueError, match="scalar reward_scaler"):
+        restored.load_state_dict(RunningRewardScaler().state_dict())
+    with pytest.raises(ValueError, match="per-MU reward_scaler"):
+        RunningRewardScaler().load_state_dict(scaler.state_dict())

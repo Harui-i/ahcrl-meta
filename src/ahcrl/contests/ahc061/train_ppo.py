@@ -52,7 +52,11 @@ from ahcrl.training.ppo import policy_surrogate, tensor_range
 
 from .encoder import (
     CATEGORICAL_EXCLUDED_CHANNELS,
+    MAX_LEVEL,
+    MAX_PLAYERS,
     NUM_PLANES,
+    PLANE_M,
+    PLANE_U,
     reconstruct_planes,
     split_planes,
 )
@@ -115,6 +119,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "proximal_ewma": True,
     "proximal_ewma_com": 256.0,
     "reward_scale": True,
+    "per_mu_reward_scale": True,
     "per_step_adv_norm": False,
     "adv_norm_floor": 0.02,
     "obs_norm": True,
@@ -216,10 +221,86 @@ class RunningRewardScaler:
         return {"epsilon": self.epsilon, "count": self.count, "mean": self.mean, "m2": self.m2}
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
+        if state.get("per_mu"):
+            raise ValueError("cannot load per-MU reward_scaler state into RunningRewardScaler")
         self.epsilon = float(state["epsilon"])
         self.count = int(state["count"])
         self.mean = float(state["mean"])
         self.m2 = float(state["m2"])
+
+
+class PerMURewardScaler:
+    """Maintain independent running reward std scalers per (U, M) bucket."""
+
+    NUM_U = MAX_LEVEL
+    NUM_M = MAX_PLAYERS - 1
+    NUM_BUCKETS = NUM_U * NUM_M
+
+    def __init__(self, epsilon: float = 1e-8) -> None:
+        self.epsilon = epsilon
+        self.count = [0] * self.NUM_BUCKETS
+        self.mean = [0.0] * self.NUM_BUCKETS
+        self.m2 = [0.0] * self.NUM_BUCKETS
+
+    def scale(self, rewards: torch.Tensor, bucket_ids: torch.Tensor) -> torch.Tensor:
+        flat_r = rewards.detach().float().flatten()
+        flat_b = bucket_ids.detach().long().flatten()
+        stds = torch.empty(self.NUM_BUCKETS, dtype=torch.float32)
+        for bucket in range(self.NUM_BUCKETS):
+            mask = flat_b == bucket
+            if bool(mask.any()):
+                values = flat_r[mask]
+                batch_count = int(values.numel())
+                batch_mean = float(values.mean())
+                batch_m2 = float((values - batch_mean).square().sum())
+                if self.count[bucket] == 0:
+                    self.count[bucket] = batch_count
+                    self.mean[bucket] = batch_mean
+                    self.m2[bucket] = batch_m2
+                else:
+                    total = self.count[bucket] + batch_count
+                    delta = batch_mean - self.mean[bucket]
+                    self.mean[bucket] += delta * batch_count / total
+                    self.m2[bucket] += (
+                        batch_m2 + delta * delta * self.count[bucket] * batch_count / total
+                    )
+                    self.count[bucket] = total
+            stds[bucket] = max((self.m2[bucket] / max(self.count[bucket], 1)) ** 0.5, self.epsilon)
+        return rewards / stds[bucket_ids.long()].to(device=rewards.device, dtype=rewards.dtype)
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "per_mu": True,
+            "epsilon": self.epsilon,
+            "count": list(self.count),
+            "mean": list(self.mean),
+            "m2": list(self.m2),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if not state.get("per_mu"):
+            raise ValueError("cannot load scalar reward_scaler state into PerMURewardScaler")
+        count = [int(v) for v in state["count"]]
+        mean = [float(v) for v in state["mean"]]
+        m2 = [float(v) for v in state["m2"]]
+        if not (len(count) == len(mean) == len(m2) == self.NUM_BUCKETS):
+            raise ValueError(f"per-MU reward_scaler state must have {self.NUM_BUCKETS} buckets")
+        self.epsilon = float(state["epsilon"])
+        self.count = count
+        self.mean = mean
+        self.m2 = m2
+
+
+def _extract_mu_bucket(obs: dict[str, np.ndarray]) -> torch.Tensor:
+    if "scalars" in obs:
+        m_norm = torch.from_numpy(obs["scalars"][:, 1]).float()
+        u_norm = torch.from_numpy(obs["scalars"][:, 2]).float()
+    else:
+        m_norm = torch.from_numpy(obs["planes"][:, PLANE_M, 0, 0]).float()
+        u_norm = torch.from_numpy(obs["planes"][:, PLANE_U, 0, 0]).float()
+    m_idx = (m_norm * MAX_PLAYERS).round().long().clamp(2, MAX_PLAYERS) - 2
+    u_idx = (u_norm * MAX_LEVEL).round().long().clamp(1, MAX_LEVEL) - 1
+    return u_idx * (MAX_PLAYERS - 1) + m_idx
 
 
 class ProximalPolicyEWMA:
@@ -503,6 +584,8 @@ def _make_rollout_buffer(
         "scores": RolloutFieldSpec((), torch.int64, torch.device("cpu")),
         "masks": RolloutFieldSpec(tuple(obs["mask"].shape[1:]), torch.bool, model_device),
     }
+    if getattr(args, "per_mu_reward_scale", False):
+        fields["mu_bucket"] = RolloutFieldSpec((), torch.int64, torch.device("cpu"))
     return RolloutBuffer(args.rollout_steps, args.num_envs, fields)
 
 
@@ -514,7 +597,7 @@ def _finalize_rollout(
     critic: nn.Module,
     args: argparse.Namespace,
     device: torch.device,
-    reward_scaler: RunningRewardScaler | None,
+    reward_scaler: RunningRewardScaler | PerMURewardScaler | None,
     forward_seconds: float,
     env_step_seconds: float,
 ) -> tuple[dict[str, torch.Tensor], dict[str, float]]:
@@ -546,7 +629,12 @@ def _finalize_rollout(
         )
     critic_forward_seconds += elapsed
     raw_rewards = stored["rewards"]
-    scaled_rewards = reward_scaler.scale(raw_rewards) if reward_scaler is not None else raw_rewards
+    if isinstance(reward_scaler, PerMURewardScaler):
+        scaled_rewards = reward_scaler.scale(raw_rewards, stored["mu_bucket"])
+    elif reward_scaler is not None:
+        scaled_rewards = reward_scaler.scale(raw_rewards)
+    else:
+        scaled_rewards = raw_rewards
     stacked_dones = stored["dones"]
     stacked_values = stored["values"]
     advantages = torch.zeros_like(scaled_rewards)
@@ -584,7 +672,7 @@ def collect_rollout(
     seed_cursor: TrainingSeedCursor,
     args: argparse.Namespace,
     device: torch.device,
-    reward_scaler: RunningRewardScaler | None,
+    reward_scaler: RunningRewardScaler | PerMURewardScaler | None,
     rollout_buffer: RolloutBuffer | None = None,
     *,
     policy_model: nn.Module | None = None,
@@ -605,14 +693,15 @@ def collect_rollout(
     all_logits_finite = torch.tensor(True, device=device)
     last_static_coords: torch.Tensor | None = None
     for step in range(args.rollout_steps):
+        mu_bucket = _extract_mu_bucket(obs) if getattr(args, "per_mu_reward_scale", False) else None
         encoded = _obs_to_planes(obs, device)
+        oracle = _to_model_tensor(obs["critic_oracle"], device)
         teacher_obs = encoded
         if normalizer is not None:
             encoded = normalizer.update_and_normalize(encoded)
         action_features = (
             _to_model_tensor(obs["action_features"], device) if has_action_features else None
         )
-        oracle = _to_model_tensor(obs["critic_oracle"], device)
         mask = torch.from_numpy(obs["mask"]).to(device=device)
         if device.type == "cpu":
             mask = mask.clone()
@@ -657,6 +746,8 @@ def collect_rollout(
             obs_fields["teacher_logits"] = torch.zeros_like(mask, dtype=torch.float32)
             if args.distill_value_coef > 0:
                 obs_fields["teacher_values"] = torch.zeros(mask.shape[0], device=device)
+        if mu_bucket is not None:
+            obs_fields["mu_bucket"] = mu_bucket
         rollout_buffer.store(
             step,
             **obs_fields,
@@ -678,9 +769,9 @@ def collect_rollout(
         raise FloatingPointError("non-finite actor output during rollout")
 
     next_encoded = _obs_to_planes(obs, device)
+    next_oracle = _to_model_tensor(obs["critic_oracle"], device)
     if normalizer is not None:
         next_encoded = normalizer.normalize(next_encoded)
-    next_oracle = _to_model_tensor(obs["critic_oracle"], device)
     rollout, timing = _finalize_rollout(
         rollout_buffer.as_dict(),
         last_static_coords,
@@ -703,7 +794,7 @@ def collect_rollout_double_buffered(
     seed_cursor: TrainingSeedCursor,
     args: argparse.Namespace,
     device: torch.device,
-    reward_scaler: RunningRewardScaler | None,
+    reward_scaler: RunningRewardScaler | PerMURewardScaler | None,
     rollout_buffer: RolloutBuffer,
     *,
     policy_model: nn.Module | None = None,
@@ -731,14 +822,17 @@ def collect_rollout_double_buffered(
     last_static_coords: torch.Tensor | None = None
     for step in range(args.rollout_steps):
         # Half A: encode + policy forward -> launch env_a.step_async immediately
+        mu_bucket_a = (
+            _extract_mu_bucket(obs_a) if getattr(args, "per_mu_reward_scale", False) else None
+        )
         encoded_a = _obs_to_planes(obs_a, device)
+        oracle_a = _to_model_tensor(obs_a["critic_oracle"], device)
         teacher_obs_a = encoded_a
         if normalizer is not None:
             encoded_a = normalizer.update_and_normalize(encoded_a)
         action_features_a = (
             _to_model_tensor(obs_a["action_features"], device) if has_action_features else None
         )
-        oracle_a = _to_model_tensor(obs_a["critic_oracle"], device)
         mask_a = torch.from_numpy(obs_a["mask"]).to(device=device)
         if device.type == "cpu":
             mask_a = mask_a.clone()
@@ -767,14 +861,17 @@ def collect_rollout_double_buffered(
         env_a.step_async(action_a_cpu)
 
         # Half B: runs on GPU while Rust process A steps in parallel
+        mu_bucket_b = (
+            _extract_mu_bucket(obs_b) if getattr(args, "per_mu_reward_scale", False) else None
+        )
         encoded_b = _obs_to_planes(obs_b, device)
+        oracle_b = _to_model_tensor(obs_b["critic_oracle"], device)
         teacher_obs_b = encoded_b
         if normalizer is not None:
             encoded_b = normalizer.update_and_normalize(encoded_b)
         action_features_b = (
             _to_model_tensor(obs_b["action_features"], device) if has_action_features else None
         )
-        oracle_b = _to_model_tensor(obs_b["critic_oracle"], device)
         mask_b = torch.from_numpy(obs_b["mask"]).to(device=device)
         if device.type == "cpu":
             mask_b = mask_b.clone()
@@ -842,6 +939,8 @@ def collect_rollout_double_buffered(
             )
             if args.distill_value_coef > 0:
                 obs_fields["teacher_values"] = torch.zeros(args.num_envs, device=device)
+        if mu_bucket_a is not None and mu_bucket_b is not None:
+            obs_fields["mu_bucket"] = torch.cat((mu_bucket_a, mu_bucket_b), dim=0)
         rollout_buffer.store(
             step,
             **obs_fields,
@@ -862,8 +961,6 @@ def collect_rollout_double_buffered(
         raise FloatingPointError("non-finite actor output during rollout")
 
     next_encoded = torch.cat((_obs_to_planes(obs_a, device), _obs_to_planes(obs_b, device)), dim=0)
-    if normalizer is not None:
-        next_encoded = normalizer.normalize(next_encoded)
     next_oracle = torch.cat(
         (
             _to_model_tensor(obs_a["critic_oracle"], device),
@@ -871,6 +968,8 @@ def collect_rollout_double_buffered(
         ),
         dim=0,
     )
+    if normalizer is not None:
+        next_encoded = normalizer.normalize(next_encoded)
     rollout, timing = _finalize_rollout(
         rollout_buffer.as_dict(),
         last_static_coords,
@@ -1518,6 +1617,8 @@ def main() -> None:
         if args.distill_value_coef > 0 and args.reward_scale:
             if not isinstance(teacher_scaler_state, dict):
                 raise ValueError("teacher checkpoint has no reward scaler")
+            if teacher_scaler_state.get("per_mu") or args.per_mu_reward_scale:
+                raise ValueError("value distillation does not support per-MU reward scaling")
             teacher_reward_std = max(
                 math.sqrt(teacher_scaler_state["m2"] / max(teacher_scaler_state["count"], 1)),
                 teacher_scaler_state["epsilon"],
@@ -1540,9 +1641,19 @@ def main() -> None:
         if args.proximal_ewma
         else None
     )
-    scaler = RunningRewardScaler() if args.reward_scale else None
-    if scaler is not None and teacher_scaler_state is not None:
-        scaler.load_state_dict(teacher_scaler_state)
+    scaler: RunningRewardScaler | PerMURewardScaler | None
+    if not args.reward_scale:
+        scaler = None
+    elif args.per_mu_reward_scale:
+        scaler = PerMURewardScaler()
+    else:
+        scaler = RunningRewardScaler()
+    if isinstance(scaler, RunningRewardScaler) and teacher_scaler_state is not None:
+        if not teacher_scaler_state.get("per_mu"):
+            scaler.load_state_dict(teacher_scaler_state)
+    elif isinstance(scaler, PerMURewardScaler) and teacher_scaler_state is not None:
+        if teacher_scaler_state.get("per_mu"):
+            scaler.load_state_dict(teacher_scaler_state)
     entropy_controller = build_entropy_controller(vars(args))
     global_step = update = 0
     if args.resume_dir is not None:
@@ -1780,7 +1891,7 @@ def main() -> None:
                 )
             current_reward_std = (
                 max(math.sqrt(scaler.m2 / max(scaler.count, 1)), scaler.epsilon)
-                if scaler is not None
+                if isinstance(scaler, RunningRewardScaler)
                 else 1.0
             )
             teacher_value_scale = teacher_reward_std / current_reward_std
