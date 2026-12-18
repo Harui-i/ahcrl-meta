@@ -399,14 +399,13 @@ pair<int, int> choose_action(
                 }
                 vector<ParticleFilterSmc> gc_filters;
                 auto mv2 = predict_opponent_moves(child, child_filters, child.turn + 1 < T ? &gc_filters : nullptr);
+                const double child_s = round(official_score_f64(child)) / reward_scale;
                 double best_gc = -numeric_limits<double>::infinity();
                 for (int j = 0; j < ck; ++j) {
                     mv2[0] = cands2[j];
                     const State gc = simulate_step(child, mv2);
-                    double gc_score = round(official_score_f64(gc)) / reward_scale;
-                    if (!logits2.empty()) {
-                        gc_score += SEARCH_TWO_STEP_CHILD_PW * logits2[mv2[0].first * N + mv2[0].second];
-                    }
+                    const double gc_s = round(official_score_f64(gc)) / reward_scale;
+                    double gc_val = gc_s - child_s;
                     if (do_three && gc.turn < T) {
                         auto cands3 = get_candidates(gc, 0);
                         if (cands3.empty()) cands3.push_back(gc.pos[0]);
@@ -423,19 +422,23 @@ pair<int, int> choose_action(
                         for (int q = 0; q < ck3; ++q) {
                             mv3[0] = cands3[q];
                             const State ggc = simulate_step(gc, mv3);
-                            double ggc_score = round(official_score_f64(ggc)) / reward_scale;
+                            double ggc_val = round(official_score_f64(ggc)) / reward_scale - gc_s;
                             if (ggc.turn < T) {
                                 auto [ggc_p, unused3] = encode(ggc, get_candidates(ggc, 0), ggc_filters, 0, false);
-                                ggc_score += SEARCH_GAMMA * forward_value_tta(
+                                ggc_val += SEARCH_GAMMA * forward_value_tta(
                                     model, ggc_p, build_critic_features(ggc, ggc_filters), ggc.pos[0]);
                             }
-                            if (ggc_score > best_ggc) best_ggc = ggc_score;
+                            if (ggc_val > best_ggc) best_ggc = ggc_val;
                         }
-                        gc_score = best_ggc;
+                        gc_val += SEARCH_GAMMA * best_ggc;
                     } else if (gc.turn < T) {
                         auto [gc_planes, unused2] = encode(gc, get_candidates(gc, 0), gc_filters, 0, false);
-                        gc_score += SEARCH_GAMMA * forward_value_tta(
+                        gc_val += SEARCH_GAMMA * forward_value_tta(
                             model, gc_planes, build_critic_features(gc, gc_filters), gc.pos[0]);
+                    }
+                    double gc_score = child_s + SEARCH_GAMMA * gc_val;
+                    if (!logits2.empty()) {
+                        gc_score += SEARCH_TWO_STEP_CHILD_PW * logits2[mv2[0].first * N + mv2[0].second];
                     }
                     if (gc_score > best_gc) best_gc = gc_score;
                 }
