@@ -39,6 +39,7 @@ max_grad_norm = 0.5
 proximal_ewma = false
 proximal_ewma_com = 256.0
 reward_scale = true
+per_mu_reward_scale = true
 per_step_adv_norm = true
 adv_norm_floor = 0.02
 grpo_weight = 0.2

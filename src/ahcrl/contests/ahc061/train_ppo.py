@@ -2,6 +2,7 @@
 
 import argparse
 import copy
+import json
 import math
 import os
 import time
@@ -51,7 +52,11 @@ from ahcrl.training.ppo import policy_surrogate, tensor_range
 
 from .encoder import (
     CATEGORICAL_EXCLUDED_CHANNELS,
+    MAX_LEVEL,
+    MAX_PLAYERS,
     NUM_PLANES,
+    PLANE_M,
+    PLANE_U,
     reconstruct_planes,
     split_planes,
 )
@@ -79,6 +84,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "lr_warmup": False,
     "lr_warmup_fraction": 0.04,
     "lr_min_ratio": 1.0,
+    "lr_resume_warmup_steps": 0,
+    "lr_resume_warmup_start_step": None,
+    "lr_resume_warmup_start_lr": None,
     "optimizer": "adamw",
     "weight_decay": 0.0,
     "modula_momentum": 0.95,
@@ -94,12 +102,24 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "minibatch_size": 1024,
     "entropy_coef": 0.01,
     "entropy_coef_end": None,
+    "entropy_schedule_start_fraction": 0.0,
+    "distill_teacher_checkpoint": None,
+    "distill_coef": 0.0,
+    "distill_decay_steps": 100_000_000,
+    "distill_decay_start_steps": 0,
+    "distill_schedule_floor": 0.0,
+    "distill_teacher_steps": 0,
+    "distill_stop_after_teacher": False,
+    "distill_epochs": 1,
+    "distill_value_coef": 0.0,
+    "distill_value_follow_policy_schedule": False,
     **ENTROPY_CONFIG_DEFAULTS,
     "value_coef": 0.5,
     "max_grad_norm": 0.5,
     "proximal_ewma": True,
     "proximal_ewma_com": 256.0,
     "reward_scale": True,
+    "per_mu_reward_scale": True,
     "per_step_adv_norm": False,
     "adv_norm_floor": 0.02,
     "obs_norm": True,
@@ -135,9 +155,21 @@ RESUME_ALLOWED_OVERRIDE_KEYS = {
     "lr_warmup",
     "lr_warmup_fraction",
     "lr_min_ratio",
+    "lr_resume_warmup_steps",
+    "lr_resume_warmup_start_step",
+    "lr_resume_warmup_start_lr",
     "entropy_coef",
     "entropy_coef_end",
+    "entropy_schedule_start_fraction",
+    "distill_coef",
+    "distill_decay_steps",
+    "distill_decay_start_steps",
+    "distill_schedule_floor",
+    "distill_value_coef",
+    "distill_stop_after_teacher",
+    "distill_value_follow_policy_schedule",
     *ENTROPY_RESUME_OVERRIDE_KEYS,
+    "proximal_ewma",
     "num_envs",
     "env_workers",
     "eval_enabled",
@@ -149,6 +181,8 @@ RESUME_ALLOWED_OVERRIDE_KEYS = {
     "eval_pf_particles",
     "pf_particles",
     "wandb_name",
+    "wandb_enabled",
+    "wandb_tags",
 }
 WANDB_CONFIG_KEYS = {
     "wandb_enabled",
@@ -187,10 +221,86 @@ class RunningRewardScaler:
         return {"epsilon": self.epsilon, "count": self.count, "mean": self.mean, "m2": self.m2}
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
+        if state.get("per_mu"):
+            raise ValueError("cannot load per-MU reward_scaler state into RunningRewardScaler")
         self.epsilon = float(state["epsilon"])
         self.count = int(state["count"])
         self.mean = float(state["mean"])
         self.m2 = float(state["m2"])
+
+
+class PerMURewardScaler:
+    """Maintain independent running reward std scalers per (U, M) bucket."""
+
+    NUM_U = MAX_LEVEL
+    NUM_M = MAX_PLAYERS - 1
+    NUM_BUCKETS = NUM_U * NUM_M
+
+    def __init__(self, epsilon: float = 1e-8) -> None:
+        self.epsilon = epsilon
+        self.count = [0] * self.NUM_BUCKETS
+        self.mean = [0.0] * self.NUM_BUCKETS
+        self.m2 = [0.0] * self.NUM_BUCKETS
+
+    def scale(self, rewards: torch.Tensor, bucket_ids: torch.Tensor) -> torch.Tensor:
+        flat_r = rewards.detach().float().flatten()
+        flat_b = bucket_ids.detach().long().flatten()
+        stds = torch.empty(self.NUM_BUCKETS, dtype=torch.float32)
+        for bucket in range(self.NUM_BUCKETS):
+            mask = flat_b == bucket
+            if bool(mask.any()):
+                values = flat_r[mask]
+                batch_count = int(values.numel())
+                batch_mean = float(values.mean())
+                batch_m2 = float((values - batch_mean).square().sum())
+                if self.count[bucket] == 0:
+                    self.count[bucket] = batch_count
+                    self.mean[bucket] = batch_mean
+                    self.m2[bucket] = batch_m2
+                else:
+                    total = self.count[bucket] + batch_count
+                    delta = batch_mean - self.mean[bucket]
+                    self.mean[bucket] += delta * batch_count / total
+                    self.m2[bucket] += (
+                        batch_m2 + delta * delta * self.count[bucket] * batch_count / total
+                    )
+                    self.count[bucket] = total
+            stds[bucket] = max((self.m2[bucket] / max(self.count[bucket], 1)) ** 0.5, self.epsilon)
+        return rewards / stds[bucket_ids.long()].to(device=rewards.device, dtype=rewards.dtype)
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "per_mu": True,
+            "epsilon": self.epsilon,
+            "count": list(self.count),
+            "mean": list(self.mean),
+            "m2": list(self.m2),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if not state.get("per_mu"):
+            raise ValueError("cannot load scalar reward_scaler state into PerMURewardScaler")
+        count = [int(v) for v in state["count"]]
+        mean = [float(v) for v in state["mean"]]
+        m2 = [float(v) for v in state["m2"]]
+        if not (len(count) == len(mean) == len(m2) == self.NUM_BUCKETS):
+            raise ValueError(f"per-MU reward_scaler state must have {self.NUM_BUCKETS} buckets")
+        self.epsilon = float(state["epsilon"])
+        self.count = count
+        self.mean = mean
+        self.m2 = m2
+
+
+def _extract_mu_bucket(obs: dict[str, np.ndarray]) -> torch.Tensor:
+    if "scalars" in obs:
+        m_norm = torch.from_numpy(obs["scalars"][:, 1]).float()
+        u_norm = torch.from_numpy(obs["scalars"][:, 2]).float()
+    else:
+        m_norm = torch.from_numpy(obs["planes"][:, PLANE_M, 0, 0]).float()
+        u_norm = torch.from_numpy(obs["planes"][:, PLANE_U, 0, 0]).float()
+    m_idx = (m_norm * MAX_PLAYERS).round().long().clamp(2, MAX_PLAYERS) - 2
+    u_idx = (u_norm * MAX_LEVEL).round().long().clamp(1, MAX_LEVEL) - 1
+    return u_idx * (MAX_PLAYERS - 1) + m_idx
 
 
 class ProximalPolicyEWMA:
@@ -457,6 +567,12 @@ def _make_rollout_buffer(
         fields["action_features"] = RolloutFieldSpec(
             tuple(obs["action_features"].shape[1:]), model_dtype, model_device
         )
+    if _distillation_enabled(args):
+        fields["teacher_logits"] = RolloutFieldSpec(
+            tuple(obs["mask"].shape[1:]), torch.float32, model_device
+        )
+        if getattr(args, "distill_value_coef", 0.0) > 0:
+            fields["teacher_values"] = RolloutFieldSpec((), torch.float32, model_device)
     fields |= {
         "critic_features": RolloutFieldSpec(
             tuple(obs["critic_oracle"].shape[1:]), model_dtype, model_device
@@ -468,6 +584,8 @@ def _make_rollout_buffer(
         "scores": RolloutFieldSpec((), torch.int64, torch.device("cpu")),
         "masks": RolloutFieldSpec(tuple(obs["mask"].shape[1:]), torch.bool, model_device),
     }
+    if getattr(args, "per_mu_reward_scale", False):
+        fields["mu_bucket"] = RolloutFieldSpec((), torch.int64, torch.device("cpu"))
     return RolloutBuffer(args.rollout_steps, args.num_envs, fields)
 
 
@@ -479,7 +597,7 @@ def _finalize_rollout(
     critic: nn.Module,
     args: argparse.Namespace,
     device: torch.device,
-    reward_scaler: RunningRewardScaler | None,
+    reward_scaler: RunningRewardScaler | PerMURewardScaler | None,
     forward_seconds: float,
     env_step_seconds: float,
 ) -> tuple[dict[str, torch.Tensor], dict[str, float]]:
@@ -511,7 +629,12 @@ def _finalize_rollout(
         )
     critic_forward_seconds += elapsed
     raw_rewards = stored["rewards"]
-    scaled_rewards = reward_scaler.scale(raw_rewards) if reward_scaler is not None else raw_rewards
+    if isinstance(reward_scaler, PerMURewardScaler):
+        scaled_rewards = reward_scaler.scale(raw_rewards, stored["mu_bucket"])
+    elif reward_scaler is not None:
+        scaled_rewards = reward_scaler.scale(raw_rewards)
+    else:
+        scaled_rewards = raw_rewards
     stacked_dones = stored["dones"]
     stacked_values = stored["values"]
     advantages = torch.zeros_like(scaled_rewards)
@@ -549,11 +672,13 @@ def collect_rollout(
     seed_cursor: TrainingSeedCursor,
     args: argparse.Namespace,
     device: torch.device,
-    reward_scaler: RunningRewardScaler | None,
+    reward_scaler: RunningRewardScaler | PerMURewardScaler | None,
     rollout_buffer: RolloutBuffer | None = None,
     *,
     policy_model: nn.Module | None = None,
     value_model: nn.Module | None = None,
+    teacher_model: PPOModel | None = None,
+    teacher_behavior: bool = False,
 ) -> tuple[dict[str, torch.Tensor], dict[str, np.ndarray], dict[str, float]]:
     if rollout_buffer is None:
         rollout_buffer = _make_rollout_buffer(args, device, obs)
@@ -568,22 +693,37 @@ def collect_rollout(
     all_logits_finite = torch.tensor(True, device=device)
     last_static_coords: torch.Tensor | None = None
     for step in range(args.rollout_steps):
+        mu_bucket = _extract_mu_bucket(obs) if getattr(args, "per_mu_reward_scale", False) else None
         encoded = _obs_to_planes(obs, device)
+        oracle = _to_model_tensor(obs["critic_oracle"], device)
+        teacher_obs = encoded
         if normalizer is not None:
             encoded = normalizer.update_and_normalize(encoded)
         action_features = (
             _to_model_tensor(obs["action_features"], device) if has_action_features else None
         )
-        oracle = _to_model_tensor(obs["critic_oracle"], device)
         mask = torch.from_numpy(obs["mask"]).to(device=device)
         if device.type == "cpu":
             mask = mask.clone()
         started = time.perf_counter()
         with torch.inference_mode():
+            if teacher_model is not None:
+                teacher_logits = teacher_model.policy_logits(
+                    teacher_obs, True, action_features
+                ).float()
+                if args.distill_value_coef > 0:
+                    teacher_values = teacher_model.value_predictions(
+                        teacher_obs, oracle, True
+                    ).float()
             logits = _model_policy_logits(actor, encoded, action_features)
             all_logits_finite = all_logits_finite & torch.isfinite(logits).all()
             dist = Categorical(logits=logits.float().masked_fill(~mask, -1e9))
-            action = dist.sample()
+            behavior_dist = (
+                Categorical(logits=teacher_logits.masked_fill(~mask, -1e9))
+                if teacher_behavior
+                else dist
+            )
+            action = behavior_dist.sample()
             logprob = dist.log_prob(action)
         action_cpu = action.cpu().numpy()
         forward_seconds += time.perf_counter() - started
@@ -598,6 +738,16 @@ def collect_rollout(
             obs_fields = {"obs": encoded}
         if action_features is not None:
             obs_fields["action_features"] = action_features
+        if teacher_model is not None:
+            obs_fields["teacher_logits"] = teacher_logits
+            if args.distill_value_coef > 0:
+                obs_fields["teacher_values"] = teacher_values
+        elif _distillation_enabled(args):
+            obs_fields["teacher_logits"] = torch.zeros_like(mask, dtype=torch.float32)
+            if args.distill_value_coef > 0:
+                obs_fields["teacher_values"] = torch.zeros(mask.shape[0], device=device)
+        if mu_bucket is not None:
+            obs_fields["mu_bucket"] = mu_bucket
         rollout_buffer.store(
             step,
             **obs_fields,
@@ -619,9 +769,9 @@ def collect_rollout(
         raise FloatingPointError("non-finite actor output during rollout")
 
     next_encoded = _obs_to_planes(obs, device)
+    next_oracle = _to_model_tensor(obs["critic_oracle"], device)
     if normalizer is not None:
         next_encoded = normalizer.normalize(next_encoded)
-    next_oracle = _to_model_tensor(obs["critic_oracle"], device)
     rollout, timing = _finalize_rollout(
         rollout_buffer.as_dict(),
         last_static_coords,
@@ -644,11 +794,13 @@ def collect_rollout_double_buffered(
     seed_cursor: TrainingSeedCursor,
     args: argparse.Namespace,
     device: torch.device,
-    reward_scaler: RunningRewardScaler | None,
+    reward_scaler: RunningRewardScaler | PerMURewardScaler | None,
     rollout_buffer: RolloutBuffer,
     *,
     policy_model: nn.Module | None = None,
     value_model: nn.Module | None = None,
+    teacher_model: PPOModel | None = None,
+    teacher_behavior: bool = False,
 ) -> tuple[
     dict[str, torch.Tensor],
     tuple[dict[str, np.ndarray], dict[str, np.ndarray]],
@@ -670,44 +822,78 @@ def collect_rollout_double_buffered(
     last_static_coords: torch.Tensor | None = None
     for step in range(args.rollout_steps):
         # Half A: encode + policy forward -> launch env_a.step_async immediately
+        mu_bucket_a = (
+            _extract_mu_bucket(obs_a) if getattr(args, "per_mu_reward_scale", False) else None
+        )
         encoded_a = _obs_to_planes(obs_a, device)
+        oracle_a = _to_model_tensor(obs_a["critic_oracle"], device)
+        teacher_obs_a = encoded_a
         if normalizer is not None:
             encoded_a = normalizer.update_and_normalize(encoded_a)
         action_features_a = (
             _to_model_tensor(obs_a["action_features"], device) if has_action_features else None
         )
-        oracle_a = _to_model_tensor(obs_a["critic_oracle"], device)
         mask_a = torch.from_numpy(obs_a["mask"]).to(device=device)
         if device.type == "cpu":
             mask_a = mask_a.clone()
         started = time.perf_counter()
         with torch.inference_mode():
+            if teacher_model is not None:
+                teacher_logits_a = teacher_model.policy_logits(
+                    teacher_obs_a, True, action_features_a
+                ).float()
+                if args.distill_value_coef > 0:
+                    teacher_values_a = teacher_model.value_predictions(
+                        teacher_obs_a, oracle_a, True
+                    ).float()
             logits_a = _model_policy_logits(actor, encoded_a, action_features_a)
             all_logits_finite = all_logits_finite & torch.isfinite(logits_a).all()
             dist_a = Categorical(logits=logits_a.float().masked_fill(~mask_a, -1e9))
-            action_a = dist_a.sample()
+            behavior_a = (
+                Categorical(logits=teacher_logits_a.masked_fill(~mask_a, -1e9))
+                if teacher_behavior
+                else dist_a
+            )
+            action_a = behavior_a.sample()
             logprob_a = dist_a.log_prob(action_a)
         action_a_cpu = action_a.cpu().numpy()
         forward_seconds += time.perf_counter() - started
         env_a.step_async(action_a_cpu)
 
         # Half B: runs on GPU while Rust process A steps in parallel
+        mu_bucket_b = (
+            _extract_mu_bucket(obs_b) if getattr(args, "per_mu_reward_scale", False) else None
+        )
         encoded_b = _obs_to_planes(obs_b, device)
+        oracle_b = _to_model_tensor(obs_b["critic_oracle"], device)
+        teacher_obs_b = encoded_b
         if normalizer is not None:
             encoded_b = normalizer.update_and_normalize(encoded_b)
         action_features_b = (
             _to_model_tensor(obs_b["action_features"], device) if has_action_features else None
         )
-        oracle_b = _to_model_tensor(obs_b["critic_oracle"], device)
         mask_b = torch.from_numpy(obs_b["mask"]).to(device=device)
         if device.type == "cpu":
             mask_b = mask_b.clone()
         started = time.perf_counter()
         with torch.inference_mode():
+            if teacher_model is not None:
+                teacher_logits_b = teacher_model.policy_logits(
+                    teacher_obs_b, True, action_features_b
+                ).float()
+                if args.distill_value_coef > 0:
+                    teacher_values_b = teacher_model.value_predictions(
+                        teacher_obs_b, oracle_b, True
+                    ).float()
             logits_b = _model_policy_logits(actor, encoded_b, action_features_b)
             all_logits_finite = all_logits_finite & torch.isfinite(logits_b).all()
             dist_b = Categorical(logits=logits_b.float().masked_fill(~mask_b, -1e9))
-            action_b = dist_b.sample()
+            behavior_b = (
+                Categorical(logits=teacher_logits_b.masked_fill(~mask_b, -1e9))
+                if teacher_behavior
+                else dist_b
+            )
+            action_b = behavior_b.sample()
             logprob_b = dist_b.log_prob(action_b)
         action_b_cpu = action_b.cpu().numpy()
         forward_seconds += time.perf_counter() - started
@@ -741,6 +927,20 @@ def collect_rollout_double_buffered(
             obs_fields = {"obs": torch.cat((encoded_a, encoded_b), dim=0)}
         if action_features_a is not None and action_features_b is not None:
             obs_fields["action_features"] = torch.cat((action_features_a, action_features_b), dim=0)
+        if teacher_model is not None:
+            obs_fields["teacher_logits"] = torch.cat((teacher_logits_a, teacher_logits_b), dim=0)
+            if args.distill_value_coef > 0:
+                obs_fields["teacher_values"] = torch.cat(
+                    (teacher_values_a, teacher_values_b), dim=0
+                )
+        elif _distillation_enabled(args):
+            obs_fields["teacher_logits"] = torch.zeros(
+                (args.num_envs, mask_a.shape[-1]), device=device
+            )
+            if args.distill_value_coef > 0:
+                obs_fields["teacher_values"] = torch.zeros(args.num_envs, device=device)
+        if mu_bucket_a is not None and mu_bucket_b is not None:
+            obs_fields["mu_bucket"] = torch.cat((mu_bucket_a, mu_bucket_b), dim=0)
         rollout_buffer.store(
             step,
             **obs_fields,
@@ -761,8 +961,6 @@ def collect_rollout_double_buffered(
         raise FloatingPointError("non-finite actor output during rollout")
 
     next_encoded = torch.cat((_obs_to_planes(obs_a, device), _obs_to_planes(obs_b, device)), dim=0)
-    if normalizer is not None:
-        next_encoded = normalizer.normalize(next_encoded)
     next_oracle = torch.cat(
         (
             _to_model_tensor(obs_a["critic_oracle"], device),
@@ -770,6 +968,8 @@ def collect_rollout_double_buffered(
         ),
         dim=0,
     )
+    if normalizer is not None:
+        next_encoded = normalizer.normalize(next_encoded)
     rollout, timing = _finalize_rollout(
         rollout_buffer.as_dict(),
         last_static_coords,
@@ -894,7 +1094,7 @@ def run_fixed_seed_evaluation(
     return FixedSeedEvaluation(seed_scores, time.perf_counter() - started)
 
 
-def _learning_rate(args: argparse.Namespace, global_step: int) -> float:
+def _base_learning_rate(args: argparse.Namespace, global_step: int) -> float:
     """Return the linear-warmup + cosine-decay learning rate at the current step."""
     if not args.lr_warmup and args.lr_min_ratio >= 1.0:
         return float(args.lr)
@@ -905,6 +1105,23 @@ def _learning_rate(args: argparse.Namespace, global_step: int) -> float:
     progress = min(max((global_step - warmup_steps) / decay_steps, 0.0), 1.0)
     cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
     return float(args.lr * (args.lr_min_ratio + (1.0 - args.lr_min_ratio) * cosine))
+
+
+def _learning_rate(args: argparse.Namespace, global_step: int) -> float:
+    """Return the learning rate, optionally linearly warming up after resume."""
+    base_lr = _base_learning_rate(args, global_step)
+    resume_warmup_steps = int(getattr(args, "lr_resume_warmup_steps", 0))
+    start_step = getattr(args, "lr_resume_warmup_start_step", None)
+    start_lr = getattr(args, "lr_resume_warmup_start_lr", None)
+    if (
+        resume_warmup_steps > 0
+        and start_step is not None
+        and start_lr is not None
+        and global_step < start_step + resume_warmup_steps
+    ):
+        alpha = min(max((global_step - start_step) / resume_warmup_steps, 0.0), 1.0)
+        return float(start_lr + (base_lr - start_lr) * alpha)
+    return base_lr
 
 
 def _set_optimizer_lr(optimizer: OptimizerLike, lr: float) -> None:
@@ -920,6 +1137,34 @@ def _entropy_coef(args: argparse.Namespace, global_step: int) -> float:
         return float(args.entropy_coef)
     progress = min(max(global_step / max(args.total_steps, 1), 0.0), 1.0)
     return float(args.entropy_coef + (args.entropy_coef_end - args.entropy_coef) * progress)
+
+
+def _entropy_schedule_progress(args: argparse.Namespace, global_step: int) -> float:
+    progress = global_step / max(args.total_steps, 1)
+    return (progress - args.entropy_schedule_start_fraction) / (
+        1.0 - args.entropy_schedule_start_fraction
+    )
+
+
+def _distillation_enabled(args: argparse.Namespace) -> bool:
+    return getattr(args, "distill_teacher_checkpoint", None) is not None and (
+        getattr(args, "distill_coef", 0.0) > 0.0
+        or getattr(args, "distill_value_coef", 0.0) > 0.0
+        or getattr(args, "distill_teacher_steps", 0) > 0
+    )
+
+
+def _distill_schedule_factor(args: argparse.Namespace, global_step: int) -> float:
+    if args.distill_stop_after_teacher and global_step >= args.distill_teacher_steps:
+        return 0.0
+    if args.distill_decay_steps == 0:
+        return 1.0
+    elapsed = max(0, global_step - args.distill_decay_start_steps)
+    return max(args.distill_schedule_floor, 1.0 - elapsed / args.distill_decay_steps)
+
+
+def _distill_coefficient(args: argparse.Namespace, global_step: int) -> float:
+    return float(args.distill_coef * _distill_schedule_factor(args, global_step))
 
 
 def _masked_categorical_kl(
@@ -982,6 +1227,11 @@ def update_model(
     entropy_coef: float | None = None,
     *,
     policy_model: nn.Module | None = None,
+    distill_coef: float = 0.0,
+    distill_value_coef: float = 0.0,
+    teacher_value_scale: float = 1.0,
+    distill_only: bool = False,
+    update_epochs: int | None = None,
 ) -> dict[str, float]:
     if (proximal_ewma is None) != (proximal_model is None):
         raise ValueError("proximal EWMA state and model must be provided together")
@@ -1012,6 +1262,12 @@ def update_model(
     advantages = _compute_advantages(rollout, args, device)
     returns = rollout["returns"].flatten().to(device)
     masks = rollout["masks"].flatten(0, 1).to(device)
+    teacher_logits_all = rollout.get("teacher_logits")
+    if teacher_logits_all is not None:
+        teacher_logits_all = teacher_logits_all.flatten(0, 1).to(device)
+    teacher_values_all = rollout.get("teacher_values")
+    if teacher_values_all is not None:
+        teacher_values_all = teacher_values_all.flatten().to(device)
     minibatch_size = min(args.minibatch_size, batch_size)
     total_keys = (
         "policy_loss",
@@ -1021,6 +1277,8 @@ def update_model(
         "weighted_policy_loss",
         "weighted_value_loss",
         "entropy_loss",
+        "distill_kl",
+        "distill_value_loss",
         "total_loss",
     )
     totals_tensor = torch.zeros(len(total_keys), device=device, dtype=torch.float64)
@@ -1047,7 +1305,7 @@ def update_model(
     modula_trust_region = isinstance(optimizer, HybridModularOptimizer)
     use_normalized_entropy = args.normalized_entropy or args.entropy_target_start is not None
     permutation = None
-    for _ in range(args.epochs):
+    for _ in range(args.epochs if update_epochs is None else update_epochs):
         permutation = torch.randperm(batch_size, device=device)
         for start in range(0, batch_size, minibatch_size):
             index = permutation[start : start + minibatch_size]
@@ -1075,7 +1333,7 @@ def update_model(
             new_logprob = dist.log_prob(actions[index])
             proximal_logprob = None
             proximal_dist = None
-            if proximal_model is not None:
+            if proximal_model is not None and not distill_only:
                 proximal_started = time.perf_counter()
                 with torch.inference_mode():
                     proximal_logits = _proximal_policy_logits(
@@ -1088,12 +1346,14 @@ def update_model(
                 proximal_forward_seconds += time.perf_counter() - proximal_started
             policy = policy_surrogate(
                 new_logprob=new_logprob,
-                behavior_logprob=old_logprobs[index],
+                behavior_logprob=new_logprob.detach() if distill_only else old_logprobs[index],
                 advantages=advantages[index],
                 clip=args.clip,
                 proximal_logprob=proximal_logprob,
                 max_abs_log_ratio=20.0 if modula_trust_region else None,
-                target_kl=args.modula_target_kl if modula_trust_region else None,
+                target_kl=args.modula_target_kl
+                if modula_trust_region and not distill_only
+                else None,
             )
             max_abs_log_ratio_tensor = torch.maximum(
                 max_abs_log_ratio_tensor, policy.max_abs_log_ratio.to(torch.float64)
@@ -1118,10 +1378,35 @@ def update_model(
             entropy = raw_entropy.mean()
             norm_entropy = norm_entropy_acc.add(raw_entropy, masks[index])
             entropy_term = norm_entropy if use_normalized_entropy else entropy
-            weighted_policy_loss = policy_loss
-            weighted_value_loss = args.value_coef * value_loss
-            entropy_loss = -active_entropy_coef * entropy_term
-            loss = weighted_policy_loss + weighted_value_loss + entropy_loss
+            weighted_policy_loss = policy_loss * (0.0 if distill_only else 1.0)
+            weighted_value_loss = args.value_coef * value_loss * (0.0 if distill_only else 1.0)
+            entropy_loss = -active_entropy_coef * entropy_term * (0.0 if distill_only else 1.0)
+            distill_kl = torch.zeros((), device=device)
+            if teacher_logits_all is not None and (
+                distill_coef > 0 or distill_value_coef > 0 or not args.distill_stop_after_teacher
+            ):
+                with torch.no_grad():
+                    teacher_dist = Categorical(
+                        logits=teacher_logits_all[index].masked_fill(~masks[index], -1e9)
+                    )
+                distill_kl = _masked_categorical_kl(teacher_dist, dist, masks[index]).mean()
+            distill_value_loss = torch.zeros((), device=device)
+            if teacher_values_all is not None and (
+                distill_value_coef > 0 or not args.distill_stop_after_teacher
+            ):
+                distill_value_loss = (
+                    0.5
+                    * (value.float() - teacher_values_all[index] * teacher_value_scale)
+                    .square()
+                    .mean()
+                )
+            loss = (
+                weighted_policy_loss
+                + weighted_value_loss
+                + entropy_loss
+                + distill_coef * distill_kl
+                + distill_value_coef * distill_value_loss
+            )
             forward_seconds += time.perf_counter() - started
             if not bool(torch.isfinite(loss).item()):
                 log_ratio = policy.current_behavior_log_ratio
@@ -1167,6 +1452,8 @@ def update_model(
                             weighted_policy_loss.detach(),
                             weighted_value_loss.detach(),
                             entropy_loss.detach(),
+                            distill_kl.detach(),
+                            distill_value_loss.detach(),
                             loss.detach(),
                         )
                     ).to(torch.float64)
@@ -1288,8 +1575,12 @@ def update_model(
             "proximal_current_kl": proximal_current_kl_sum / max(count, 1),
             "proximal_behavior_ratio_mean": ratio_mean,
             "proximal_behavior_ratio_std": math.sqrt(ratio_variance),
-            "proximal_behavior_ratio_min": proximal_ratio_min,
-            "proximal_behavior_ratio_max": proximal_ratio_max,
+            "proximal_behavior_ratio_min": proximal_ratio_min
+            if proximal_behavior_ratio_count
+            else 0.0,
+            "proximal_behavior_ratio_max": proximal_ratio_max
+            if proximal_behavior_ratio_count
+            else 0.0,
             "proximal_behavior_ratio_ess_fraction": proximal_ratio_sum**2
             / max(
                 ratio_count * proximal_ratio_square_sum,
@@ -1312,6 +1603,32 @@ def main() -> None:
     np.random.seed(args.seed_start % (1 << 32))
     device = torch.device(args.device)
     raw_model = create_model(args, device)
+    teacher_model = None
+    teacher_reward_std = 1.0
+    teacher_scaler_state = None
+    if _distillation_enabled(args):
+        teacher_path = Path(args.distill_teacher_checkpoint)
+        teacher_checkpoint = torch.load(teacher_path, map_location=device, weights_only=False)
+        raw_teacher_config = teacher_checkpoint.get("config")
+        if not isinstance(raw_teacher_config, dict):
+            raw_teacher_config = json.loads((teacher_path.parent / "config.json").read_text())
+        teacher_config = {**DEFAULT_CONFIG, "per_mu_reward_scale": False, **raw_teacher_config}
+        teacher_model = create_model(argparse.Namespace(**teacher_config), device)
+        teacher_model.load_state_dict(teacher_checkpoint["model"])
+        teacher_model.eval().requires_grad_(False)
+        teacher_scaler_state = teacher_checkpoint["extras"].get("reward_scaler")
+        if args.distill_value_coef > 0:
+            if args.reward_scale and args.per_mu_reward_scale:
+                raise ValueError("value distillation does not support per-MU reward scaling")
+            if teacher_config.get("reward_scale", True):
+                if not isinstance(teacher_scaler_state, dict):
+                    raise ValueError("teacher checkpoint has no reward scaler")
+                if teacher_scaler_state.get("per_mu"):
+                    raise ValueError("value distillation does not support per-MU reward scaling")
+                teacher_reward_std = max(
+                    math.sqrt(teacher_scaler_state["m2"] / max(teacher_scaler_state["count"], 1)),
+                    teacher_scaler_state["epsilon"],
+                )
     print(f"model parameters: {sum(p.numel() for p in raw_model.parameters()):,}")
     if args.init_checkpoint is not None:
         load_initial_model(args.init_checkpoint, model=raw_model, device=device)
@@ -1330,7 +1647,19 @@ def main() -> None:
         if args.proximal_ewma
         else None
     )
-    scaler = RunningRewardScaler() if args.reward_scale else None
+    scaler: RunningRewardScaler | PerMURewardScaler | None
+    if not args.reward_scale:
+        scaler = None
+    elif args.per_mu_reward_scale:
+        scaler = PerMURewardScaler()
+    else:
+        scaler = RunningRewardScaler()
+    if isinstance(scaler, RunningRewardScaler) and teacher_scaler_state is not None:
+        if not teacher_scaler_state.get("per_mu"):
+            scaler.load_state_dict(teacher_scaler_state)
+    elif isinstance(scaler, PerMURewardScaler) and teacher_scaler_state is not None:
+        if teacher_scaler_state.get("per_mu"):
+            scaler.load_state_dict(teacher_scaler_state)
     entropy_controller = build_entropy_controller(vars(args))
     global_step = update = 0
     if args.resume_dir is not None:
@@ -1363,6 +1692,13 @@ def main() -> None:
             entropy_controller.load_state_dict(entropy_state)
         if args.total_steps <= global_step:
             raise ValueError("total_steps must exceed resumed global_step")
+        if args.lr_resume_warmup_steps > 0:
+            if args.lr_resume_warmup_start_step is None:
+                args.lr_resume_warmup_start_step = global_step
+            if args.lr_resume_warmup_start_lr is None:
+                prev_args = argparse.Namespace(**(DEFAULT_CONFIG | checkpoint.config))
+                args.lr_resume_warmup_start_lr = _learning_rate(prev_args, global_step)
+            saved_config = config_for_save(vars(args), runtime_keys=RUNTIME_KEYS)
     stop_step = args.total_steps if args.stop_after_steps is None else args.stop_after_steps
     if stop_step <= global_step:
         raise ValueError("stop_after_steps must exceed resumed global_step")
@@ -1524,6 +1860,10 @@ def main() -> None:
             wandb_run_id=None if wandb_run is None else wandb_run.id,
         )
         while global_step < stop_step:
+            teacher_behavior = global_step < args.distill_teacher_steps
+            active_teacher = (
+                None if args.distill_stop_after_teacher and not teacher_behavior else teacher_model
+            )
             if env_pair is not None and obs_pair is not None:
                 rollout, obs_pair, rollout_timing = collect_rollout_double_buffered(
                     model,
@@ -1536,6 +1876,8 @@ def main() -> None:
                     rollout_buffer,
                     policy_model=policy_model,
                     value_model=value_model,
+                    teacher_model=active_teacher,
+                    teacher_behavior=teacher_behavior,
                 )
             else:
                 assert env is not None and obs is not None
@@ -1550,7 +1892,20 @@ def main() -> None:
                     rollout_buffer,
                     policy_model=policy_model,
                     value_model=value_model,
+                    teacher_model=active_teacher,
+                    teacher_behavior=teacher_behavior,
                 )
+            current_reward_std = (
+                max(math.sqrt(scaler.m2 / max(scaler.count, 1)), scaler.epsilon)
+                if isinstance(scaler, RunningRewardScaler)
+                else 1.0
+            )
+            teacher_value_scale = teacher_reward_std / current_reward_std
+            current_value_distill_coef = (
+                args.distill_value_coef if active_teacher is not None else 0.0
+            )
+            if args.distill_value_follow_policy_schedule:
+                current_value_distill_coef *= _distill_schedule_factor(args, global_step)
             current_lr = _learning_rate(args, global_step)
             _set_optimizer_lr(optimizer, current_lr)
             current_entropy_coef = (
@@ -1570,13 +1925,48 @@ def main() -> None:
                 proximal_model,
                 entropy_coef=current_entropy_coef,
                 policy_model=policy_model,
+                distill_coef=_distill_coefficient(args, global_step),
+                distill_value_coef=current_value_distill_coef,
+                teacher_value_scale=teacher_value_scale,
+                distill_only=teacher_behavior,
+                update_epochs=args.distill_epochs if teacher_behavior else None,
             )
+            if not teacher_behavior and args.distill_epochs > 1 and active_teacher is not None:
+                extra_stats = update_model(
+                    model,
+                    raw_model,
+                    optimizer,
+                    rollout,
+                    args,
+                    device,
+                    master_weights,
+                    proximal_ewma,
+                    proximal_model,
+                    entropy_coef=current_entropy_coef,
+                    policy_model=policy_model,
+                    distill_coef=_distill_coefficient(args, global_step),
+                    distill_value_coef=current_value_distill_coef,
+                    teacher_value_scale=teacher_value_scale,
+                    distill_only=True,
+                    update_epochs=args.distill_epochs - 1,
+                )
+                for key in ("forward_seconds", "backward_seconds", "proximal_forward_seconds"):
+                    stats[key] += extra_stats[key]
+                for key in (
+                    "distill_kl",
+                    "distill_value_loss",
+                    "post_update_normalized_entropy",
+                    "post_update_normalized_entropy_valid_count",
+                ):
+                    if key in extra_stats:
+                        stats[key] = extra_stats[key]
             entropy_update = (
                 entropy_controller.update(
                     stats["post_update_normalized_entropy"],
-                    progress=global_step / max(args.total_steps, 1),
+                    progress=_entropy_schedule_progress(args, global_step),
                 )
-                if entropy_controller is not None
+                if not teacher_behavior
+                and entropy_controller is not None
                 and stats.get("post_update_normalized_entropy_valid_count", 0.0) > 0.0
                 else None
             )
@@ -1590,7 +1980,19 @@ def main() -> None:
             global_step += args.num_envs * args.rollout_steps
             update += 1
             checkpoint_path = None
-            if update % args.checkpoint_interval_updates == 0 or global_step >= stop_step:
+            phase_boundary = args.distill_teacher_steps > 0 and (
+                global_step - args.num_envs * args.rollout_steps
+                < args.distill_teacher_steps
+                <= global_step
+                or global_step - args.num_envs * args.rollout_steps >= args.distill_teacher_steps
+                and global_step - 2 * args.num_envs * args.rollout_steps
+                < args.distill_teacher_steps
+            )
+            if (
+                update % args.checkpoint_interval_updates == 0
+                or global_step >= stop_step
+                or phase_boundary
+            ):
                 checkpoint_path = save_training_checkpoint(
                     args.run_dir,
                     model=raw_model,
@@ -1640,6 +2042,13 @@ def main() -> None:
             }
             metrics["train/next_seed_start"] = seed_cursor.next_seed_start
             metrics["train/lr"] = current_lr
+            metrics["train/distill_kl"] = stats["distill_kl"]
+            metrics["train/distill_value_loss"] = stats["distill_value_loss"]
+            metrics["train/distill_value_coef"] = current_value_distill_coef
+            metrics["train/teacher_behavior"] = float(teacher_behavior)
+            metrics["train/distill_coef"] = _distill_coefficient(
+                args, global_step - args.num_envs * args.rollout_steps
+            )
             metrics |= entropy_metrics(
                 stats, entropy_coef=current_entropy_coef, entropy_update=entropy_update
             )
@@ -1648,7 +2057,9 @@ def main() -> None:
                     "post_update_normalized_entropy"
                 ]
             eval_suffix = ""
-            if eval_envs is not None and (update % eval_interval == 0 or global_step >= stop_step):
+            if eval_envs is not None and (
+                update % eval_interval == 0 or global_step >= stop_step or phase_boundary
+            ):
                 eval_result = run_fixed_seed_evaluation(
                     model,
                     raw_model,
@@ -1691,6 +2102,11 @@ def main() -> None:
                 f"score_mean={score_mean:.1f} "
                 f"mean_reward={metrics['train/mean_reward']:.5f} "
                 f"policy_loss={stats['policy_loss']:.5f} value_loss={stats['value_loss']:.5f} "
+                f"distill_kl={stats['distill_kl']:.5f} "
+                f"distill_value_loss={stats['distill_value_loss']:.5f} "
+                f"distill_coef={metrics['train/distill_coef']:.6f} "
+                f"distill_value_coef={current_value_distill_coef:.6f} "
+                f"teacher_behavior={int(teacher_behavior)} "
                 f"entropy={stats['entropy']:.5f} norm_ent={stats['normalized_entropy']:.4f} "
                 f"ent_coef={current_entropy_coef:.6f} lr={current_lr:.6f} "
                 f"checkpoint={checkpoint_path}{eval_suffix}",
@@ -1737,9 +2153,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             )
         elif default is None:
             arg_type: type[int] | type[float] | type[str]
-            if key in {"fixed_m", "fixed_u", "eval_interval_updates", "eval_pf_particles"}:
+            if key in {
+                "fixed_m",
+                "fixed_u",
+                "eval_interval_updates",
+                "eval_pf_particles",
+                "lr_resume_warmup_start_step",
+            }:
                 arg_type = int
-            elif key in ENTROPY_FLOAT_OPTIONAL_KEYS or key == "entropy_coef_end":
+            elif key in ENTROPY_FLOAT_OPTIONAL_KEYS or key in {
+                "entropy_coef_end",
+                "lr_resume_warmup_start_lr",
+            }:
                 arg_type = float
             else:
                 arg_type = str
@@ -1787,8 +2212,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     init_checkpoint = cli.pop("init_checkpoint", None)
     if resume_dir is not None and init_checkpoint is not None:
         raise ValueError("resume_dir and init_checkpoint are mutually exclusive")
+    defaults = (
+        {**DEFAULT_CONFIG, "per_mu_reward_scale": False}
+        if resume_dir is not None
+        else DEFAULT_CONFIG
+    )
     config = resolve_config(
-        DEFAULT_CONFIG,
+        defaults,
         cli_values=cli,
         config_path=config_path,
         resume_dir=resume_dir,
@@ -1830,6 +2260,40 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError("lr_warmup_fraction must be in (0, 1]")
     if not 0.0 < config["lr_min_ratio"] <= 1.0:
         raise ValueError("lr_min_ratio must be in (0, 1]")
+    if config["lr_resume_warmup_steps"] < 0:
+        raise ValueError("lr_resume_warmup_steps must be non-negative")
+    if (
+        config["lr_resume_warmup_start_step"] is not None
+        and config["lr_resume_warmup_start_step"] < 0
+    ):
+        raise ValueError("lr_resume_warmup_start_step must be non-negative")
+    if config["lr_resume_warmup_start_lr"] is not None and (
+        not math.isfinite(config["lr_resume_warmup_start_lr"])
+        or config["lr_resume_warmup_start_lr"] < 0.0
+    ):
+        raise ValueError("lr_resume_warmup_start_lr must be finite and non-negative")
+    if not 0.0 <= config["entropy_schedule_start_fraction"] < 1.0:
+        raise ValueError("entropy_schedule_start_fraction must be in [0, 1)")
+    if not math.isfinite(config["distill_coef"]) or config["distill_coef"] < 0:
+        raise ValueError("distill_coef must be finite and non-negative")
+    if config["distill_decay_steps"] < 0:
+        raise ValueError("distill_decay_steps must be non-negative")
+    if config["distill_decay_start_steps"] < 0:
+        raise ValueError("distill_decay_start_steps must be non-negative")
+    if not 0.0 <= config["distill_schedule_floor"] <= 1.0:
+        raise ValueError("distill_schedule_floor must be in [0, 1]")
+    if config["distill_epochs"] < 1 or config["distill_teacher_steps"] < 0:
+        raise ValueError("distill_epochs must be positive and distill_teacher_steps non-negative")
+    if config["distill_stop_after_teacher"] and config["distill_teacher_steps"] <= 0:
+        raise ValueError("distill_stop_after_teacher requires positive distill_teacher_steps")
+    if not math.isfinite(config["distill_value_coef"]) or config["distill_value_coef"] < 0:
+        raise ValueError("distill_value_coef must be finite and non-negative")
+    if (config["distill_teacher_steps"] > 0 or config["distill_value_coef"] > 0) and config[
+        "distill_teacher_checkpoint"
+    ] is None:
+        raise ValueError("distill_teacher_checkpoint is required for distillation")
+    if config["distill_coef"] > 0 and config["distill_teacher_checkpoint"] is None:
+        raise ValueError("distill_teacher_checkpoint is required for distillation")
     if config["seed_group_size"] <= 0 or config["num_envs"] % config["seed_group_size"] != 0:
         raise ValueError("seed_group_size must be positive and divide num_envs")
     if config["seed_group_size"] > 1:

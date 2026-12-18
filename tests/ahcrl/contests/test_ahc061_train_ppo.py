@@ -7,10 +7,15 @@ from ahcrl.contests.ahc061.encoder import CRITIC_FEATURE_SHAPE, NUM_PLANES
 from ahcrl.contests.ahc061.train_ppo import (
     RUNTIME_KEYS,
     FP32MasterWeights,
+    PerMURewardScaler,
     ProximalPolicyEWMA,
     RunningRewardScaler,
     _compute_advantages,
+    _distill_coefficient,
+    _distill_schedule_factor,
+    _distillation_enabled,
     _entropy_coef,
+    _entropy_schedule_progress,
     _learning_rate,
     _masked_categorical_kl,
     create_model,
@@ -81,6 +86,7 @@ def test_tracked_ppo_configs_explicitly_disable_proximal_ewma(config_name: str) 
 
     assert args.proximal_ewma is False
     assert args.proximal_ewma_com == 256.0
+    assert args.per_mu_reward_scale is True
 
 
 def test_proximal_policy_ewma_uses_bias_corrected_fp32_weights_and_round_trips() -> None:
@@ -227,6 +233,127 @@ def test_update_model_records_proximal_diagnostics_for_identical_policies() -> N
     assert stats["post_update_normalized_entropy"] == pytest.approx(expected)
 
 
+def test_distill_stops_when_teacher_behavior_ends() -> None:
+    args = parse_args(
+        [
+            "--distill-teacher-checkpoint",
+            "teacher.pt",
+            "--distill-coef",
+            "1",
+            "--distill-decay-steps",
+            "0",
+            "--distill-teacher-steps",
+            "5000",
+            "--distill-stop-after-teacher",
+        ]
+    )
+    assert _distill_coefficient(args, 4999) == 1.0
+    assert _distill_coefficient(args, 5000) == 0.0
+
+
+def test_distill_decay_starts_after_hold_and_clamps_at_zero() -> None:
+    args = parse_args(
+        [
+            "--distill-teacher-checkpoint",
+            "teacher.pt",
+            "--distill-coef",
+            "1",
+            "--distill-decay-start-steps",
+            "20000000",
+            "--distill-decay-steps",
+            "80000000",
+            "--distill-value-follow-policy-schedule",
+        ]
+    )
+    assert _distill_schedule_factor(args, 5_000_000) == 1.0
+    assert _distill_schedule_factor(args, 20_000_000) == 1.0
+    assert _distill_schedule_factor(args, 60_000_000) == pytest.approx(0.5)
+    assert _distill_schedule_factor(args, 100_000_000) == 0.0
+
+
+def test_distill_decay_floor_preserves_weak_teacher_regularization() -> None:
+    args = parse_args(
+        [
+            "--distill-teacher-checkpoint",
+            "teacher.pt",
+            "--distill-coef",
+            "1",
+            "--distill-decay-start-steps",
+            "20000000",
+            "--distill-decay-steps",
+            "80000000",
+            "--distill-schedule-floor",
+            "0.1",
+            "--distill-value-follow-policy-schedule",
+            "--distill-value-coef",
+            "0.5",
+        ]
+    )
+    assert _distill_coefficient(args, 61_440_000) == pytest.approx(0.482)
+    assert _distill_coefficient(args, 100_000_000) == pytest.approx(0.1)
+    assert args.distill_value_coef * _distill_schedule_factor(args, 200_000_000) == pytest.approx(
+        0.05
+    )
+
+
+def test_distill_only_updates_policy_and_scaled_value_without_ppo_loss() -> None:
+    args = parse_args(
+        [
+            "--device",
+            "cpu",
+            "--model-channels",
+            "4",
+            "--model-blocks",
+            "1",
+            "--no-obs-norm",
+            "--minibatch-size",
+            "2",
+        ]
+    )
+    model = create_model(args, torch.device("cpu"))
+    master = FP32MasterWeights(model)
+    optimizer = torch.optim.AdamW(master.parameters, lr=0.001)
+    obs = torch.randn(1, 2, NUM_PLANES, 8, 8)
+    critic = torch.zeros(1, 2, *CRITIC_FEATURE_SHAPE)
+    mask = torch.ones(1, 2, 64, dtype=torch.bool)
+    with torch.no_grad():
+        logits, values = model(obs.flatten(0, 1), critic.flatten(0, 1), False)
+        logprobs = torch.distributions.Categorical(logits=logits.float()).log_prob(
+            torch.tensor([0, 1])
+        )
+    target = logits.detach().clone()
+    target[:, 0] += 3
+    rollout = {
+        "obs": obs,
+        "critic_features": critic,
+        "actions": torch.tensor([[0, 1]]),
+        "logprobs": logprobs.reshape(1, 2),
+        "advantages": torch.tensor([[10.0, -10.0]]),
+        "returns": values.detach().reshape(1, 2) + 10,
+        "masks": mask,
+        "teacher_logits": target.reshape(1, 2, 64),
+        "teacher_values": (values.detach().reshape(1, 2) + 2) / 2,
+    }
+    stats = update_model(
+        model,
+        model,
+        optimizer,
+        rollout,
+        args,
+        torch.device("cpu"),
+        master,
+        distill_coef=1.0,
+        distill_value_coef=0.5,
+        teacher_value_scale=2.0,
+        distill_only=True,
+        update_epochs=1,
+    )
+    assert stats["weighted_policy_loss"] == 0
+    assert stats["weighted_value_loss"] == 0
+    assert stats["distill_kl"] > 0
+    assert stats["distill_value_loss"] == pytest.approx(2.0)
+
+
 def test_grpo_per_step_advantages_and_schedules() -> None:
     args = parse_args(
         [
@@ -317,6 +444,31 @@ def test_parse_args_validates_adaptive_entropy_options() -> None:
         parse_args(["--entropy-target-end", "0.3"])
 
 
+def test_delayed_entropy_schedule() -> None:
+    from ahcrl.training.entropy import build_entropy_controller
+
+    args = parse_args(
+        [
+            "--total-steps",
+            "400000000",
+            "--entropy-target-start",
+            "0.5",
+            "--entropy-target-end",
+            "0.1",
+            "--entropy-schedule-start-fraction",
+            "0.75",
+        ]
+    )
+    controller = build_entropy_controller(vars(args))
+    assert controller is not None
+    assert controller.target_at(_entropy_schedule_progress(args, 200_000_000)) == pytest.approx(0.5)
+    assert controller.target_at(_entropy_schedule_progress(args, 300_000_000)) == pytest.approx(0.5)
+    assert controller.target_at(_entropy_schedule_progress(args, 350_000_000)) == pytest.approx(0.3)
+    assert controller.target_at(_entropy_schedule_progress(args, 400_000_000)) == pytest.approx(0.1)
+    with pytest.raises(ValueError, match="entropy_schedule_start_fraction"):
+        parse_args(["--entropy-schedule-start-fraction", "1"])
+
+
 def test_masked_categorical_kl_matches_exact_kl_and_avoids_underflow_inf() -> None:
     mask = torch.tensor([[True, True, False], [True, True, False]])
     p_logits = torch.tensor([[1.0, 0.0, 5.0], [1.0, 0.0, 5.0]])
@@ -377,3 +529,158 @@ def test_parse_args_supports_evaluation_section_and_validation(tmp_path: Path) -
         parse_args(["--eval-seed-num", "0"])
     with pytest.raises(ValueError, match="eval_interval_updates"):
         parse_args(["--eval-interval-updates", "0"])
+
+
+def test_resume_allows_disabling_proximal_ewma_and_distillation(tmp_path: Path) -> None:
+    import json
+
+    base = parse_args(
+        [
+            "--total-steps",
+            "400000000",
+            "--lr",
+            "0.00088296365",
+            "--lr-min-ratio",
+            "0.05",
+            "--proximal-ewma",
+            "--distill-teacher-checkpoint",
+            "teacher.pt",
+            "--distill-coef",
+            "1.0",
+            "--entropy-target-start",
+            "0.5",
+            "--entropy-target-end",
+            "0.5",
+        ]
+    )
+    assert _distillation_enabled(base) is True
+    (tmp_path / "config.json").write_text(
+        json.dumps(config_for_save(vars(base), runtime_keys=RUNTIME_KEYS))
+    )
+
+    resumed = parse_args(
+        [
+            "--resume-dir",
+            str(tmp_path),
+            "--total-steps",
+            "1000000000",
+            "--no-proximal-ewma",
+            "--distill-coef",
+            "0.0",
+            "--entropy-target-start",
+            "0.5",
+            "--entropy-target-end",
+            "0.5",
+            "--wandb-name",
+            "resumed-1g",
+        ]
+    )
+    assert resumed.proximal_ewma is False
+    assert resumed.total_steps == 1_000_000_000
+    assert _distillation_enabled(resumed) is False
+    fresh_1g = parse_args(
+        [
+            "--total-steps",
+            "1000000000",
+            "--lr",
+            "0.00088296365",
+            "--lr-min-ratio",
+            "0.05",
+        ]
+    )
+    for step in (400_000_000, 700_000_000, 1_000_000_000):
+        assert _learning_rate(resumed, step) == pytest.approx(_learning_rate(fresh_1g, step))
+
+
+def test_resume_lr_linear_warmup_interpolates_from_previous_lr_to_schedule(tmp_path: Path) -> None:
+    import json
+
+    base = parse_args(
+        [
+            "--total-steps",
+            "200000000",
+            "--lr",
+            "0.00088296365",
+            "--lr-min-ratio",
+            "0.05",
+            "--no-proximal-ewma",
+        ]
+    )
+    (tmp_path / "config.json").write_text(
+        json.dumps(config_for_save(vars(base), runtime_keys=RUNTIME_KEYS))
+    )
+    resume_step = 200_000_000
+    prev_lr = _learning_rate(base, resume_step)
+    resumed = parse_args(
+        [
+            "--resume-dir",
+            str(tmp_path),
+            "--total-steps",
+            "1500000000",
+            "--lr-resume-warmup-steps",
+            "50000000",
+            "--lr-resume-warmup-start-step",
+            str(resume_step),
+            "--lr-resume-warmup-start-lr",
+            str(prev_lr),
+        ]
+    )
+    fresh_1p5g = parse_args(
+        [
+            "--total-steps",
+            "1500000000",
+            "--lr",
+            "0.00088296365",
+            "--lr-min-ratio",
+            "0.05",
+        ]
+    )
+    assert _learning_rate(resumed, resume_step) == pytest.approx(prev_lr)
+    mid_step = resume_step + 25_000_000
+    assert _learning_rate(resumed, mid_step) == pytest.approx(
+        0.5 * (prev_lr + _learning_rate(fresh_1p5g, mid_step))
+    )
+    for step in (250_000_000, 850_000_000, 1_500_000_000):
+        assert _learning_rate(resumed, step) == pytest.approx(_learning_rate(fresh_1p5g, step))
+    with pytest.raises(ValueError, match="lr_resume_warmup_steps"):
+        parse_args(["--lr-resume-warmup-steps", "-1"])
+
+
+def test_per_mu_reward_scaler_scales_buckets_independently_and_round_trips() -> None:
+    assert parse_args([]).per_mu_reward_scale is True
+    assert parse_args(["--no-per-mu-reward-scale"]).per_mu_reward_scale is False
+
+    scaler = PerMURewardScaler()
+    rewards = torch.tensor([[10.0, -10.0, 1.0, -1.0], [10.0, -10.0, 1.0, -1.0]])
+    buckets = torch.tensor([[0, 0, 34, 34], [0, 0, 34, 34]])
+    scaled = scaler.scale(rewards, buckets)
+    assert torch.allclose(scaled[:, :2], torch.tensor([[1.0, -1.0], [1.0, -1.0]]), atol=1e-5)
+    assert torch.allclose(scaled[:, 2:], torch.tensor([[1.0, -1.0], [1.0, -1.0]]), atol=1e-5)
+
+    restored = PerMURewardScaler()
+    restored.load_state_dict(scaler.state_dict())
+    assert restored.count[0] == 4
+    assert restored.count[34] == 4
+    assert restored.count[1] == 0
+
+    with pytest.raises(ValueError, match="scalar reward_scaler"):
+        restored.load_state_dict(RunningRewardScaler().state_dict())
+    with pytest.raises(ValueError, match="per-MU reward_scaler"):
+        RunningRewardScaler().load_state_dict(scaler.state_dict())
+
+
+def test_resume_preserves_scalar_reward_scaler_for_legacy_configs(tmp_path: Path) -> None:
+    import json
+
+    legacy = config_for_save(vars(parse_args([])), runtime_keys=RUNTIME_KEYS)
+    legacy.pop("per_mu_reward_scale")
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    (legacy_dir / "config.json").write_text(json.dumps(legacy))
+    assert parse_args(["--resume-dir", str(legacy_dir)]).per_mu_reward_scale is False
+
+    modern = config_for_save(vars(parse_args([])), runtime_keys=RUNTIME_KEYS)
+    modern_dir = tmp_path / "modern"
+    modern_dir.mkdir()
+    (modern_dir / "config.json").write_text(json.dumps(modern))
+    assert parse_args(["--resume-dir", str(modern_dir)]).per_mu_reward_scale is True
