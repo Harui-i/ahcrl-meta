@@ -667,3 +667,20 @@ def test_per_mu_reward_scaler_scales_buckets_independently_and_round_trips() -> 
         restored.load_state_dict(RunningRewardScaler().state_dict())
     with pytest.raises(ValueError, match="per-MU reward_scaler"):
         RunningRewardScaler().load_state_dict(scaler.state_dict())
+
+
+def test_resume_preserves_scalar_reward_scaler_for_legacy_configs(tmp_path: Path) -> None:
+    import json
+
+    legacy = config_for_save(vars(parse_args([])), runtime_keys=RUNTIME_KEYS)
+    legacy.pop("per_mu_reward_scale")
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    (legacy_dir / "config.json").write_text(json.dumps(legacy))
+    assert parse_args(["--resume-dir", str(legacy_dir)]).per_mu_reward_scale is False
+
+    modern = config_for_save(vars(parse_args([])), runtime_keys=RUNTIME_KEYS)
+    modern_dir = tmp_path / "modern"
+    modern_dir.mkdir()
+    (modern_dir / "config.json").write_text(json.dumps(modern))
+    assert parse_args(["--resume-dir", str(modern_dir)]).per_mu_reward_scale is True

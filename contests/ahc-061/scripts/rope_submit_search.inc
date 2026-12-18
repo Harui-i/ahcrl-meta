@@ -355,7 +355,7 @@ pair<int, int> choose_action(
 
     ++g_stats.one_ply;
     const double reward_scale = 100000.0 * SEARCH_REWARD_STD_TABLE[(st.u - 1) * 7 + (st.m - 2)];
-    const bool use_two_step = (SEARCH_TWO_STEP_K >= 2 && st.m <= SEARCH_TWO_STEP_MAX_M);
+    const bool use_two_step = (SEARCH_TWO_STEP_K >= 2 && count >= 2 && st.m <= SEARCH_TWO_STEP_MAX_M);
     vector<double> scores(count);
     vector<State> children;
     if (use_two_step) children.reserve(count);

@@ -1608,21 +1608,27 @@ def main() -> None:
     teacher_scaler_state = None
     if _distillation_enabled(args):
         teacher_path = Path(args.distill_teacher_checkpoint)
-        teacher_config = json.loads((teacher_path.parent / "config.json").read_text())
-        teacher_model = create_model(argparse.Namespace(**teacher_config), device)
         teacher_checkpoint = torch.load(teacher_path, map_location=device, weights_only=False)
+        raw_teacher_config = teacher_checkpoint.get("config")
+        if not isinstance(raw_teacher_config, dict):
+            raw_teacher_config = json.loads((teacher_path.parent / "config.json").read_text())
+        teacher_config = {**DEFAULT_CONFIG, "per_mu_reward_scale": False, **raw_teacher_config}
+        teacher_model = create_model(argparse.Namespace(**teacher_config), device)
         teacher_model.load_state_dict(teacher_checkpoint["model"])
         teacher_model.eval().requires_grad_(False)
         teacher_scaler_state = teacher_checkpoint["extras"].get("reward_scaler")
-        if args.distill_value_coef > 0 and args.reward_scale:
-            if not isinstance(teacher_scaler_state, dict):
-                raise ValueError("teacher checkpoint has no reward scaler")
-            if teacher_scaler_state.get("per_mu") or args.per_mu_reward_scale:
+        if args.distill_value_coef > 0:
+            if args.reward_scale and args.per_mu_reward_scale:
                 raise ValueError("value distillation does not support per-MU reward scaling")
-            teacher_reward_std = max(
-                math.sqrt(teacher_scaler_state["m2"] / max(teacher_scaler_state["count"], 1)),
-                teacher_scaler_state["epsilon"],
-            )
+            if teacher_config.get("reward_scale", True):
+                if not isinstance(teacher_scaler_state, dict):
+                    raise ValueError("teacher checkpoint has no reward scaler")
+                if teacher_scaler_state.get("per_mu"):
+                    raise ValueError("value distillation does not support per-MU reward scaling")
+                teacher_reward_std = max(
+                    math.sqrt(teacher_scaler_state["m2"] / max(teacher_scaler_state["count"], 1)),
+                    teacher_scaler_state["epsilon"],
+                )
     print(f"model parameters: {sum(p.numel() for p in raw_model.parameters()):,}")
     if args.init_checkpoint is not None:
         load_initial_model(args.init_checkpoint, model=raw_model, device=device)
@@ -2206,8 +2212,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     init_checkpoint = cli.pop("init_checkpoint", None)
     if resume_dir is not None and init_checkpoint is not None:
         raise ValueError("resume_dir and init_checkpoint are mutually exclusive")
+    defaults = (
+        {**DEFAULT_CONFIG, "per_mu_reward_scale": False}
+        if resume_dir is not None
+        else DEFAULT_CONFIG
+    )
     config = resolve_config(
-        DEFAULT_CONFIG,
+        defaults,
         cli_values=cli,
         config_path=config_path,
         resume_dir=resume_dir,

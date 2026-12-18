@@ -204,6 +204,8 @@ def main() -> None:
     parser.add_argument("--u1-beam-k", type=int, default=6)
     parser.add_argument("--u1-beam-pw", type=float, default=0.0)
     args = parser.parse_args()
+    if args.two_step_k >= 2 and args.top_k < 2:
+        parser.error("--two-step-k >= 2 requires --top-k >= 2")
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     config = argparse.Namespace(**checkpoint["config"])
     if (config.model_channels, config.model_blocks, config.model_token_heads) != (64, 4, 2):
