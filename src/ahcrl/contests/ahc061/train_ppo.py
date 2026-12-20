@@ -65,6 +65,9 @@ from .model import PPOModel, RunningObservationNormalizer
 ROOT = Path(__file__).resolve().parents[4]
 RL_TOOLS_MANIFEST = ROOT / "contests" / "ahc-061" / "rl-tools" / "Cargo.toml"
 MODEL_DTYPE = torch.bfloat16
+VALID_LR_SCHEDULES = ("cosine", "wsd")
+VALID_GRPO_MODES = ("std", "max_rel")
+
 EPISODE_STEPS = 100
 DEFAULT_CONFIG: dict[str, Any] = {
     "num_envs": 64,
@@ -75,14 +78,18 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "seed_stride": 1,
     "seed_group_size": 1,
     "grpo_weight": 0.0,
+    "grpo_mode": "max_rel",
     "fixed_m": None,
     "fixed_u": None,
     "pf_particles": 16,
     "device": "auto",
     "compile": True,
     "lr": 3e-4,
+    "lr_schedule": "wsd",
     "lr_warmup": False,
     "lr_warmup_fraction": 0.04,
+    "lr_decay_fraction": 0.15,
+    "lr_decay_start_step": None,
     "lr_min_ratio": 1.0,
     "lr_resume_warmup_steps": 0,
     "lr_resume_warmup_start_step": None,
@@ -152,12 +159,17 @@ RESUME_ALLOWED_OVERRIDE_KEYS = {
     "total_steps",
     "epochs",
     "lr",
+    "lr_schedule",
     "lr_warmup",
     "lr_warmup_fraction",
+    "lr_decay_fraction",
+    "lr_decay_start_step",
     "lr_min_ratio",
     "lr_resume_warmup_steps",
     "lr_resume_warmup_start_step",
     "lr_resume_warmup_start_lr",
+    "grpo_weight",
+    "grpo_mode",
     "entropy_coef",
     "entropy_coef_end",
     "entropy_schedule_start_fraction",
@@ -1095,12 +1107,32 @@ def run_fixed_seed_evaluation(
 
 
 def _base_learning_rate(args: argparse.Namespace, global_step: int) -> float:
-    """Return the linear-warmup + cosine-decay learning rate at the current step."""
+    """Return the base learning rate at the current step (cosine or WSD)."""
     if not args.lr_warmup and args.lr_min_ratio >= 1.0:
         return float(args.lr)
     warmup_steps = args.total_steps * args.lr_warmup_fraction if args.lr_warmup else 0.0
     if args.lr_warmup and global_step < warmup_steps:
         return float(args.lr * min(max(global_step / max(warmup_steps, 1.0), 0.0), 1.0))
+    schedule = getattr(args, "lr_schedule", "cosine")
+    if schedule == "wsd":
+        if args.lr_min_ratio >= 1.0:
+            return float(args.lr)
+        decay_start_step = getattr(args, "lr_decay_start_step", None)
+        if decay_start_step is not None:
+            decay_start = max(warmup_steps, float(decay_start_step))
+        else:
+            decay_fraction = float(getattr(args, "lr_decay_fraction", 0.15))
+            decay_start = max(warmup_steps, float(args.total_steps) * (1.0 - decay_fraction))
+        if global_step <= decay_start:
+            return float(args.lr)
+        decay_steps = float(args.total_steps) - decay_start
+        if decay_steps <= 0.0:
+            return float(args.lr)
+        progress = min(max((global_step - decay_start) / decay_steps, 0.0), 1.0)
+        factor = 1.0 - progress
+        return float(args.lr * (args.lr_min_ratio + (1.0 - args.lr_min_ratio) * factor))
+    if schedule != "cosine":
+        raise ValueError(f"Unsupported lr_schedule: {schedule!r}")
     decay_steps = max(args.total_steps - warmup_steps, 1.0)
     progress = min(max((global_step - warmup_steps) / decay_steps, 0.0), 1.0)
     cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
@@ -1203,14 +1235,19 @@ def _compute_advantages(
     num_envs = raw_advantages.shape[1]
     final_scores = rollout["scores"][-1].float().to(device) / 100_000.0
     grouped = final_scores.reshape(num_envs // args.seed_group_size, args.seed_group_size)
-    g_mean = grouped.mean(dim=1, keepdim=True)
-    g_std = grouped.std(dim=1, unbiased=False, keepdim=True)
-    grpo_adv = (
-        ((grouped - g_mean) / (g_std + 1e-3))
-        .reshape(1, num_envs)
-        .expand_as(raw_advantages)
-        .flatten()
-    )
+    grpo_mode = getattr(args, "grpo_mode", "std")
+    if grpo_mode == "std":
+        g_mean = grouped.mean(dim=1, keepdim=True)
+        g_std = grouped.std(dim=1, unbiased=False, keepdim=True)
+        group_adv = (grouped - g_mean) / (g_std + 1e-3)
+    elif grpo_mode == "max_rel":
+        g_max = grouped.amax(dim=1, keepdim=True)
+        rel = grouped / (g_max + 1e-3)
+        raw_rel = rel - rel.mean(dim=1, keepdim=True)
+        group_adv = raw_rel / (raw_rel.std(unbiased=False) + 1e-6)
+    else:
+        raise ValueError(f"Unsupported grpo_mode: {grpo_mode!r}")
+    grpo_adv = group_adv.reshape(1, num_envs).expand_as(raw_advantages).flatten()
     return (1.0 - args.grpo_weight) * gae_adv + args.grpo_weight * grpo_adv
 
 
@@ -1696,7 +1733,8 @@ def main() -> None:
             if args.lr_resume_warmup_start_step is None:
                 args.lr_resume_warmup_start_step = global_step
             if args.lr_resume_warmup_start_lr is None:
-                prev_args = argparse.Namespace(**(DEFAULT_CONFIG | checkpoint.config))
+                legacy_defaults = {**DEFAULT_CONFIG, "lr_schedule": "cosine"}
+                prev_args = argparse.Namespace(**(legacy_defaults | checkpoint.config))
                 args.lr_resume_warmup_start_lr = _learning_rate(prev_args, global_step)
             saved_config = config_for_save(vars(args), runtime_keys=RUNTIME_KEYS)
     stop_step = args.total_steps if args.stop_after_steps is None else args.stop_after_steps
@@ -2158,6 +2196,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 "fixed_u",
                 "eval_interval_updates",
                 "eval_pf_particles",
+                "lr_decay_start_step",
                 "lr_resume_warmup_start_step",
             }:
                 arg_type = int
@@ -2213,7 +2252,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if resume_dir is not None and init_checkpoint is not None:
         raise ValueError("resume_dir and init_checkpoint are mutually exclusive")
     defaults = (
-        {**DEFAULT_CONFIG, "per_mu_reward_scale": False}
+        {
+            **DEFAULT_CONFIG,
+            "per_mu_reward_scale": False,
+            "lr_schedule": "cosine",
+            "grpo_mode": "std",
+        }
         if resume_dir is not None
         else DEFAULT_CONFIG
     )
@@ -2256,8 +2300,25 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError("eval_pf_particles must be positive")
     if not math.isfinite(config["proximal_ewma_com"]) or config["proximal_ewma_com"] <= 0.0:
         raise ValueError("proximal_ewma_com must be finite and positive")
+    if config["lr_schedule"] not in VALID_LR_SCHEDULES:
+        raise ValueError(
+            f"lr_schedule must be one of {VALID_LR_SCHEDULES}, got {config['lr_schedule']!r}"
+        )
     if not 0.0 < config["lr_warmup_fraction"] <= 1.0:
         raise ValueError("lr_warmup_fraction must be in (0, 1]")
+    if not 0.0 <= config["lr_decay_fraction"] <= 1.0:
+        raise ValueError("lr_decay_fraction must be in [0, 1]")
+    if config["lr_decay_start_step"] is not None and not (
+        0 <= config["lr_decay_start_step"] <= config["total_steps"]
+    ):
+        raise ValueError("lr_decay_start_step must be in [0, total_steps]")
+    if (
+        config["lr_schedule"] == "wsd"
+        and config["lr_warmup"]
+        and config["lr_decay_start_step"] is None
+        and config["lr_warmup_fraction"] + config["lr_decay_fraction"] > 1.0
+    ):
+        raise ValueError("lr_warmup_fraction + lr_decay_fraction must be <= 1.0 for wsd")
     if not 0.0 < config["lr_min_ratio"] <= 1.0:
         raise ValueError("lr_min_ratio must be in (0, 1]")
     if config["lr_resume_warmup_steps"] < 0:
@@ -2305,6 +2366,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             )
     if not 0.0 <= config["grpo_weight"] <= 1.0:
         raise ValueError("grpo_weight must be in [0, 1]")
+    if config["grpo_mode"] not in VALID_GRPO_MODES:
+        raise ValueError(
+            f"grpo_mode must be one of {VALID_GRPO_MODES}, got {config['grpo_mode']!r}"
+        )
     if (
         config["grpo_weight"] > 0.0
         and config["seed_group_size"] > 1

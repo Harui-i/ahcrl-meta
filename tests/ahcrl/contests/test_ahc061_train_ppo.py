@@ -669,18 +669,173 @@ def test_per_mu_reward_scaler_scales_buckets_independently_and_round_trips() -> 
         RunningRewardScaler().load_state_dict(scaler.state_dict())
 
 
-def test_resume_preserves_scalar_reward_scaler_for_legacy_configs(tmp_path: Path) -> None:
+def test_resume_preserves_legacy_defaults_for_missing_keys(tmp_path: Path) -> None:
     import json
 
-    legacy = config_for_save(vars(parse_args([])), runtime_keys=RUNTIME_KEYS)
+    fresh = parse_args([])
+    assert fresh.per_mu_reward_scale is True
+    assert fresh.lr_schedule == "wsd"
+    assert fresh.grpo_mode == "max_rel"
+
+    legacy = config_for_save(vars(fresh), runtime_keys=RUNTIME_KEYS)
     legacy.pop("per_mu_reward_scale")
+    legacy.pop("lr_schedule")
+    legacy.pop("grpo_mode")
     legacy_dir = tmp_path / "legacy"
     legacy_dir.mkdir()
     (legacy_dir / "config.json").write_text(json.dumps(legacy))
-    assert parse_args(["--resume-dir", str(legacy_dir)]).per_mu_reward_scale is False
+    resumed_legacy = parse_args(["--resume-dir", str(legacy_dir)])
+    assert resumed_legacy.per_mu_reward_scale is False
+    assert resumed_legacy.lr_schedule == "cosine"
+    assert resumed_legacy.grpo_mode == "std"
 
-    modern = config_for_save(vars(parse_args([])), runtime_keys=RUNTIME_KEYS)
+    modern = config_for_save(vars(fresh), runtime_keys=RUNTIME_KEYS)
     modern_dir = tmp_path / "modern"
     modern_dir.mkdir()
     (modern_dir / "config.json").write_text(json.dumps(modern))
-    assert parse_args(["--resume-dir", str(modern_dir)]).per_mu_reward_scale is True
+    resumed_modern = parse_args(["--resume-dir", str(modern_dir)])
+    assert resumed_modern.per_mu_reward_scale is True
+    assert resumed_modern.lr_schedule == "wsd"
+    assert resumed_modern.grpo_mode == "max_rel"
+
+
+def test_wsd_learning_rate_schedule_and_decay_branch(tmp_path: Path) -> None:
+    import json
+
+    args = parse_args(
+        [
+            "--total-steps",
+            "200000000",
+            "--lr",
+            "0.001",
+            "--lr-schedule",
+            "wsd",
+            "--lr-decay-fraction",
+            "0.15",
+            "--lr-min-ratio",
+            "0.05",
+        ]
+    )
+    assert _learning_rate(args, 0) == pytest.approx(0.001)
+    assert _learning_rate(args, 100_000_000) == pytest.approx(0.001)
+    assert _learning_rate(args, 170_000_000) == pytest.approx(0.001)
+    assert _learning_rate(args, 185_000_000) == pytest.approx(0.001 * 0.525)
+    assert _learning_rate(args, 200_000_000) == pytest.approx(0.001 * 0.05)
+
+    # Warmup + stable + linear decay
+    warm = parse_args(
+        [
+            "--total-steps",
+            "1000",
+            "--lr",
+            "0.001",
+            "--lr-schedule",
+            "wsd",
+            "--lr-warmup",
+            "--lr-warmup-fraction",
+            "0.1",
+            "--lr-decay-fraction",
+            "0.2",
+            "--lr-min-ratio",
+            "0.1",
+        ]
+    )
+    assert _learning_rate(warm, 50) == pytest.approx(0.0005)
+    assert _learning_rate(warm, 100) == pytest.approx(0.001)
+    assert _learning_rate(warm, 800) == pytest.approx(0.001)
+    assert _learning_rate(warm, 900) == pytest.approx(0.00055)
+    assert _learning_rate(warm, 1000) == pytest.approx(0.0001)
+
+    # Resume a stable trunk into an explicit decay branch via --lr-decay-start-step
+    trunk = parse_args(
+        [
+            "--total-steps",
+            "500000000",
+            "--lr",
+            "0.001",
+            "--lr-schedule",
+            "wsd",
+            "--lr-min-ratio",
+            "1.0",
+        ]
+    )
+    (tmp_path / "config.json").write_text(
+        json.dumps(config_for_save(vars(trunk), runtime_keys=RUNTIME_KEYS))
+    )
+    branch = parse_args(
+        [
+            "--resume-dir",
+            str(tmp_path),
+            "--total-steps",
+            "230000000",
+            "--lr-decay-start-step",
+            "200000000",
+            "--lr-min-ratio",
+            "0.05",
+        ]
+    )
+    assert _learning_rate(branch, 200_000_000) == pytest.approx(0.001)
+    assert _learning_rate(branch, 215_000_000) == pytest.approx(0.001 * 0.525)
+    assert _learning_rate(branch, 230_000_000) == pytest.approx(0.001 * 0.05)
+
+    with pytest.raises(ValueError, match="lr_schedule"):
+        parse_args(["--lr-schedule", "invalid"])
+    with pytest.raises(ValueError, match="lr_decay_fraction"):
+        parse_args(["--lr-decay-fraction", "1.5"])
+    with pytest.raises(ValueError, match="lr_decay_start_step"):
+        parse_args(["--total-steps", "100", "--lr-decay-start-step", "200"])
+    with pytest.raises(ValueError, match="lr_warmup_fraction \\+ lr_decay_fraction"):
+        parse_args(
+            [
+                "--lr-schedule",
+                "wsd",
+                "--lr-warmup",
+                "--lr-warmup-fraction",
+                "0.6",
+                "--lr-decay-fraction",
+                "0.5",
+            ]
+        )
+
+
+def test_grpo_max_rel_mode_preserves_seed_weighting_and_global_scale() -> None:
+    # Two seeds (G=4): seed 0 has small spread (~2%), seed 1 has large spread (~25%).
+    scores = torch.tensor(
+        [[198_000.0, 200_000.0, 200_000.0, 202_000.0, 150_000.0, 200_000.0, 200_000.0, 250_000.0]]
+    )
+    rollout = {
+        "advantages": torch.zeros((1, 8)),
+        "dones": torch.ones((1, 8), dtype=torch.bool),
+        "scores": scores,
+    }
+    base_cli = [
+        "--num-envs",
+        "8",
+        "--rollout-steps",
+        "100",
+        "--seed-group-size",
+        "4",
+        "--grpo-weight",
+        "1.0",
+    ]
+    adv_std = _compute_advantages(
+        rollout, parse_args([*base_cli, "--grpo-mode", "std"]), torch.device("cpu")
+    )
+    adv_max = _compute_advantages(
+        rollout, parse_args([*base_cli, "--grpo-mode", "max_rel"]), torch.device("cpu")
+    )
+
+    # Both modes are zero-mean within each seed group.
+    for adv in (adv_std, adv_max):
+        assert adv[:4].mean().item() == pytest.approx(0.0, abs=1e-5)
+        assert adv[4:].mean().item() == pytest.approx(0.0, abs=1e-5)
+
+    # Global scale of max_rel matches std=1.0 so grpo_weight blending stays consistent.
+    assert adv_max.std(unbiased=False).item() == pytest.approx(1.0, abs=1e-4)
+
+    # std mode equalizes both seeds; max_rel weights the high-spread seed much more.
+    assert abs(adv_std[3].item()) == pytest.approx(abs(adv_std[7].item()), rel=0.1)
+    assert abs(adv_max[7].item()) > 10.0 * abs(adv_max[3].item())
+
+    with pytest.raises(ValueError, match="grpo_mode"):
+        parse_args(["--grpo-mode", "invalid"])
