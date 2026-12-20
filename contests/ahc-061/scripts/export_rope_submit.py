@@ -46,6 +46,7 @@ def render(
     *,
     reward_std_table: list[float] | None = None,
     pf_particles: int = 64,
+    m8_pf_particles: int = 0,
     top_k: int = 5,
     policy_weight: float = 0.15,
     skip_prob: float = 1.0,
@@ -150,6 +151,12 @@ def render(
         f"constexpr int SEARCH_U1_BEAM_K = {u1_beam_k};\n"
         f"constexpr double SEARCH_U1_BEAM_PW = {u1_beam_pw};\n"
     )
+    if m8_pf_particles > 0:
+        cpp = cpp.replace(
+            "pfilters.emplace_back(PF_PARTICLES,",
+            f"pfilters.emplace_back(st.m == 8 ? {m8_pf_particles} : PF_PARTICLES,",
+            1,
+        )
     replace("inline pair<int, int> d4_coord", "double official_score_f64", extra_constants)
     replace(
         "pair<int, int> choose_action",
@@ -180,6 +187,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--time-limit-ms", type=int, default=1600)
     parser.add_argument("--pf-particles", type=int, default=64)
+    parser.add_argument("--m8-pf-particles", type=int, default=0)
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--policy-weight", type=float, default=0.15)
     parser.add_argument("--skip-prob", type=float, default=1.0)
@@ -206,6 +214,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.two_step_k >= 2 and args.top_k < 2:
         parser.error("--two-step-k >= 2 requires --top-k >= 2")
+    if args.m8_pf_particles < 0:
+        parser.error("--m8-pf-particles must be >= 0")
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     config = argparse.Namespace(**checkpoint["config"])
     if (config.model_channels, config.model_blocks, config.model_token_heads) != (64, 4, 2):
@@ -253,6 +263,7 @@ def main() -> None:
         args.time_limit_ms,
         reward_std_table=reward_std_table,
         pf_particles=args.pf_particles,
+        m8_pf_particles=args.m8_pf_particles,
         top_k=args.top_k,
         policy_weight=args.policy_weight,
         skip_prob=args.skip_prob,

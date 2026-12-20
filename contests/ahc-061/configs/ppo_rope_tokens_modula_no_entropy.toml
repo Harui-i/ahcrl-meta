@@ -21,8 +21,10 @@ artifact_dir = "contests/ahc-061/artifacts/exp_rope_modula_r3_pf_g100"
 checkpoint_interval_updates = 40
 
 [ppo]
-lr = 0.00088296365
+lr = 0.000441481825
+lr_schedule = "wsd"
 lr_warmup = false
+lr_decay_fraction = 0.15
 lr_min_ratio = 0.05
 # gamma 1.00が真の目的関数なので。50M steps位までは0.99の方が強い
 gamma = 1.00
@@ -41,6 +43,7 @@ per_mu_reward_scale = true
 per_step_adv_norm = true
 adv_norm_floor = 0.02
 grpo_weight = 0.2
+grpo_mode = "max_rel"
 obs_norm = true
 obs_norm_epsilon = 1e-8
 
