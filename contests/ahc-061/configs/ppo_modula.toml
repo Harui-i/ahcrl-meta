@@ -23,6 +23,7 @@ checkpoint_interval_updates = 40
 lr = 0.000441481825
 lr_schedule = "wsd"
 lr_decay_fraction = 0.15
+lr_min_ratio = 0.05
 gamma = 0.99
 gae_lambda = 0.95
 clip = 0.2

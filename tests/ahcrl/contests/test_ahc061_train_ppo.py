@@ -839,3 +839,23 @@ def test_grpo_max_rel_mode_preserves_seed_weighting_and_global_scale() -> None:
 
     with pytest.raises(ValueError, match="grpo_mode"):
         parse_args(["--grpo-mode", "invalid"])
+
+
+def test_wsd_configs_decay_lr_in_final_phase() -> None:
+    configs_dir = Path("contests/ahc-061/configs")
+    wsd_configs = (
+        "ppo_modula.toml",
+        "ppo_modula_grpo.toml",
+        "ppo_rope_tokens.toml",
+        "ppo_rope_tokens_modula.toml",
+        "ppo_rope_tokens_modula_no_entropy.toml",
+    )
+    for name in wsd_configs:
+        args = parse_args(["--config", str(configs_dir / name)])
+        assert args.lr_schedule == "wsd"
+        assert args.lr_min_ratio < 1.0
+        stable_step = int(args.total_steps * 0.5)
+        decay_mid = int(args.total_steps * (1.0 - 0.5 * args.lr_decay_fraction))
+        assert _learning_rate(args, stable_step) == pytest.approx(args.lr)
+        assert _learning_rate(args, decay_mid) < args.lr
+        assert _learning_rate(args, args.total_steps) == pytest.approx(args.lr * args.lr_min_ratio)
