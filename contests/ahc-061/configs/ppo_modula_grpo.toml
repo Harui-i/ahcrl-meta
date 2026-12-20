@@ -20,9 +20,11 @@ artifact_dir = "contests/ahc-061/artifacts/ppo_modula_grpo"
 checkpoint_interval_updates = 40
 
 [ppo]
-# mass/sensitivity廃止前の全体更新RMSに合わせた定数lr。docs/modula_lr_migration.mdを参照。
-lr = 0.00088296365
+# WSD Stable LR tuned to 1/2 of the pre-WSD Modula LR (0.00088296365 / 2).
+lr = 0.000441481825
+lr_schedule = "wsd"
 lr_warmup = false
+lr_decay_fraction = 0.15
 lr_min_ratio = 1.0
 gamma = 0.99
 gae_lambda = 0.95
@@ -43,6 +45,7 @@ per_mu_reward_scale = true
 per_step_adv_norm = true
 adv_norm_floor = 0.02
 grpo_weight = 0.2
+grpo_mode = "max_rel"
 obs_norm = true
 obs_norm_epsilon = 1e-8
 

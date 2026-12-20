@@ -15,8 +15,10 @@ checkpoint_interval_updates = 40
 
 [ppo]
 lr = 0.0003
+lr_schedule = "wsd"
 lr_warmup = true
 lr_warmup_fraction = 0.04
+lr_decay_fraction = 0.15
 lr_min_ratio = 0.05
 gamma = 0.99
 gae_lambda = 0.95
@@ -38,6 +40,7 @@ per_mu_reward_scale = true
 per_step_adv_norm = true
 adv_norm_floor = 0.02
 grpo_weight = 0.2
+grpo_mode = "max_rel"
 obs_norm = true
 obs_norm_epsilon = 1e-8
 
