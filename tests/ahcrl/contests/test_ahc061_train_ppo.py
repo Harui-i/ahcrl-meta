@@ -370,6 +370,8 @@ def test_grpo_per_step_advantages_and_schedules() -> None:
             "--per-step-adv-norm",
             "--lr",
             "0.001",
+            "--lr-schedule",
+            "cosine",
             "--lr-warmup",
             "--lr-warmup-fraction",
             "0.1",
@@ -601,6 +603,8 @@ def test_resume_lr_linear_warmup_interpolates_from_previous_lr_to_schedule(tmp_p
             "200000000",
             "--lr",
             "0.00088296365",
+            "--lr-schedule",
+            "cosine",
             "--lr-min-ratio",
             "0.05",
             "--no-proximal-ewma",
@@ -631,6 +635,8 @@ def test_resume_lr_linear_warmup_interpolates_from_previous_lr_to_schedule(tmp_p
             "1500000000",
             "--lr",
             "0.00088296365",
+            "--lr-schedule",
+            "cosine",
             "--lr-min-ratio",
             "0.05",
         ]
@@ -674,7 +680,7 @@ def test_resume_preserves_legacy_defaults_for_missing_keys(tmp_path: Path) -> No
 
     fresh = parse_args([])
     assert fresh.per_mu_reward_scale is True
-    assert fresh.lr_schedule == "wsd"
+    assert fresh.lr_schedule == "power"
     assert fresh.grpo_mode == "max_rel"
 
     legacy = config_for_save(vars(fresh), runtime_keys=RUNTIME_KEYS)
@@ -695,7 +701,7 @@ def test_resume_preserves_legacy_defaults_for_missing_keys(tmp_path: Path) -> No
     (modern_dir / "config.json").write_text(json.dumps(modern))
     resumed_modern = parse_args(["--resume-dir", str(modern_dir)])
     assert resumed_modern.per_mu_reward_scale is True
-    assert resumed_modern.lr_schedule == "wsd"
+    assert resumed_modern.lr_schedule == "power"
     assert resumed_modern.grpo_mode == "max_rel"
 
 
@@ -841,21 +847,98 @@ def test_grpo_max_rel_mode_preserves_seed_weighting_and_global_scale() -> None:
         parse_args(["--grpo-mode", "invalid"])
 
 
-def test_wsd_configs_decay_lr_in_final_phase() -> None:
+def test_power_configs_decay_lr_monotonically() -> None:
     configs_dir = Path("contests/ahc-061/configs")
-    wsd_configs = (
+    power_configs = (
         "ppo_modula.toml",
         "ppo_modula_grpo.toml",
         "ppo_rope_tokens.toml",
         "ppo_rope_tokens_modula.toml",
         "ppo_rope_tokens_modula_no_entropy.toml",
     )
-    for name in wsd_configs:
+    for name in power_configs:
         args = parse_args(["--config", str(configs_dir / name)])
-        assert args.lr_schedule == "wsd"
+        assert args.lr_schedule == "power"
         assert args.lr_min_ratio < 1.0
-        stable_step = int(args.total_steps * 0.5)
-        decay_mid = int(args.total_steps * (1.0 - 0.5 * args.lr_decay_fraction))
-        assert _learning_rate(args, stable_step) == pytest.approx(args.lr)
-        assert _learning_rate(args, decay_mid) < args.lr
-        assert _learning_rate(args, args.total_steps) == pytest.approx(args.lr * args.lr_min_ratio)
+        warmup_steps = int(args.total_steps * args.lr_warmup_fraction) if args.lr_warmup else 0
+        mid_step = max(warmup_steps + 1, int(args.total_steps * 0.5))
+        lr_start = _learning_rate(args, warmup_steps)
+        lr_mid = _learning_rate(args, mid_step)
+        lr_end = _learning_rate(args, args.total_steps)
+        assert lr_start == pytest.approx(args.lr)
+        assert lr_start > lr_mid > lr_end >= args.lr * args.lr_min_ratio
+        if not args.lr_warmup:
+            extended = parse_args(
+                ["--config", str(configs_dir / name), "--total-steps", str(args.total_steps * 5)]
+            )
+            assert _learning_rate(extended, args.total_steps) == pytest.approx(lr_end)
+
+
+def test_power_learning_rate_schedule_is_horizon_free_and_supports_cooldown() -> None:
+    short = parse_args(
+        [
+            "--total-steps",
+            "200000000",
+            "--lr",
+            "0.001",
+            "--lr-schedule",
+            "power",
+            "--lr-power-t0",
+            "100000000",
+            "--lr-power-exponent",
+            "0.5",
+            "--lr-min-ratio",
+            "0.1",
+        ]
+    )
+    long = parse_args(
+        [
+            "--total-steps",
+            "2000000000",
+            "--lr",
+            "0.001",
+            "--lr-schedule",
+            "power",
+            "--lr-power-t0",
+            "100000000",
+            "--lr-power-exponent",
+            "0.5",
+            "--lr-min-ratio",
+            "0.1",
+        ]
+    )
+    # Identical LR at the same step regardless of total_steps.
+    for step in (0, 100_000_000, 200_000_000):
+        assert _learning_rate(short, step) == pytest.approx(_learning_rate(long, step))
+    assert _learning_rate(long, 0) == pytest.approx(0.001)
+    assert _learning_rate(long, 300_000_000) == pytest.approx(0.0005)
+    # Clamps to floor (0.001 * 0.1 = 0.0001) far out.
+    assert _learning_rate(long, 20_000_000_000) == pytest.approx(0.0001)
+
+    # Optional linear cooldown branch from an arbitrary checkpoint.
+    branch = parse_args(
+        [
+            "--total-steps",
+            "400000000",
+            "--lr",
+            "0.001",
+            "--lr-schedule",
+            "power",
+            "--lr-power-t0",
+            "100000000",
+            "--lr-power-exponent",
+            "0.5",
+            "--lr-decay-start-step",
+            "300000000",
+            "--lr-min-ratio",
+            "0.1",
+        ]
+    )
+    assert _learning_rate(branch, 300_000_000) == pytest.approx(0.0005)
+    assert _learning_rate(branch, 350_000_000) == pytest.approx(0.0003)
+    assert _learning_rate(branch, 400_000_000) == pytest.approx(0.0001)
+
+    with pytest.raises(ValueError, match="lr_power_t0"):
+        parse_args(["--lr-power-t0", "0"])
+    with pytest.raises(ValueError, match="lr_power_exponent"):
+        parse_args(["--lr-power-exponent", "0"])

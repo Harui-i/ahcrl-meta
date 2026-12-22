@@ -65,7 +65,7 @@ from .model import PPOModel, RunningObservationNormalizer
 ROOT = Path(__file__).resolve().parents[4]
 RL_TOOLS_MANIFEST = ROOT / "contests" / "ahc-061" / "rl-tools" / "Cargo.toml"
 MODEL_DTYPE = torch.bfloat16
-VALID_LR_SCHEDULES = ("cosine", "wsd")
+VALID_LR_SCHEDULES = ("cosine", "wsd", "power")
 VALID_GRPO_MODES = ("std", "max_rel")
 
 EPISODE_STEPS = 100
@@ -85,11 +85,13 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "device": "auto",
     "compile": True,
     "lr": 3e-4,
-    "lr_schedule": "wsd",
+    "lr_schedule": "power",
     "lr_warmup": False,
     "lr_warmup_fraction": 0.04,
     "lr_decay_fraction": 0.15,
     "lr_decay_start_step": None,
+    "lr_power_t0": 150_000_000,
+    "lr_power_exponent": 0.7,
     "lr_min_ratio": 1.0,
     "lr_resume_warmup_steps": 0,
     "lr_resume_warmup_start_step": None,
@@ -164,6 +166,8 @@ RESUME_ALLOWED_OVERRIDE_KEYS = {
     "lr_warmup_fraction",
     "lr_decay_fraction",
     "lr_decay_start_step",
+    "lr_power_t0",
+    "lr_power_exponent",
     "lr_min_ratio",
     "lr_resume_warmup_steps",
     "lr_resume_warmup_start_step",
@@ -1107,7 +1111,7 @@ def run_fixed_seed_evaluation(
 
 
 def _base_learning_rate(args: argparse.Namespace, global_step: int) -> float:
-    """Return the base learning rate at the current step (cosine or WSD)."""
+    """Return the base learning rate at the current step (cosine, WSD, or power-law)."""
     if not args.lr_warmup and args.lr_min_ratio >= 1.0:
         return float(args.lr)
     warmup_steps = args.total_steps * args.lr_warmup_fraction if args.lr_warmup else 0.0
@@ -1131,6 +1135,26 @@ def _base_learning_rate(args: argparse.Namespace, global_step: int) -> float:
         progress = min(max((global_step - decay_start) / decay_steps, 0.0), 1.0)
         factor = 1.0 - progress
         return float(args.lr * (args.lr_min_ratio + (1.0 - args.lr_min_ratio) * factor))
+    if schedule == "power":
+        t0 = float(getattr(args, "lr_power_t0", 150_000_000))
+        exponent = float(getattr(args, "lr_power_exponent", 0.7))
+        floor_lr = float(args.lr) * float(args.lr_min_ratio)
+
+        def _power_at(step: float) -> float:
+            elapsed = max(step - warmup_steps, 0.0)
+            lr_val = float(args.lr) * ((1.0 + elapsed / t0) ** (-exponent))
+            return max(floor_lr, lr_val)
+
+        decay_start_step = getattr(args, "lr_decay_start_step", None)
+        if decay_start_step is not None:
+            decay_start = max(warmup_steps, float(decay_start_step))
+            if global_step > decay_start:
+                decay_steps = float(args.total_steps) - decay_start
+                if decay_steps > 0.0:
+                    start_lr = _power_at(decay_start)
+                    progress = min(max((global_step - decay_start) / decay_steps, 0.0), 1.0)
+                    return float(start_lr + (floor_lr - start_lr) * progress)
+        return _power_at(float(global_step))
     if schedule != "cosine":
         raise ValueError(f"Unsupported lr_schedule: {schedule!r}")
     decay_steps = max(args.total_steps - warmup_steps, 1.0)
@@ -2319,6 +2343,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         and config["lr_warmup_fraction"] + config["lr_decay_fraction"] > 1.0
     ):
         raise ValueError("lr_warmup_fraction + lr_decay_fraction must be <= 1.0 for wsd")
+    if config["lr_power_t0"] <= 0:
+        raise ValueError("lr_power_t0 must be positive")
+    if not math.isfinite(config["lr_power_exponent"]) or config["lr_power_exponent"] <= 0.0:
+        raise ValueError("lr_power_exponent must be finite and positive")
     if not 0.0 < config["lr_min_ratio"] <= 1.0:
         raise ValueError("lr_min_ratio must be in (0, 1]")
     if config["lr_resume_warmup_steps"] < 0:
