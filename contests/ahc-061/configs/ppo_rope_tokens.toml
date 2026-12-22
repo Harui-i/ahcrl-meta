@@ -15,11 +15,12 @@ checkpoint_interval_updates = 40
 
 [ppo]
 lr = 0.0003
-lr_schedule = "wsd"
+lr_schedule = "power"
 lr_warmup = true
 lr_warmup_fraction = 0.04
-lr_decay_fraction = 0.15
-lr_min_ratio = 0.05
+lr_power_t0 = 150000000
+lr_power_exponent = 0.7
+lr_min_ratio = 0.025
 gamma = 0.99
 gae_lambda = 0.95
 clip = 0.2
