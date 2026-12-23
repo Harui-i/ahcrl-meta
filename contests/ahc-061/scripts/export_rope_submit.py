@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import heapq
 import math
+import re
 import struct
 import sys
+from collections import Counter
 from pathlib import Path
 
 import torch
@@ -18,6 +21,7 @@ from export_torchscript_submit import base91_encode  # noqa: E402
 
 SOURCE_LIMIT = 512 * 1024
 SCRIPTS = Path(__file__).resolve().parent
+HUFF_MAX_BITS = 15
 
 
 def pack_tensor(name: str, tensor: torch.Tensor) -> bytes:
@@ -36,6 +40,155 @@ def pack_tensor(name: str, tensor: torch.Tensor) -> bytes:
     for scale, row in zip(scales.numpy(), codes.numpy(), strict=True):
         packed += scale.tobytes() + row.tobytes()
     return bytes(packed)
+
+
+def huffman_compress(data: bytes) -> bytes:
+    """Losslessly compress bytes with 15-bit length-limited canonical Huffman coding."""
+    if not data:
+        return b"HF1\x00" + struct.pack("<I", 0) + bytes(256) + bytes(4)
+    counts = Counter(data)
+    lens = [0] * 256
+    if len(counts) == 1:
+        only_sym = next(iter(counts))
+        lens[only_sym] = 1
+    else:
+        heap: list[tuple[int, int, object]] = []
+        uid = 0
+        for sym, cnt in counts.items():
+            heapq.heappush(heap, (cnt, uid, sym))
+            uid += 1
+        while len(heap) > 1:
+            c1, _, n1 = heapq.heappop(heap)
+            c2, _, n2 = heapq.heappop(heap)
+            heapq.heappush(heap, (c1 + c2, uid, (n1, n2)))
+            uid += 1
+
+        def assign(node: object, depth: int) -> None:
+            if isinstance(node, int):
+                lens[node] = depth
+            else:
+                left, right = node  # type: ignore[misc]
+                assign(left, depth + 1)
+                assign(right, depth + 1)
+
+        assign(heap[0][2], 0)
+        # Enforce max code length <= HUFF_MAX_BITS via Kraft redistribution.
+        for s in range(256):
+            if lens[s] > HUFF_MAX_BITS:
+                lens[s] = HUFF_MAX_BITS
+        limit = 1 << HUFF_MAX_BITS
+        kraft = sum(1 << (HUFF_MAX_BITS - lv) for lv in lens if lv > 0)
+        while kraft > limit:
+            cand = min(
+                (s for s in range(256) if 0 < lens[s] < HUFF_MAX_BITS),
+                key=lambda s: (counts[s], -lens[s]),
+            )
+            kraft -= 1 << (HUFF_MAX_BITS - lens[cand] - 1)
+            lens[cand] += 1
+
+    codes = [0] * 256
+    code = 0
+    for length in range(1, HUFF_MAX_BITS + 1):
+        for s in range(256):
+            if lens[s] == length:
+                codes[s] = code
+                code += 1
+        code <<= 1
+
+    out = bytearray(b"HF1\x00" + struct.pack("<I", len(data)) + bytes(lens))
+    bitbuf = 0
+    nbits = 0
+    for byte in data:
+        lv = lens[byte]
+        bitbuf = (bitbuf << lv) | codes[byte]
+        nbits += lv
+        while nbits >= 8:
+            nbits -= 8
+            out.append((bitbuf >> nbits) & 0xFF)
+        bitbuf &= (1 << nbits) - 1
+    if nbits > 0:
+        out.append((bitbuf << (8 - nbits)) & 0xFF)
+    out.extend(b"\x00\x00\x00\x00")
+    return bytes(out)
+
+
+def huffman_decompress(src: bytes) -> bytes:
+    """Reference Python decoder mirroring C++ maybe_huff_decode()."""
+    if len(src) < 264 or src[:4] != b"HF1\x00":
+        return src
+    out_len = struct.unpack_from("<I", src, 4)[0]
+    lens = src[8:264]
+    lut = [0] * (1 << HUFF_MAX_BITS)
+    code = 0
+    for length in range(1, HUFF_MAX_BITS + 1):
+        for s in range(256):
+            if lens[s] == length:
+                base = code << (HUFF_MAX_BITS - length)
+                fill = 1 << (HUFF_MAX_BITS - length)
+                entry = (s << 4) | length
+                lut[base : base + fill] = [entry] * fill
+                code += 1
+        code <<= 1
+    out = bytearray()
+    buf = 0
+    nbits = 0
+    pos = 264
+    mask = (1 << HUFF_MAX_BITS) - 1
+    while len(out) < out_len:
+        while nbits < HUFF_MAX_BITS and pos < len(src):
+            buf = (buf << 8) | src[pos]
+            pos += 1
+            nbits += 8
+        entry = lut[(buf >> (nbits - HUFF_MAX_BITS)) & mask]
+        out.append(entry >> 4)
+        nbits -= entry & 15
+        buf &= (1 << nbits) - 1
+    return bytes(out)
+
+
+def _minify_cpp(code: str) -> str:
+    """Safely strip redundant C++ whitespace outside literals and preprocessor directives."""
+    placeholders: list[str] = []
+
+    def mask(m: re.Match[str]) -> str:
+        idx = len(placeholders)
+        placeholders.append(m.group(0))
+        return f"\x00STR{idx}\x00"
+
+    code = re.sub(r'R"([A-Za-z0-9_]*)\([\s\S]*?\)\1"', mask, code)
+    code = re.sub(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'', mask, code)
+    code = re.sub(r"//[^\n]*", "", code)
+    code = re.sub(r"/\*[\s\S]*?\*/", "", code)
+
+    out_lines: list[str] = []
+    buf: list[str] = []
+
+    def flush() -> None:
+        if not buf:
+            return
+        s = re.sub(r"[ \t]+", " ", " ".join(buf)).strip()
+        s = re.sub(r" *([{}();,\[\]?:]) *", r"\1", s)
+        s = re.sub(r" *([=<>!&|^~*%]) *", r"\1", s)
+        s = re.sub(r"(?<!\+) *\+ *(?!\+)", "+", s)
+        s = re.sub(r"(?<!-) *- *(?!-)", "-", s)
+        s = re.sub(r" */ *(?![/*])", "/", s)
+        out_lines.append(s)
+        buf.clear()
+
+    for line in code.splitlines():
+        st = line.strip()
+        if not st:
+            continue
+        if st.startswith("#"):
+            flush()
+            out_lines.append(st)
+        else:
+            buf.append(st)
+    flush()
+    res = "\n".join(out_lines) + "\n"
+    for i, val in enumerate(placeholders):
+        res = res.replace(f"\x00STR{i}\x00", val)
+    return res
 
 
 def render(
@@ -65,17 +218,23 @@ def render(
     endgame_value_prune: bool = False,
     two_step_max_m: int = 8,
     late_three_step_turn: int = 100,
-    u1_fast_beam_turns: int = 0,
-    u1_fast_beam_max_m: int = 2,
-    u1_beam_width: int = 32,
-    u1_beam_k: int = 6,
-    u1_beam_pw: float = 0.0,
+    m2_exact_last2: bool = False,
+    u1m2_dedicated: bool = False,
+    u1m2_horizon: int = 14,
+    u1m2_end_full: int = 18,
+    u1m2_target_ms: float = 1855.0,
+    u1m2_prior_w: float = 12.0,
+    compress_weights: bool = True,
 ) -> str:
+    payload = huffman_compress(weights) if compress_weights else weights
+    if compress_weights and huffman_decompress(payload) != weights:
+        raise RuntimeError("Huffman round-trip verification failed")
+
     # Reuse the existing AVX2 kernels, game implementation, feature encoder and protocol.
     cpp = render_pure_cpp_search(
-        base91_encode(weights),
+        base91_encode(payload),
         checkpoint_name="",
-        packed_size=len(weights),
+        packed_size=len(payload),
         pf_particles=pf_particles,
         channels=64,
         blocks=4,
@@ -131,6 +290,7 @@ def render(
         _compact_cpp((SCRIPTS / "rope_submit_model.inc").read_text()),
     )
     eg_val_prune = "true" if endgame_value_prune else "false"
+    m2_last2 = "true" if m2_exact_last2 else "false"
     std_table = [reward_std] * 35 if reward_std_table is None else reward_std_table
     std_table_literal = ", ".join(f"{v:.8g}" for v in std_table)
     extra_constants = (
@@ -145,12 +305,16 @@ def render(
         f"constexpr double SEARCH_ENDGAME_PW = {endgame_pw};\n"
         f"constexpr double SEARCH_ENDGAME_STEP_PW = {endgame_step_pw};\n"
         f"constexpr bool SEARCH_ENDGAME_VALUE_PRUNE = {eg_val_prune};\n"
-        f"constexpr int SEARCH_U1_FAST_BEAM_TURNS = {u1_fast_beam_turns};\n"
-        f"constexpr int SEARCH_U1_FAST_BEAM_MAX_M = {u1_fast_beam_max_m};\n"
-        f"constexpr int SEARCH_U1_BEAM_WIDTH = {u1_beam_width};\n"
-        f"constexpr int SEARCH_U1_BEAM_K = {u1_beam_k};\n"
-        f"constexpr double SEARCH_U1_BEAM_PW = {u1_beam_pw};\n"
+        f"constexpr bool SEARCH_M2_EXACT_LAST2 = {m2_last2};\n"
     )
+    if u1m2_dedicated:
+        extra_constants += (
+            "#define AHC061_U1M2_DEDICATED 1\n"
+            f"constexpr int SEARCH_U1M2_HORIZON = {u1m2_horizon};\n"
+            f"constexpr int SEARCH_U1M2_END_FULL = {u1m2_end_full};\n"
+            f"constexpr double SEARCH_U1M2_TARGET_MS = {u1m2_target_ms};\n"
+            f"constexpr double SEARCH_U1M2_PRIOR_W = {u1m2_prior_w};\n"
+        )
     if m8_pf_particles > 0:
         cpp = cpp.replace(
             "pfilters.emplace_back(PF_PARTICLES,",
@@ -158,11 +322,25 @@ def render(
             1,
         )
     replace("inline pair<int, int> d4_coord", "double official_score_f64", extra_constants)
-    replace(
-        "pair<int, int> choose_action",
-        "int main()",
-        _compact_cpp((SCRIPTS / "rope_submit_search.inc").read_text()) + "}\n",
-    )
+    search_inc = _compact_cpp((SCRIPTS / "rope_submit_search.inc").read_text())
+    if policy_tta == 1 and value_tta == 1:
+        d0 = search_inc.index("inline pair<int, int> d4_coord")
+        d1 = search_inc.index("vector<pair<int, int>> predict_opponent_moves")
+        simple_tta = (
+            "vector<float> forward_policy_tta(const PurePolicyValueModel& m,vector<float>& p,"
+            "const vector<float>& a,const vector<pair<int,int>>&,pair<int,int>){"
+            "++g_stats.policy;return m.forward_policy(p,a);}\n"
+            "float forward_value_tta(const PurePolicyValueModel& m,vector<float>& p,"
+            "const array<float,MAX_PLAYERS*5>& cf,pair<int,int>){"
+            "++g_stats.value;return m.forward_value(p,cf);}\n"
+        )
+        search_inc = search_inc[:d0] + simple_tta + search_inc[d1:]
+    if u1m2_dedicated:
+        u1m2_inc = _compact_cpp((SCRIPTS / "u1m2_search.inc").read_text())
+        m2_pos = search_inc.index("vector<pair<double, pair<int, int>>> m2_top_opp_moves")
+        search_inc = search_inc[:m2_pos] + u1m2_inc + search_inc[m2_pos:]
+
+    replace("pair<int, int> choose_action", "int main()", search_inc + "}\n")
     replace(
         "if constexpr (SEARCH_LOG_STATS)",
         "return 0;",
@@ -178,6 +356,8 @@ cerr << "SEARCH_STATS"
 #endif
 """,
     )
+    if len(cpp.encode("ascii")) > SOURCE_LIMIT:
+        cpp = _minify_cpp(cpp)
     return cpp
 
 
@@ -206,16 +386,22 @@ def main() -> None:
     parser.add_argument("--endgame-value-prune", action="store_true")
     parser.add_argument("--two-step-max-m", type=int, default=8)
     parser.add_argument("--late-three-step-turn", type=int, default=100)
-    parser.add_argument("--u1-fast-beam-turns", type=int, default=0)
-    parser.add_argument("--u1-fast-beam-max-m", type=int, default=2)
-    parser.add_argument("--u1-beam-width", type=int, default=32)
-    parser.add_argument("--u1-beam-k", type=int, default=6)
-    parser.add_argument("--u1-beam-pw", type=float, default=0.0)
+    parser.add_argument("--m2-exact-last2", action="store_true")
+    parser.add_argument("--u1m2-valnet", type=Path, default=None)
+    parser.add_argument("--u1m2-polnet", type=Path, default=None)
+    parser.add_argument("--u1m2-horizon", type=int, default=14)
+    parser.add_argument("--u1m2-end-full", type=int, default=18)
+    parser.add_argument("--u1m2-target-ms", type=float, default=1855.0)
+    parser.add_argument("--u1m2-prior-w", type=float, default=12.0)
+    parser.add_argument("--no-compress", action="store_true")
     args = parser.parse_args()
     if args.two_step_k >= 2 and args.top_k < 2:
         parser.error("--two-step-k >= 2 requires --top-k >= 2")
     if args.m8_pf_particles < 0:
         parser.error("--m8-pf-particles must be >= 0")
+    if (args.u1m2_valnet is None) != (args.u1m2_polnet is None):
+        parser.error("--u1m2-valnet and --u1m2-polnet must be provided together")
+
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     config = argparse.Namespace(**checkpoint["config"])
     if (config.model_channels, config.model_blocks, config.model_token_heads) != (64, 4, 2):
@@ -247,14 +433,20 @@ def main() -> None:
         reward_std = max(math.sqrt(stats["m2"] / stats["count"]), stats["epsilon"])
         reward_std_table = [reward_std] * 35
     mean, invstd = normalizer.effective_affine()
-    weights = b"".join(
-        pack_tensor(name, tensor)
-        for name, tensor in (
-            *model.named_parameters(),
-            ("obs_mean", mean.flatten()),
-            ("obs_invstd", invstd.flatten()),
-        )
-    )
+    tensor_items: list[tuple[str, torch.Tensor]] = [
+        *model.named_parameters(),
+        ("obs_mean", mean.flatten()),
+        ("obs_invstd", invstd.flatten()),
+    ]
+    u1m2_dedicated = args.u1m2_valnet is not None and args.u1m2_polnet is not None
+    if args.u1m2_valnet is not None and args.u1m2_polnet is not None:
+        val_sd = torch.load(args.u1m2_valnet, map_location="cpu", weights_only=False)
+        pol_sd = torch.load(args.u1m2_polnet, map_location="cpu", weights_only=False)
+        for name, tensor in val_sd.items():
+            tensor_items.append((name, tensor))
+        for name, tensor in pol_sd.items():
+            tensor_items.append((name, tensor))
+    weights = b"".join(pack_tensor(name, tensor) for name, tensor in tensor_items)
 
     source = render(
         weights,
@@ -282,18 +474,23 @@ def main() -> None:
         endgame_value_prune=args.endgame_value_prune,
         two_step_max_m=args.two_step_max_m,
         late_three_step_turn=args.late_three_step_turn,
-        u1_fast_beam_turns=args.u1_fast_beam_turns,
-        u1_fast_beam_max_m=args.u1_fast_beam_max_m,
-        u1_beam_width=args.u1_beam_width,
-        u1_beam_k=args.u1_beam_k,
-        u1_beam_pw=args.u1_beam_pw,
+        m2_exact_last2=args.m2_exact_last2,
+        u1m2_dedicated=u1m2_dedicated,
+        u1m2_horizon=args.u1m2_horizon,
+        u1m2_end_full=args.u1m2_end_full,
+        u1m2_target_ms=args.u1m2_target_ms,
+        u1m2_prior_w=args.u1m2_prior_w,
+        compress_weights=not args.no_compress,
     )
     encoded = source.encode("ascii")
     if len(encoded) > SOURCE_LIMIT:
         parser.error(f"source is {len(encoded)} bytes, over the {SOURCE_LIMIT}-byte limit")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(encoded)
-    print(f"{args.output}: {len(encoded)} bytes ({len(encoded) / 1024:.1f} KiB)")
+    print(
+        f"{args.output}: {len(encoded)} bytes ({len(encoded) / 1024:.2f} KiB), "
+        f"headroom={SOURCE_LIMIT - len(encoded)} bytes"
+    )
 
 
 if __name__ == "__main__":
