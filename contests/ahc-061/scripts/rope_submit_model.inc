@@ -288,7 +288,46 @@ struct PolicyHead {
     }
 };
 
-TensorMap read_tensors(const vector<unsigned char>& blob) {
+vector<unsigned char> maybe_huff_decode(const vector<unsigned char>& src) {
+    if (src.size() < 264 || src[0] != 'H' || src[1] != 'F' || src[2] != '1' || src[3] != 0) return src;
+    uint32_t out_len = 0;
+    memcpy(&out_len, src.data() + 4, 4);
+    const unsigned char* lens = src.data() + 8;
+    constexpr int MAX_BITS = 15;
+    vector<uint16_t> lut(1u << MAX_BITS, 0);
+    uint32_t code = 0;
+    for (int len = 1; len <= MAX_BITS; ++len) {
+        for (int s = 0; s < 256; ++s) {
+            if (lens[s] == len) {
+                uint32_t base = code << (MAX_BITS - len);
+                uint32_t fill = 1u << (MAX_BITS - len);
+                uint16_t entry = static_cast<uint16_t>((s << 4) | len);
+                for (uint32_t k = 0; k < fill; ++k) lut[base + k] = entry;
+                ++code;
+            }
+        }
+        code <<= 1;
+    }
+    vector<unsigned char> out;
+    out.reserve(out_len);
+    uint64_t buf = 0;
+    int nbits = 0;
+    size_t pos = 264;
+    while (out.size() < out_len) {
+        while (nbits < MAX_BITS && pos < src.size()) {
+            buf = (buf << 8) | src[pos++];
+            nbits += 8;
+        }
+        uint32_t peek = static_cast<uint32_t>((buf >> (nbits - MAX_BITS)) & ((1u << MAX_BITS) - 1));
+        uint16_t e = lut[peek];
+        out.push_back(static_cast<unsigned char>(e >> 4));
+        nbits -= (e & 15);
+    }
+    return out;
+}
+
+TensorMap read_tensors(const vector<unsigned char>& raw_blob) {
+    const vector<unsigned char> blob = maybe_huff_decode(raw_blob);
     TensorMap tensors;
     size_t offset = 0;
     auto read = [&](auto& output) {
@@ -334,6 +373,7 @@ struct PurePolicyValueModel {
     PolicyHead policy_head;
     Linear value_hidden, value_out;
     vector<float> mean, invstd;
+    TensorMap u1m2_tensors;
 
     explicit PurePolicyValueModel(const vector<unsigned char>& blob)
         : PurePolicyValueModel(read_tensors(blob)) {}
@@ -342,7 +382,11 @@ struct PurePolicyValueModel {
         : policy(tensors, "policy.backbone", false), value(tensors, "value.backbone", true),
           policy_head(tensors), value_hidden(tensors, "value.head.0", WIDTH, WIDTH),
           value_out(tensors, "value.head.2", WIDTH, 1),
-          mean(tensors.at("obs_mean")), invstd(tensors.at("obs_invstd")) {}
+          mean(tensors.at("obs_mean")), invstd(tensors.at("obs_invstd")) {
+        for (const auto& [k, v] : tensors) {
+            if (k.size() >= 2 && k[0] == 'u' && k[1] == '1') u1m2_tensors.emplace(k, v);
+        }
+    }
 
     void normalize(vector<float>& p) const {
         for (int c = 0; c < NUM_PLANES; ++c)

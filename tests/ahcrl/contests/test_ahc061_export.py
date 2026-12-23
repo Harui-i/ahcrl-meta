@@ -321,3 +321,34 @@ def test_qat_fake_quantize_matches_exporter_cutoff_and_q8_names() -> None:
         pass
     else:
         raise AssertionError("expected ValueError for blend on direct_final_score checkpoint")
+
+
+def test_rope_export_huffman_roundtrip_and_u1m2_render() -> None:
+    rope_exporter = _load_script("export_rope_submit.py", "ahc061_rope_exporter")
+
+    # Test empty, single-symbol, skewed-frequency (>15-bit Kraft cap), and random payloads
+    skewed = b"\x00" * 40000 + bytes(range(256)) + b"\x01" * 10000 + b"\x02" * 5000
+    for payload in (b"", b"A" * 128, bytes(range(256)) * 10, skewed):
+        comp = rope_exporter.huffman_compress(payload)
+        assert comp[:4] == b"HF1\x00"
+        assert rope_exporter.huffman_decompress(comp) == payload
+    assert len(rope_exporter.huffman_compress(skewed)) < len(skewed)
+
+    rendered = rope_exporter.render(
+        b"dummy_weights_blob" * 32,
+        gamma=1.0,
+        reward_std=0.07,
+        time_limit_ms=1750,
+        pf_particles=64,
+        policy_tta=1,
+        value_tta=1,
+        m2_exact_last2=True,
+        u1m2_dedicated=True,
+        u1m2_horizon=14,
+        u1m2_end_full=18,
+    )
+    assert "#define AHC061_U1M2_DEDICATED 1" in rendered
+    assert "constexpr int SEARCH_U1M2_HORIZON = 14;" in rendered
+    assert "u1m2::exact_last2" in rendered
+    assert "maybe_huff_decode" in rendered
+    assert "apply_d4_planes" not in rendered

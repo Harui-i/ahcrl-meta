@@ -181,126 +181,81 @@ pair<int, int> endgame_beam_search(
     return best == beam.end() ? root_candidates.front() : root_candidates[best->root_idx];
 }
 
-inline pair<int, int> fast_opp_move(const State& st, int p, const Particle& mp) {
-    auto cands = get_candidates(st, p);
-    if (cands.empty()) return st.pos[p];
-    double best = -1.0;
+vector<pair<double, pair<int, int>>> m2_top_opp_moves(
+    const State& st, const ParticleFilterSmc& pf, int max_k, double min_prob = 0.01, int max_p = 512
+) {
+    auto cands = get_candidates(st, 1);
+    if (cands.empty()) return {{1.0, st.pos[1]}};
+    const auto dist = pf.predictive_distribution(st, 1, max_p);
+    vector<pair<double, pair<int, int>>> items;
+    items.reserve(cands.size());
+    for (auto xy : cands) {
+        items.push_back({static_cast<double>(dist[xy.first * N + xy.second]), xy});
+    }
+    sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    vector<pair<double, pair<int, int>>> out;
+    double wsum = 0.0;
+    const int lim = min(max_k, static_cast<int>(items.size()));
+    for (int i = 0; i < lim; ++i) {
+        if (i > 0 && items[i].first < min_prob) break;
+        out.push_back(items[i]);
+        wsum += items[i].first;
+    }
+    if (wsum <= 0.0) return {{1.0, items[0].second}};
+    for (auto& kv : out) kv.first /= wsum;
+    return out;
+}
+
+double m2_exact_last1_val(
+    const State& st, const vector<pair<double, pair<int, int>>>& opps, pair<int, int> my_mv
+) {
+    vector<pair<int, int>> mv(2);
+    mv[0] = my_mv;
+    double ev = 0.0;
+    for (const auto& [w, omv] : opps) {
+        mv[1] = omv;
+        ev += w * official_score_f64(simulate_step(st, mv));
+    }
+    return ev;
+}
+
+pair<int, int> m2_exact_last2_search(const State& st, const ParticleFilterSmc& pf) {
+    auto cands = get_candidates(st, 0);
+    if (cands.size() <= 1) return cands.empty() ? st.pos[0] : cands.front();
+    const int rem = T - st.turn;
     pair<int, int> best_mv = cands.front();
-    for (auto [x, y] : cands) {
-        const int o = st.owner[x][y];
-        double w = 0.0;
-        if (o == -1) w = mp.wa;
-        else if (o == p) w = (st.level[x][y] < st.u) ? mp.wb : 0.0;
-        else w = (st.level[x][y] == 1) ? mp.wc : mp.wd;
-        const double sc = w * st.values[x][y];
-        if (sc > best) {
-            best = sc;
-            best_mv = {x, y};
+    double best_ev = -numeric_limits<double>::infinity();
+    if (rem <= 1) {
+        const auto opps1 = m2_top_opp_moves(st, pf, HW, 0.002, 1024);
+        for (auto mv0 : cands) {
+            const double ev = m2_exact_last1_val(st, opps1, mv0);
+            if (ev > best_ev) { best_ev = ev; best_mv = mv0; }
         }
+        return best_mv;
+    }
+    const auto opps = m2_top_opp_moves(st, pf, 6, 0.02, 512);
+    vector<ParticleFilterSmc> next_pfs(opps.size(), pf);
+    for (size_t j = 0; j < opps.size(); ++j) next_pfs[j].update(st, 1, opps[j].second);
+    vector<pair<int, int>> mv(2);
+    for (auto mv0 : cands) {
+        mv[0] = mv0;
+        double ev = 0.0;
+        for (size_t j = 0; j < opps.size(); ++j) {
+            mv[1] = opps[j].second;
+            const State ch = simulate_step(st, mv);
+            auto c2 = get_candidates(ch, 0);
+            if (c2.empty()) c2.push_back(ch.pos[0]);
+            const auto opps2 = m2_top_opp_moves(ch, next_pfs[j], 12, 0.005, 256);
+            double b2 = -numeric_limits<double>::infinity();
+            for (auto m2 : c2) {
+                const double v2 = m2_exact_last1_val(ch, opps2, m2);
+                if (v2 > b2) b2 = v2;
+            }
+            ev += opps[j].first * b2;
+        }
+        if (ev > best_ev) { best_ev = ev; best_mv = mv0; }
     }
     return best_mv;
-}
-
-inline uint64_t fast_state_hash(const State& st) {
-    uint64_t h = 14695981039346656037ULL;
-    for (int r = 0; r < N; ++r) {
-        for (int c = 0; c < N; ++c) {
-            h ^= static_cast<uint64_t>(st.owner[r][c] + 2);
-            h *= 1099511628211ULL;
-        }
-    }
-    for (int p = 0; p < st.m; ++p) {
-        h ^= static_cast<uint64_t>(st.pos[p].first * 10 + st.pos[p].second + 1);
-        h *= 1099511628211ULL;
-    }
-    return h;
-}
-
-inline vector<pair<int, int>> u1_top_heuristic_moves(const State& st, int max_k) {
-    auto cands = get_candidates(st, 0);
-    if (cands.empty()) return {st.pos[0]};
-    if (static_cast<int>(cands.size()) <= max_k) return cands;
-    int pscores[MAX_PLAYERS]{};
-    for (int r = 0; r < N; ++r)
-        for (int c = 0; c < N; ++c)
-            if (st.owner[r][c] >= 0) pscores[st.owner[r][c]] += st.values[r][c] * st.level[r][c];
-    int top_opp = 1;
-    for (int p = 2; p < st.m; ++p)
-        if (pscores[p] > pscores[top_opp]) top_opp = p;
-    auto hscore = [&](pair<int, int> mv) {
-        const int o = st.owner[mv.first][mv.second];
-        const double v = st.values[mv.first][mv.second];
-        if (o == top_opp) return 2.2 * v;
-        if (o > 0) return 1.3 * v;
-        if (o == -1) return 1.0 * v;
-        return 0.01 * v;
-    };
-    partial_sort(cands.begin(), cands.begin() + max_k, cands.end(),
-                 [&](auto a, auto b) { return hscore(a) > hscore(b); });
-    cands.resize(max_k);
-    return cands;
-}
-
-pair<int, int> u1_fast_beam_search(
-    const State& st, const vector<ParticleFilterSmc>& pfilters,
-    const vector<pair<int, int>>& root_candidates, int root_count, const vector<float>& root_logits
-) {
-    struct FastNode {
-        State st;
-        int root_idx;
-        double score;
-        uint64_t hash;
-    };
-    vector<Particle> mp(st.m);
-    for (int p = 1; p < st.m; ++p) mp[p] = pfilters[p - 1].mean();
-    const double reward_scale = 100000.0 * SEARCH_REWARD_STD_TABLE[(st.u - 1) * 7 + (st.m - 2)];
-    vector<pair<int, int>> root_moves(st.m);
-    for (int p = 1; p < st.m; ++p) root_moves[p] = fast_opp_move(st, p, mp[p]);
-
-    vector<FastNode> beam;
-    beam.reserve(root_count);
-    for (int i = 0; i < root_count; ++i) {
-        root_moves[0] = root_candidates[i];
-        State child = simulate_step(st, root_moves);
-        const double sc = round(official_score_f64(child)) / reward_scale
-            + SEARCH_U1_BEAM_PW * root_logits[root_candidates[i].first * N + root_candidates[i].second];
-        const uint64_t h = fast_state_hash(child);
-        beam.push_back({move(child), i, sc, h});
-    }
-    while (!beam.empty() && beam.front().st.turn < T) {
-        const double elapsed = chrono::duration<double, milli>(chrono::steady_clock::now() - g_start_time).count();
-        if (elapsed + 20.0 >= SEARCH_TIME_LIMIT_MS) break;
-        vector<FastNode> next_beam;
-        next_beam.reserve(beam.size() * SEARCH_U1_BEAM_K);
-        for (const auto& node : beam) {
-            auto cands = u1_top_heuristic_moves(node.st, SEARCH_U1_BEAM_K);
-            vector<pair<int, int>> mv(st.m);
-            for (int p = 1; p < st.m; ++p) mv[p] = fast_opp_move(node.st, p, mp[p]);
-            const double rbonus = SEARCH_U1_BEAM_PW
-                * root_logits[root_candidates[node.root_idx].first * N + root_candidates[node.root_idx].second];
-            for (auto cand : cands) {
-                mv[0] = cand;
-                State nxt = simulate_step(node.st, mv);
-                const double sc = round(official_score_f64(nxt)) / reward_scale + rbonus;
-                const uint64_t h = fast_state_hash(nxt);
-                next_beam.push_back({move(nxt), node.root_idx, sc, h});
-            }
-        }
-        sort(next_beam.begin(), next_beam.end(),
-             [](const FastNode& a, const FastNode& b) { return a.score > b.score; });
-        vector<FastNode> dedup;
-        dedup.reserve(min(static_cast<int>(next_beam.size()), SEARCH_U1_BEAM_WIDTH));
-        unordered_map<uint64_t, bool> seen;
-        seen.reserve(SEARCH_U1_BEAM_WIDTH * 2);
-        for (auto& nd : next_beam) {
-            if (seen.emplace(nd.hash, true).second) {
-                dedup.push_back(move(nd));
-                if (static_cast<int>(dedup.size()) >= SEARCH_U1_BEAM_WIDTH) break;
-            }
-        }
-        beam = move(dedup);
-    }
-    return beam.empty() ? root_candidates.front() : root_candidates[beam.front().root_idx];
 }
 
 pair<int, int> choose_action(
@@ -308,6 +263,13 @@ pair<int, int> choose_action(
 ) {
     auto candidates = get_candidates(st, 0);
     if (candidates.size() <= 1) return candidates.empty() ? st.pos[0] : candidates.front();
+#ifdef AHC061_U1M2_DEDICATED
+    if (st.u == 1 && st.m == 2) {
+        ++g_stats.one_ply;
+        if ((T - st.turn) <= 2) return u1m2::exact_last2(model, st, pfilters[0]);
+        return u1m2::search_u1m2(model, st, pfilters);
+    }
+#endif
 
     auto [planes, af] = encode(st, candidates, pfilters);
     const auto logits = forward_policy_tta(model, planes, af, candidates, st.pos[0]);
@@ -322,16 +284,10 @@ pair<int, int> choose_action(
         return candidates.front();
     }
 
-    if constexpr (SEARCH_U1_FAST_BEAM_TURNS >= 2) {
-        if (st.u == 1 && st.m <= SEARCH_U1_FAST_BEAM_MAX_M
-            && (T - st.turn) >= 2 && (T - st.turn) <= SEARCH_U1_FAST_BEAM_TURNS) {
+    if constexpr (SEARCH_M2_EXACT_LAST2) {
+        if (st.m == 2 && (T - st.turn) <= 2) {
             ++g_stats.one_ply;
-            const int rc = min(max(count, 8), static_cast<int>(candidates.size()));
-            if (rc > count) {
-                partial_sort(candidates.begin() + count, candidates.begin() + rc, candidates.end(),
-                             [&](auto a, auto b) { return logit(a) > logit(b); });
-            }
-            return u1_fast_beam_search(st, pfilters, candidates, rc, logits);
+            return m2_exact_last2_search(st, pfilters[0]);
         }
     }
 
