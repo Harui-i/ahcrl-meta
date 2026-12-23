@@ -36,33 +36,43 @@ struct ValNet {
     }
 
     inline float run(const float* x) const {
-        alignas(32) float h1[VH1];
-#ifdef __AVX2__
-        __m256 a0 = _mm256_load_ps(b1), a1 = _mm256_load_ps(b1 + 8), a2 = _mm256_load_ps(b1 + 16);
-        __m256 a3 = _mm256_load_ps(b1 + 24), a4 = _mm256_load_ps(b1 + 32), a5 = _mm256_load_ps(b1 + 40);
+        alignas(64) float h1[VH1];
+#if defined(__AVX512F__) || defined(__AVX2__)
+#define L8 _mm256_load_ps
+#define F8 _mm256_fmadd_ps
+#define X8 _mm256_max_ps
+#ifdef __AVX512F__
+        __m512 a0 = _mm512_loadu_ps(b1), a1 = _mm512_loadu_ps(b1 + 16), a2 = _mm512_loadu_ps(b1 + 32);
+        for (int i = 0; i < NF; ++i) {
+            __m512 xi = _mm512_set1_ps(x[i]);
+            a0 = _mm512_fmadd_ps(xi, _mm512_loadu_ps(w1[i]), a0);
+            a1 = _mm512_fmadd_ps(xi, _mm512_loadu_ps(w1[i] + 16), a1);
+            a2 = _mm512_fmadd_ps(xi, _mm512_loadu_ps(w1[i] + 32), a2);
+        }
+        __m512 z5 = _mm512_setzero_ps();
+        _mm512_store_ps(h1, _mm512_max_ps(a0, z5));
+        _mm512_store_ps(h1 + 16, _mm512_max_ps(a1, z5));
+        _mm512_store_ps(h1 + 32, _mm512_max_ps(a2, z5));
+#else
+        __m256 a0 = L8(b1), a1 = L8(b1 + 8), a2 = L8(b1 + 16), a3 = L8(b1 + 24), a4 = L8(b1 + 32), a5 = L8(b1 + 40);
         for (int i = 0; i < NF; ++i) {
             __m256 xi = _mm256_set1_ps(x[i]);
-            a0 = _mm256_fmadd_ps(xi, _mm256_load_ps(w1[i]), a0);
-            a1 = _mm256_fmadd_ps(xi, _mm256_load_ps(w1[i] + 8), a1);
-            a2 = _mm256_fmadd_ps(xi, _mm256_load_ps(w1[i] + 16), a2);
-            a3 = _mm256_fmadd_ps(xi, _mm256_load_ps(w1[i] + 24), a3);
-            a4 = _mm256_fmadd_ps(xi, _mm256_load_ps(w1[i] + 32), a4);
-            a5 = _mm256_fmadd_ps(xi, _mm256_load_ps(w1[i] + 40), a5);
+            a0 = F8(xi, L8(w1[i]), a0); a1 = F8(xi, L8(w1[i] + 8), a1); a2 = F8(xi, L8(w1[i] + 16), a2);
+            a3 = F8(xi, L8(w1[i] + 24), a3); a4 = F8(xi, L8(w1[i] + 32), a4); a5 = F8(xi, L8(w1[i] + 40), a5);
         }
-        __m256 z = _mm256_setzero_ps();
-        _mm256_store_ps(h1, _mm256_max_ps(a0, z)); _mm256_store_ps(h1 + 8, _mm256_max_ps(a1, z));
-        _mm256_store_ps(h1 + 16, _mm256_max_ps(a2, z)); _mm256_store_ps(h1 + 24, _mm256_max_ps(a3, z));
-        _mm256_store_ps(h1 + 32, _mm256_max_ps(a4, z)); _mm256_store_ps(h1 + 40, _mm256_max_ps(a5, z));
-        __m256 c0 = _mm256_load_ps(b2), c1 = _mm256_load_ps(b2 + 8), c2 = _mm256_load_ps(b2 + 16);
+        __m256 za = _mm256_setzero_ps();
+        _mm256_store_ps(h1, X8(a0, za)); _mm256_store_ps(h1 + 8, X8(a1, za)); _mm256_store_ps(h1 + 16, X8(a2, za));
+        _mm256_store_ps(h1 + 24, X8(a3, za)); _mm256_store_ps(h1 + 32, X8(a4, za)); _mm256_store_ps(h1 + 40, X8(a5, za));
+#endif
+        __m256 z = _mm256_setzero_ps(), c0 = L8(b2), c1 = L8(b2 + 8), c2 = L8(b2 + 16);
         for (int i = 0; i < VH1; ++i) {
             __m256 hi = _mm256_set1_ps(h1[i]);
-            c0 = _mm256_fmadd_ps(hi, _mm256_load_ps(w2[i]), c0);
-            c1 = _mm256_fmadd_ps(hi, _mm256_load_ps(w2[i] + 8), c1);
-            c2 = _mm256_fmadd_ps(hi, _mm256_load_ps(w2[i] + 16), c2);
+            c0 = F8(hi, L8(w2[i]), c0); c1 = F8(hi, L8(w2[i] + 8), c1); c2 = F8(hi, L8(w2[i] + 16), c2);
         }
-        __m256 d = _mm256_fmadd_ps(_mm256_max_ps(c0, z), _mm256_load_ps(w3),
-                   _mm256_fmadd_ps(_mm256_max_ps(c1, z), _mm256_load_ps(w3 + 8),
-                                   _mm256_mul_ps(_mm256_max_ps(c2, z), _mm256_load_ps(w3 + 16))));
+        __m256 d = F8(X8(c0, z), L8(w3), F8(X8(c1, z), L8(w3 + 8), _mm256_mul_ps(X8(c2, z), L8(w3 + 16))));
+#undef L8
+#undef F8
+#undef X8
         __m128 lo = _mm_add_ps(_mm256_castps256_ps128(d), _mm256_extractf128_ps(d, 1));
         lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
         return b3 + _mm_cvtss_f32(_mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1)));
@@ -99,11 +109,14 @@ struct PolNet {
     inline float dot_relu(const float* bx, const float* sr) const {
 #ifdef __AVX2__
         __m256 z = _mm256_setzero_ps();
-        __m256 a0 = _mm256_max_ps(_mm256_add_ps(_mm256_load_ps(bx), _mm256_load_ps(sr)), z);
-        __m256 a1 = _mm256_max_ps(_mm256_add_ps(_mm256_load_ps(bx + 8), _mm256_load_ps(sr + 8)), z);
-        __m256 a2 = _mm256_max_ps(_mm256_add_ps(_mm256_load_ps(bx + 16), _mm256_load_ps(sr + 16)), z);
-        __m256 d = _mm256_fmadd_ps(a0, _mm256_load_ps(wo),
-                   _mm256_fmadd_ps(a1, _mm256_load_ps(wo + 8), _mm256_mul_ps(a2, _mm256_load_ps(wo + 16))));
+#define L8 _mm256_load_ps
+#define X8 _mm256_max_ps
+        __m256 a0 = X8(_mm256_add_ps(L8(bx), L8(sr)), z);
+        __m256 a1 = X8(_mm256_add_ps(L8(bx + 8), L8(sr + 8)), z);
+        __m256 a2 = X8(_mm256_add_ps(L8(bx + 16), L8(sr + 16)), z);
+        __m256 d = _mm256_fmadd_ps(a0, L8(wo), _mm256_fmadd_ps(a1, L8(wo + 8), _mm256_mul_ps(a2, L8(wo + 16))));
+#undef L8
+#undef X8
         __m128 lo = _mm_add_ps(_mm256_castps256_ps128(d), _mm256_extractf128_ps(d, 1));
         lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
         return _mm_cvtss_f32(_mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1)));
@@ -553,8 +566,11 @@ struct TNode {
         }
         float mx = prior[1], totp = 0.0f; prior[0] = 0.22f;
         for (int j = 1; j < K_TREE; ++j) if (a[j] >= 0) { prior[j] = expf((prior[j] - mx) * 0.8f); totp += prior[j]; }
-        if (totp > 0.0f) for (int j = 1; j < K_TREE; ++j) if (a[j] >= 0) prior[j] *= (1.0f - prior[0]) / totp;
-        else prior[0] = 1.0f;
+        if (totp > 0.0f) {
+            for (int j = 1; j < K_TREE; ++j) if (a[j] >= 0) prior[j] *= (1.0f - prior[0]) / totp;
+        } else {
+            prior[0] = 1.0f;
+        }
     }
 
     inline int choose(const BState& s, int pred1, int def, int dep, float scale) {
@@ -687,7 +703,7 @@ pair<int, int> search_u1m2(const PurePolicyValueModel& model, const State& st, c
     const double strength = (1000.0 / (bs.sc[1] + left * 125.0 + 1850.0)) * SEARCH_U1M2_PRIOR_W * min(1.0, d * 0.16);
     for (auto& c : kept) c.score = double(c.logit) * strength;
 
-    const double now_ms = chrono::duration<double, milli>(chrono::steady_clock::now() - g_start_time).count();
+    const double now_ms = elapsed_ms();
     double rem_shares = 0.0;
     for (int t = st.turn; t < T - 2; ++t) rem_shares += turn_share(t);
     double budget_ms = max(1.0, (SEARCH_U1M2_TARGET_MS - now_ms) * (turn_share(st.turn) / max(0.1, rem_shares)));
@@ -711,7 +727,7 @@ pair<int, int> search_u1m2(const PurePolicyValueModel& model, const State& st, c
                 kept[i].score += double(simulate_rollout(bs, kept[i].idx, a1, pred1, is_rand, par, seed, d, left));
             sims += n;
             if ((sims * d >= 128 || k > 0) && (n * d >= 80 || (k & 3) == 0)) {
-                if (chrono::duration<double, milli>(chrono::steady_clock::now() - g_start_time).count() >= until) break;
+                if (elapsed_ms() >= until) break;
             }
         }
         sort(kept.begin(), kept.begin() + n, [](const Cand& a, const Cand& b) { return a.score > b.score; });
