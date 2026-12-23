@@ -346,9 +346,42 @@ def test_rope_export_huffman_roundtrip_and_u1m2_render() -> None:
         u1m2_dedicated=True,
         u1m2_horizon=14,
         u1m2_end_full=18,
+        child_pf_particles=512,
     )
     assert "#define AHC061_U1M2_DEDICATED 1" in rendered
     assert "constexpr int SEARCH_U1M2_HORIZON = 14;" in rendered
+    assert "constexpr int SEARCH_CHILD_PF_PARTICLES = 512;" in rendered
     assert "u1m2::exact_last2" in rendered
     assert "maybe_huff_decode" in rendered
+    assert "fast_exp_avx2" in rendered
+    assert "compact_filters" in rendered
     assert "apply_d4_planes" not in rendered
+    assert "#define AHC061_MC_HYB 1" not in rendered
+
+    rendered_mc = rope_exporter.render(
+        b"dummy_weights_blob" * 32,
+        gamma=1.0,
+        reward_std=0.07,
+        time_limit_ms=1835,
+        pf_particles=64,
+        policy_tta=1,
+        value_tta=2,
+        mc_min_u=3,
+        mc_min_m=6,
+        mc_samples=6,
+        mc_endgame_turns=3,
+        mc_two_step_k=2,
+        mc_two_step_samples=2,
+        mc_two_step_weight=0.5,
+    )
+    assert "#define AHC061_MC_HYB 1" in rendered_mc
+    assert "constexpr int SEARCH_MC_SAMPLES = 6;" in rendered_mc
+    assert "forward_value_orient" in rendered_mc
+    assert "mc_hyb_search" in rendered_mc
+    # Ensure rotated copy runs before in-place normalization on unrotated planes.
+    assert rendered_mc.index("forward_value_orient(m,p,cf,pos0,true)") < rendered_mc.index(
+        "forward_value_orient(m,p,cf,pos0,false)"
+    )
+    minified = rope_exporter._minify_cpp(rendered_mc)
+    assert "using qF=float;using qD=double;" in minified
+    assert len(minified) < len(rendered_mc)

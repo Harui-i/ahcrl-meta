@@ -167,11 +167,75 @@ def _minify_cpp(code: str) -> str:
         if not buf:
             return
         s = re.sub(r"[ \t]+", " ", " ".join(buf)).strip()
+        s = re.sub(r"\bconstexpr (int|bool) ([A-Za-z_]\w*\s*=)", r"const \1 \2", s)
+        s = re.sub(
+            r"\bstatic_cast<(int|float|double|size_t|uint64_t|uint16_t|unsigned char)>\(",
+            r"(\1)(",
+            s,
+        )
+        s = re.sub(r"\(int\)\(", "int(", s)
+        s = re.sub(r"\(float\)\(", "float(", s)
+        s = re.sub(r"\(double\)\(", "double(", s)
+        s = re.sub(r"\(size_t\)\(", "size_t(", s)
+        s = re.sub(r"\(uint64_t\)\(", "uint64_t(", s)
+        s = re.sub(r"\(uint16_t\)\(", "uint16_t(", s)
         s = re.sub(r" *([{}();,\[\]?:]) *", r"\1", s)
         s = re.sub(r" *([=<>!&|^~*%]) *", r"\1", s)
         s = re.sub(r"(?<!\+) *\+ *(?!\+)", "+", s)
         s = re.sub(r"(?<!-) *- *(?!-)", "-", s)
         s = re.sub(r" */ *(?![/*])", "/", s)
+        s = re.sub(r"\bfloat\b", "qF", s)
+        s = re.sub(r"\bdouble\b", "qD", s)
+        s = re.sub(r"\buint64_t\b", "qU", s)
+        s = re.sub(r"\bvector<", "qV<", s)
+        for idx, old in enumerate(
+            (
+                "ParticleFilterSmc",
+                "PurePolicyValueModel",
+                "predict_opponent_moves",
+                "build_critic_features",
+                "official_score_f64",
+                "get_candidates",
+                "simulate_step",
+                "forward_policy_tta",
+                "forward_value_tta",
+                "forward_value_orient",
+                "endgame_beam_search",
+                "compact_filters",
+                "SEARCH_REWARD_STD_TABLE",
+                "SEARCH_TWO_STEP_CHILD_K",
+                "SEARCH_TWO_STEP_CHILD_PW",
+                "SEARCH_TWO_STEP_WEIGHT",
+                "SEARCH_ENDGAME_TURNS",
+                "SEARCH_ENDGAME_BEAM",
+                "SEARCH_ENDGAME_VALUE_PRUNE",
+                "SEARCH_POLICY_WEIGHT",
+                "SEARCH_TIME_LIMIT_MS",
+                "SEARCH_CHILD_PF_PARTICLES",
+                "SEARCH_MC_ENDGAME_TURNS",
+                "SEARCH_MC_TWO_STEP_SAMPLES",
+                "SEARCH_MC_TWO_STEP_WEIGHT",
+                "SEARCH_MC_TWO_STEP_K",
+                "ACTION_FEATURE_DIM",
+                "MAX_PLAYERS",
+                "PAD_TOKENS",
+                "HEAD_DIM",
+                "TensorMap",
+                "child_filters",
+                "root_candidates",
+                "reward_scale",
+                "elapsed_ms",
+                "candidates",
+                "pfilters",
+            )
+        ):
+            s = re.sub(rf"\b{old}\b", f"q{idx}_", s)
+        s = s.replace(
+            "using namespace std;",
+            "using namespace std;using qF=float;using qD=double;using qU=uint64_t;"
+            "template<class T>using qV=vector<T>;",
+            1,
+        )
         out_lines.append(s)
         buf.clear()
 
@@ -200,6 +264,7 @@ def render(
     reward_std_table: list[float] | None = None,
     pf_particles: int = 64,
     m8_pf_particles: int = 0,
+    child_pf_particles: int = 0,
     top_k: int = 5,
     policy_weight: float = 0.15,
     skip_prob: float = 1.0,
@@ -219,6 +284,13 @@ def render(
     two_step_max_m: int = 8,
     late_three_step_turn: int = 100,
     m2_exact_last2: bool = False,
+    mc_min_u: int = 0,
+    mc_min_m: int = 0,
+    mc_samples: int = 0,
+    mc_endgame_turns: int = 3,
+    mc_two_step_k: int = 2,
+    mc_two_step_samples: int = 2,
+    mc_two_step_weight: float = 0.5,
     u1m2_dedicated: bool = False,
     u1m2_horizon: int = 14,
     u1m2_end_full: int = 18,
@@ -283,11 +355,82 @@ def render(
 
     replace("struct SearchStats", "const string kBase91Alphabet")
     replace("struct Q4Reader", "inline float exact_gelu")
-    replace("inline void linear_fwd", "void layer_norm_inplace")
     replace(
-        "void group_norm_relu_nhwc",
+        "inline float exact_gelu",
         "struct SplitMix64",
         _compact_cpp((SCRIPTS / "rope_submit_model.inc").read_text()),
+    )
+    # Exact speedups for ParticleFilterSmc: multiply-only update, fast squaring, CandSummary cache.
+    cpp = cpp.replace(
+        "vector<double> logs(particles.size());\n"
+        "double max_log = -numeric_limits<double>::infinity();\n"
+        "for (size_t i = 0; i < particles.size(); ++i) {",
+        "double sum = 0.0;\nfor (size_t i = 0; i < particles.size(); ++i) {",
+        1,
+    )
+    cpp = cpp.replace(
+        "double lw = log(max(weights[i], 1e-300)) + log(max(prob, 1e-300));\n"
+        "if (lw > max_log) max_log = lw;\n"
+        "logs[i] = lw;\n"
+        "}\n"
+        "double sum = 0.0;\n"
+        "for (size_t i = 0; i < weights.size(); ++i) {\n"
+        "weights[i] = exp(logs[i] - max_log);\n"
+        "sum += weights[i];\n"
+        "}",
+        "double nw = weights[i] * max(prob, 1e-300);\nweights[i] = nw;\nsum += nw;\n}",
+        1,
+    )
+    for field in ("wa", "wb", "wc", "wd", "eps"):
+        cpp = cpp.replace(
+            f"pow(particles[i].{field} - m.{field}, 2)",
+            f"(particles[i].{field} - m.{field}) * (particles[i].{field} - m.{field})",
+        )
+    cpp = cpp.replace(
+        "SplitMix64 rng;",
+        "SplitMix64 rng;\n"
+        "mutable bool cache_valid = false;\n"
+        "mutable int cache_mv[4]{}, cache_tc[5]{}, cache_max_p = -1;\n"
+        "mutable double cache_eps = 0.0, cache_tb[5]{};",
+        1,
+    )
+    cpp = cpp.replace(
+        "void update(const State& st, int player, pair<int, int> observed) {",
+        "void update(const State& st, int player, pair<int, int> observed) {\ncache_valid = false;",
+        1,
+    )
+    cpp = cpp.replace(
+        "int n_total = static_cast<int>(particles.size());\n"
+        "int stride = (max_p > 0 && max_p < n_total) ? max(1, n_total / max_p) : 1;\n"
+        "double w_used = 0.0, eps_w_sum = 0.0;\n"
+        "double type_bonus[5] = {0, 0, 0, 0, 0};",
+        "double base = 0.0;\n"
+        "double type_bonus[5] = {0, 0, 0, 0, 0};\n"
+        "if (cache_valid && cache_max_p == max_p"
+        " && memcmp(cache_mv, cs.max_val, sizeof(cache_mv)) == 0"
+        " && memcmp(cache_tc, cs.type_cnt, sizeof(cache_tc)) == 0) {\n"
+        "base = cache_eps / static_cast<double>(cs.nc);\n"
+        "memcpy(type_bonus, cache_tb, sizeof(type_bonus));\n"
+        "} else {\n"
+        "int n_total = static_cast<int>(particles.size());\n"
+        "int stride = (max_p > 0 && max_p < n_total) ? max(1, n_total / max_p) : 1;\n"
+        "double w_used = 0.0, eps_w_sum = 0.0;",
+        1,
+    )
+    cpp = cpp.replace(
+        "double inv_w = w_used > 0.0 ? (1.0 / w_used) : 1.0;\n"
+        "double base = eps_w_sum * inv_w / static_cast<double>(cs.nc);\n"
+        "for (int t = 0; t < 5; ++t) type_bonus[t] *= inv_w;",
+        "double inv_w = w_used > 0.0 ? (1.0 / w_used) : 1.0;\n"
+        "double eps_m = eps_w_sum * inv_w;\n"
+        "base = eps_m / static_cast<double>(cs.nc);\n"
+        "for (int t = 0; t < 5; ++t) { type_bonus[t] *= inv_w; cache_tb[t] = type_bonus[t]; }\n"
+        "cache_valid = true; cache_max_p = max_p;\n"
+        "memcpy(cache_mv, cs.max_val, sizeof(cache_mv));\n"
+        "memcpy(cache_tc, cs.type_cnt, sizeof(cache_tc));\n"
+        "cache_eps = eps_m;\n"
+        "}",
+        1,
     )
     eg_val_prune = "true" if endgame_value_prune else "false"
     m2_last2 = "true" if m2_exact_last2 else "false"
@@ -306,7 +449,19 @@ def render(
         f"constexpr double SEARCH_ENDGAME_STEP_PW = {endgame_step_pw};\n"
         f"constexpr bool SEARCH_ENDGAME_VALUE_PRUNE = {eg_val_prune};\n"
         f"constexpr bool SEARCH_M2_EXACT_LAST2 = {m2_last2};\n"
+        f"constexpr int SEARCH_CHILD_PF_PARTICLES = {child_pf_particles};\n"
     )
+    if mc_samples > 0:
+        extra_constants += (
+            "#define AHC061_MC_HYB 1\n"
+            f"constexpr int SEARCH_MC_MIN_U = {mc_min_u};\n"
+            f"constexpr int SEARCH_MC_MIN_M = {mc_min_m};\n"
+            f"constexpr int SEARCH_MC_SAMPLES = {mc_samples};\n"
+            f"constexpr int SEARCH_MC_ENDGAME_TURNS = {mc_endgame_turns};\n"
+            f"constexpr int SEARCH_MC_TWO_STEP_K = {mc_two_step_k};\n"
+            f"constexpr int SEARCH_MC_TWO_STEP_SAMPLES = {mc_two_step_samples};\n"
+            f"constexpr double SEARCH_MC_TWO_STEP_WEIGHT = {mc_two_step_weight};\n"
+        )
     if u1m2_dedicated:
         extra_constants += (
             "#define AHC061_U1M2_DEDICATED 1\n"
@@ -323,24 +478,76 @@ def render(
         )
     replace("inline pair<int, int> d4_coord", "double official_score_f64", extra_constants)
     search_inc = _compact_cpp((SCRIPTS / "rope_submit_search.inc").read_text())
-    if policy_tta == 1 and value_tta == 1:
+    if policy_tta == 1 and value_tta in (1, 2):
         d0 = search_inc.index("inline pair<int, int> d4_coord")
-        d1 = search_inc.index("vector<pair<int, int>> predict_opponent_moves")
-        simple_tta = (
+        d1 = search_inc.index("vector<ParticleFilterSmc> compact_filters")
+        orient_fn = (
+            "float forward_value_orient(const PurePolicyValueModel& m,vector<float>& p,"
+            "const array<float,MAX_PLAYERS*5>& cf,pair<int,int> pos0,bool rot){"
+            "++g_stats.value;double t0=elapsed_ms();float v;"
+            "if(!rot){v=m.forward_value(p,cf);}else{vector<float> r=p;"
+            "for(int c=0;c<NUM_PLANES;++c)reverse(r.begin()+c*HW,r.begin()+(c+1)*HW);"
+            "memcpy(&r[PLANE_X_NORM*HW],&p[PLANE_X_NORM*HW],sizeof(float)*HW);"
+            "memcpy(&r[PLANE_Y_NORM*HW],&p[PLANE_Y_NORM*HW],sizeof(float)*HW);"
+            "fill_n(&r[PLANE_POS0_X_NORM*HW],HW,float(N-1-pos0.first)/9.0f);"
+            "fill_n(&r[PLANE_POS0_Y_NORM*HW],HW,float(N-1-pos0.second)/9.0f);"
+            "v=m.forward_value(r,cf);}g_stats.nn_ms+=elapsed_ms()-t0;return v;}\n"
+        )
+        pol_fn = (
             "vector<float> forward_policy_tta(const PurePolicyValueModel& m,vector<float>& p,"
             "const vector<float>& a,const vector<pair<int,int>>&,pair<int,int>){"
-            "++g_stats.policy;return m.forward_policy(p,a);}\n"
-            "float forward_value_tta(const PurePolicyValueModel& m,vector<float>& p,"
-            "const array<float,MAX_PLAYERS*5>& cf,pair<int,int>){"
-            "++g_stats.value;return m.forward_value(p,cf);}\n"
+            "++g_stats.policy;double t0=elapsed_ms();auto r=m.forward_policy(p,a);"
+            "g_stats.nn_ms+=elapsed_ms()-t0;return r;}\n"
         )
+        if value_tta == 1 and mc_samples == 0:
+            simple_tta = (
+                pol_fn
+                + "float forward_value_orient(const PurePolicyValueModel& m,vector<float>& p,"
+                "const array<float,MAX_PLAYERS*5>& cf,pair<int,int>,bool){"
+                "++g_stats.value;double t0=elapsed_ms();float v=m.forward_value(p,cf);"
+                "g_stats.nn_ms+=elapsed_ms()-t0;return v;}\n"
+                "float forward_value_tta(const PurePolicyValueModel& m,vector<float>& p,"
+                "const array<float,MAX_PLAYERS*5>& cf,pair<int,int> pos0){"
+                "return forward_value_orient(m,p,cf,pos0,false);}\n"
+            )
+        elif value_tta == 1:
+            simple_tta = (
+                pol_fn
+                + orient_fn
+                + "float forward_value_tta(const PurePolicyValueModel& m,vector<float>& p,"
+                "const array<float,MAX_PLAYERS*5>& cf,pair<int,int> pos0){"
+                "return forward_value_orient(m,p,cf,pos0,false);}\n"
+            )
+        else:
+            simple_tta = (
+                pol_fn
+                + orient_fn
+                + "float forward_value_tta(const PurePolicyValueModel& m,vector<float>& p,"
+                "const array<float,MAX_PLAYERS*5>& cf,pair<int,int> pos0){"
+                "float v1=forward_value_orient(m,p,cf,pos0,true);"
+                "float v0=forward_value_orient(m,p,cf,pos0,false);"
+                "return 0.5f*(v0+v1);}\n"
+            )
         search_inc = search_inc[:d0] + simple_tta + search_inc[d1:]
+    if mc_samples == 0:
+        mc0 = search_inc.index("#ifdef AHC061_MC_HYB\nPII mc_hyb_search(")
+        mc1 = search_inc.index("PII choose_action(")
+        search_inc = search_inc[:mc0] + search_inc[mc1:]
     if u1m2_dedicated:
         u1m2_inc = _compact_cpp((SCRIPTS / "u1m2_search.inc").read_text())
         m2_pos = search_inc.index("vector<pair<double, pair<int, int>>> m2_top_opp_moves")
         search_inc = search_inc[:m2_pos] + u1m2_inc + search_inc[m2_pos:]
 
     replace("pair<int, int> choose_action", "int main()", search_inc + "}\n")
+    cpp = cpp.replace(
+        "int main() {\n",
+        "int main() {\n"
+        "#if AHC_USE_AVX2\n"
+        "_MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);\n"
+        "_MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);\n"
+        "#endif\n",
+        1,
+    )
     replace(
         "if constexpr (SEARCH_LOG_STATS)",
         "return 0;",
@@ -356,7 +563,8 @@ cerr << "SEARCH_STATS"
 #endif
 """,
     )
-    if len(cpp.encode("ascii")) > SOURCE_LIMIT:
+    raw_bytes = cpp.encode("ascii")
+    if len(raw_bytes) + raw_bytes.count(b"\n") > SOURCE_LIMIT:
         cpp = _minify_cpp(cpp)
     return cpp
 
@@ -368,6 +576,7 @@ def main() -> None:
     parser.add_argument("--time-limit-ms", type=int, default=1600)
     parser.add_argument("--pf-particles", type=int, default=64)
     parser.add_argument("--m8-pf-particles", type=int, default=0)
+    parser.add_argument("--child-pf-particles", type=int, default=0)
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--policy-weight", type=float, default=0.15)
     parser.add_argument("--skip-prob", type=float, default=1.0)
@@ -387,6 +596,13 @@ def main() -> None:
     parser.add_argument("--two-step-max-m", type=int, default=8)
     parser.add_argument("--late-three-step-turn", type=int, default=100)
     parser.add_argument("--m2-exact-last2", action="store_true")
+    parser.add_argument("--mc-min-u", type=int, default=0)
+    parser.add_argument("--mc-min-m", type=int, default=0)
+    parser.add_argument("--mc-samples", type=int, default=0)
+    parser.add_argument("--mc-endgame-turns", type=int, default=3)
+    parser.add_argument("--mc-two-step-k", type=int, default=2)
+    parser.add_argument("--mc-two-step-samples", type=int, default=2)
+    parser.add_argument("--mc-two-step-weight", type=float, default=0.5)
     parser.add_argument("--u1m2-valnet", type=Path, default=None)
     parser.add_argument("--u1m2-polnet", type=Path, default=None)
     parser.add_argument("--u1m2-horizon", type=int, default=14)
@@ -399,6 +615,12 @@ def main() -> None:
         parser.error("--two-step-k >= 2 requires --top-k >= 2")
     if args.m8_pf_particles < 0:
         parser.error("--m8-pf-particles must be >= 0")
+    if args.child_pf_particles < 0:
+        parser.error("--child-pf-particles must be >= 0")
+    if args.mc_samples < 0:
+        parser.error("--mc-samples must be >= 0")
+    if args.mc_two_step_samples < 1:
+        parser.error("--mc-two-step-samples must be >= 1")
     if (args.u1m2_valnet is None) != (args.u1m2_polnet is None):
         parser.error("--u1m2-valnet and --u1m2-polnet must be provided together")
 
@@ -456,6 +678,7 @@ def main() -> None:
         reward_std_table=reward_std_table,
         pf_particles=args.pf_particles,
         m8_pf_particles=args.m8_pf_particles,
+        child_pf_particles=args.child_pf_particles,
         top_k=args.top_k,
         policy_weight=args.policy_weight,
         skip_prob=args.skip_prob,
@@ -475,6 +698,13 @@ def main() -> None:
         two_step_max_m=args.two_step_max_m,
         late_three_step_turn=args.late_three_step_turn,
         m2_exact_last2=args.m2_exact_last2,
+        mc_min_u=args.mc_min_u,
+        mc_min_m=args.mc_min_m,
+        mc_samples=args.mc_samples,
+        mc_endgame_turns=args.mc_endgame_turns,
+        mc_two_step_k=args.mc_two_step_k,
+        mc_two_step_samples=args.mc_two_step_samples,
+        mc_two_step_weight=args.mc_two_step_weight,
         u1m2_dedicated=u1m2_dedicated,
         u1m2_horizon=args.u1m2_horizon,
         u1m2_end_full=args.u1m2_end_full,
@@ -483,13 +713,18 @@ def main() -> None:
         compress_weights=not args.no_compress,
     )
     encoded = source.encode("ascii")
-    if len(encoded) > SOURCE_LIMIT:
-        parser.error(f"source is {len(encoded)} bytes, over the {SOURCE_LIMIT}-byte limit")
+    crlf_size = len(encoded) + encoded.count(b"\n")
+    if crlf_size > SOURCE_LIMIT:
+        parser.error(
+            f"source is {len(encoded)} bytes ({crlf_size} bytes with CRLF), "
+            f"over the {SOURCE_LIMIT}-byte limit"
+        )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_bytes(encoded)
     print(
         f"{args.output}: {len(encoded)} bytes ({len(encoded) / 1024:.2f} KiB), "
-        f"headroom={SOURCE_LIMIT - len(encoded)} bytes"
+        f"crlf={crlf_size} bytes ({crlf_size / 1024:.2f} KiB), "
+        f"crlf_headroom={SOURCE_LIMIT - crlf_size} bytes"
     )
 
 
