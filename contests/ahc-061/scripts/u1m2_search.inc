@@ -181,6 +181,15 @@ inline int max_v_cell(BB b) {
     while (b) { int i = pop_lsb(b); if (G.V[i] > bv) { bv = G.V[i]; best = i; } }
     return best;
 }
+inline BB max_v_mask(BB b, int& mv) {
+    BB m = 0; mv = -1;
+    while (b) {
+        int i = pop_lsb(b), v = G.V[i];
+        if (v > mv) { mv = v; m = bit(i); }
+        else if (v == mv) m |= bit(i);
+    }
+    return m;
+}
 inline void top2_v(BB b, float& v1, float& v2) {
     int b1 = -1, b2 = -1;
     while (b) { int v = G.V[pop_lsb(b)]; if (v > b1) { b2 = b1; b1 = v; } else if (v > b2) b2 = v; }
@@ -264,60 +273,81 @@ pair<int, int> exact_last2(const PurePolicyValueModel& model, const State& st, c
     BB l0 = bs.legal(0);
     if (popcnt(l0) <= 1) { int c = l0 ? pop_lsb(l0) : bs.pos[0]; return {c / N, c % N}; }
     const int rem = T - st.turn, np = int(pf.particles.size());
-    struct SP { float r, eps, w; };
+    struct SP { double r; float eps, w; };
     vector<SP> sp(np);
     for (int i = 0; i < np; ++i) {
         const auto& p = pf.particles[i];
-        sp[i] = {float(p.wa / max(1e-9, p.wc)), float(p.eps), float(pf.weights[i])};
+        sp[i] = {p.wa / max(1e-9, p.wc), float(p.eps), float(pf.weights[i])};
     }
     sort(sp.begin(), sp.end(), [](const SP& a, const SP& b) { return a.r < b.r; });
-    vector<float> rval(np), pdet(np + 1);
+    vector<double> rval(np);
+    vector<float> pdet(np + 1);
     float tot_eps = 0.0f; pdet[0] = 0.0f;
     for (int i = 0; i < np; ++i) {
         rval[i] = sp[i].r; pdet[i + 1] = pdet[i] + sp[i].w * (1.0f - sp[i].eps); tot_eps += sp[i].w * sp[i].eps;
     }
     auto opp_probs = [&](const BState& s, const vector<float>& pd, float te,
-                         int& be, int& bs_c, float& p_be, float& p_bs, float& p_uni) {
-        BB l1 = s.legal(1); int n1 = popcnt(l1);
-        be = max_v_cell(l1 & ~(s.own[0] | s.own[1])); bs_c = max_v_cell(l1 & s.own[0]);
-        p_be = p_bs = 0.0f; p_uni = te / float(n1);
-        if (be < 0 && bs_c < 0) p_uni = 1.0f / float(n1);
-        else if (be >= 0 && bs_c < 0) p_be = pd[np];
-        else if (be < 0 && bs_c >= 0) p_bs = pd[np];
-        else {
-            int split = int(lower_bound(rval.begin(), rval.end(), float(G.V[bs_c]) / float(G.V[be])) - rval.begin());
-            p_bs = pd[split]; p_be = pd[np] - pd[split];
+                         BB& me, BB& ms, float& p_me, float& p_ms, float& p_uni, int& s_lo, int& s_hi) {
+        BB l1 = s.legal(1); int n1 = popcnt(l1), ve = -1, vs = -1;
+        me = max_v_mask(l1 & ~(s.own[0] | s.own[1]), ve);
+        ms = max_v_mask(l1 & s.own[0], vs);
+        int ke = popcnt(me), ks = popcnt(ms);
+        p_me = p_ms = 0.0f; p_uni = te / float(n1);
+        if (ke == 0 && ks == 0) {
+            p_uni = 1.0f / float(n1); s_lo = 0; s_hi = np;
+        } else if (ke > 0 && ks == 0) {
+            s_lo = 0; s_hi = 0; p_me = pd[np] / float(ke);
+        } else if (ke == 0 && ks > 0) {
+            s_lo = np; s_hi = np; p_ms = pd[np] / float(ks);
+        } else {
+            double thr = double(vs) / double(ve);
+            s_lo = int(lower_bound(rval.begin(), rval.end(), thr * (1.0 - 1e-9)) - rval.begin());
+            s_hi = int(upper_bound(rval.begin(), rval.end(), thr * (1.0 + 1e-9)) - rval.begin());
+            float p_tie = (pd[s_hi] - pd[s_lo]) / float(ke + ks);
+            p_ms = pd[s_lo] / float(ks) + p_tie;
+            p_me = (pd[np] - pd[s_hi]) / float(ke) + p_tie;
         }
     };
-    BB l1 = bs.legal(1); int n1 = popcnt(l1);
-    int be1, bs1; float p_be1, p_bs1, p_uni1;
-    opp_probs(bs, pdet, tot_eps, be1, bs1, p_be1, p_bs1, p_uni1);
+    BB l1 = bs.legal(1), me1 = 0, ms1 = 0;
+    int n1 = popcnt(l1), s_lo1 = 0, s_hi1 = 0;
+    float p_me1 = 0.0f, p_ms1 = 0.0f, p_uni1 = 0.0f;
+    opp_probs(bs, pdet, tot_eps, me1, ms1, p_me1, p_ms1, p_uni1, s_lo1, s_hi1);
     if (rem <= 1) {
         int best = -1; double bv = -1e18; BB t0 = l0;
         while (t0) {
             int a0 = pop_lsb(t0); double ev = 0.0; BB t1 = l1;
             while (t1) {
-                int a1 = pop_lsb(t1);
-                float pr = p_uni1 + (a1 == be1 ? p_be1 : 0.0f) + (a1 == bs1 ? p_bs1 : 0.0f);
+                int a1 = pop_lsb(t1); BB ba = bit(a1);
+                float pr = p_uni1 + ((me1 & ba) ? p_me1 : 0.0f) + ((ms1 & ba) ? p_ms1 : 0.0f);
                 ev += double(pr) * double(terminal_leaf(bs, a0, a1));
             }
             if (ev > bv) { bv = ev; best = a0; }
         }
         return {best / N, best % N};
     }
-    int split1 = (be1 < 0) ? np : (bs1 < 0 ? 0 : int(lower_bound(rval.begin(), rval.end(), float(G.V[bs1]) / float(G.V[be1])) - rval.begin()));
+    const int ke1 = popcnt(me1), ks1 = popcnt(ms1);
+    const bool all_uni1 = (ke1 == 0 && ks1 == 0);
+    const float inv_ke1 = ke1 > 0 ? 1.0f / float(ke1) : 0.0f;
+    const float inv_ks1 = ks1 > 0 ? 1.0f / float(ks1) : 0.0f;
+    const float inv_kt1 = (ke1 + ks1) > 0 ? 1.0f / float(ke1 + ks1) : 0.0f;
     struct OppBranch { int a1; float prob; vector<float> pdet; float te; };
     vector<OppBranch> brs; brs.reserve(n1);
     BB t1 = l1; float inv_n1 = 1.0f / float(n1);
     while (t1) {
-        int a1 = pop_lsb(t1);
-        float pr = p_uni1 + (a1 == be1 ? p_be1 : 0.0f) + (a1 == bs1 ? p_bs1 : 0.0f);
+        int a1 = pop_lsb(t1); BB ba = bit(a1);
+        const bool in_e = (me1 & ba) != 0, in_s = (ms1 & ba) != 0;
+        float pr = p_uni1 + (in_e ? p_me1 : 0.0f) + (in_s ? p_ms1 : 0.0f);
         if (pr <= 1e-6f) continue;
         OppBranch ob{a1, pr, vector<float>(np + 1, 0.0f), 0.0f};
         float wsum = 0.0f, te = 0.0f;
         for (int i = 0; i < np; ++i) {
-            bool is_det = (be1 < 0 && bs1 < 0) ? false : ((i >= split1) ? (a1 == be1) : (a1 == bs1));
-            float lik = (be1 < 0 && bs1 < 0) ? inv_n1 : (sp[i].eps * inv_n1 + (is_det ? (1.0f - sp[i].eps) : 0.0f));
+            float lik = inv_n1;
+            if (!all_uni1) {
+                float det_p = (i < s_lo1) ? (in_s ? inv_ks1 : 0.0f)
+                            : ((i < s_hi1) ? ((in_e || in_s) ? inv_kt1 : 0.0f)
+                                           : (in_e ? inv_ke1 : 0.0f));
+                lik = sp[i].eps * inv_n1 + (1.0f - sp[i].eps) * det_p;
+            }
             float wn = sp[i].w * lik; wsum += wn;
             ob.pdet[i + 1] = ob.pdet[i] + wn * (1.0f - sp[i].eps); te += wn * sp[i].eps;
         }
@@ -330,10 +360,14 @@ pair<int, int> exact_last2(const PurePolicyValueModel& model, const State& st, c
         int a0 = pop_lsb(t0); double ev = 0.0;
         for (const auto& ob : brs) {
             BState ch = bs; ch.step(a0, ob.a1);
-            int be2, bs2; float p_be2, p_bs2, p_uni2;
-            opp_probs(ch, ob.pdet, ob.te, be2, bs2, p_be2, p_bs2, p_uni2);
+            BB me2 = 0, ms2 = 0; float p_me2 = 0.0f, p_ms2 = 0.0f, p_uni2 = 0.0f; int s_lo2 = 0, s_hi2 = 0;
+            opp_probs(ch, ob.pdet, ob.te, me2, ms2, p_me2, p_ms2, p_uni2, s_lo2, s_hi2);
             int op2[HW], no2 = 0; float op2_p[HW]; BB tl1 = ch.legal(1);
-            while (tl1) { int x = pop_lsb(tl1); op2[no2] = x; op2_p[no2++] = p_uni2 + (x == be2 ? p_be2 : 0.0f) + (x == bs2 ? p_bs2 : 0.0f); }
+            while (tl1) {
+                int x = pop_lsb(tl1); BB bx = bit(x);
+                op2[no2] = x;
+                op2_p[no2++] = p_uni2 + ((me2 & bx) ? p_me2 : 0.0f) + ((ms2 & bx) ? p_ms2 : 0.0f);
+            }
             float best2 = -1e9f; BB tl0 = ch.legal(0);
             while (tl0) {
                 int m2 = pop_lsb(tl0); float v2 = 0.0f;
