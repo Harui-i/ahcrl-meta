@@ -105,6 +105,7 @@ def huffman_compress(data: bytes) -> bytes:
         while nbits >= 8:
             nbits -= 8
             out.append((bitbuf >> nbits) & 0xFF)
+        bitbuf &= (1 << nbits) - 1
     if nbits > 0:
         out.append((bitbuf << (8 - nbits)) & 0xFF)
     out.extend(b"\x00\x00\x00\x00")
@@ -141,6 +142,7 @@ def huffman_decompress(src: bytes) -> bytes:
         entry = lut[(buf >> (nbits - HUFF_MAX_BITS)) & mask]
         out.append(entry >> 4)
         nbits -= entry & 15
+        buf &= (1 << nbits) - 1
     return bytes(out)
 
 

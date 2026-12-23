@@ -245,11 +245,20 @@ struct BState {
 
 struct OppParam { float wa, wc, eps; };
 
+inline BB opp_greedy_mask(const BState& s, const OppParam& par, BB l1) {
+    int ve = -1, vs = -1;
+    BB me = max_v_mask(l1 & ~(s.own[0] | s.own[1]), ve);
+    BB ms = max_v_mask(l1 & s.own[0], vs);
+    double se = me ? double(par.wa) * ve : -1.0, ss = ms ? double(par.wc) * vs : -1.0;
+    double best = max(se, ss);
+    if (best < 0.0) return l1;
+    double tol = 1e-9 * max(best, 1.0);
+    return (se >= best - tol ? me : BB(0)) | (ss >= best - tol ? ms : BB(0));
+}
 inline int opp_greedy(const BState& s, const OppParam& par, FastRng& rng, BB l1) {
-    int be = max_v_cell(l1 & ~(s.own[0] | s.own[1])), bs = max_v_cell(l1 & s.own[0]);
-    float se = be >= 0 ? par.wa * G.V[be] : -1.0f, ss = bs >= 0 ? par.wc * G.V[bs] : -1.0f;
-    if (se < 0.0f && ss < 0.0f) return nth_bit(l1, int(rng.u64() % popcnt(l1)));
-    return (se >= ss) ? be : bs;
+    BB m = opp_greedy_mask(s, par, l1);
+    int k = popcnt(m);
+    return k == 1 ? pop_lsb(m) : nth_bit(m, int(rng.u64() % k));
 }
 inline int opp_act(const BState& s, const OppParam& par, FastRng& rng, int& pred1, bool& is_rand) {
     BB l1 = s.legal(1); pred1 = opp_greedy(s, par, rng, l1); is_rand = (rng.f32() < par.eps);
@@ -478,10 +487,12 @@ inline float leaf_eval_nn(const BState& s, const OppParam& par, int rem) {
     return base + min(1.0f, rem * 0.25f) * G.vn.run(f);
 }
 
-inline float terminal_solve(const BState& s, const OppParam& par, FastRng& rng) {
-    BB l1 = s.legal(1); int pred1 = opp_greedy(s, par, rng, l1), n1 = popcnt(l1);
-    BB l0 = s.legal(0), safe = l0 & ~bit(pred1), emp = ~(s.own[0] | s.own[1]);
+inline float terminal_solve(const BState& s, const OppParam& par) {
+    BB l1 = s.legal(1), gm = opp_greedy_mask(s, par, l1);
+    int n1 = popcnt(l1), kg = popcnt(gm);
+    BB l0 = s.legal(0), safe = l0 & ~gm, emp = ~(s.own[0] | s.own[1]);
     float ratio = float(s.sc[0]) / float(max(1, s.sc[1])), ur = par.eps / float(n1);
+    float gp = (1.0f - par.eps) / float(kg);
     int best = -1, c; float bsc = -1e9f;
     auto consider = [&](int i, float q) { float sc = q * G.V[i]; if (sc > bsc) { bsc = sc; best = i; } };
     if ((c = max_v_cell(safe & s.own[1] & ~l1)) >= 0) consider(c, 1.0f + ratio);
@@ -489,16 +500,18 @@ inline float terminal_solve(const BState& s, const OppParam& par, FastRng& rng) 
     if ((c = max_v_cell(safe & s.own[0] & l1)) >= 0) consider(c, ur * (1.0f + ratio));
     if ((c = max_v_cell(safe & emp & ~l1)) >= 0) consider(c, 1.0f);
     if ((c = max_v_cell(safe & emp & l1)) >= 0) consider(c, 1.0f + ur * (ratio - 1.0f));
-    if (l0 & bit(pred1)) {
-        float t = 1.0f - par.eps + ur;
-        if (s.own[0] & bit(pred1)) consider(pred1, t * (1.0f + ratio));
-        else if (s.own[1] & bit(pred1)) consider(pred1, (1.0f - t) * (1.0f + ratio));
-        else consider(pred1, 1.0f + t * (ratio - 1.0f));
+    if (l0 & gm) {
+        float t = gp + ur;
+        if ((c = max_v_cell(l0 & gm & s.own[0])) >= 0) consider(c, t * (1.0f + ratio));
+        if ((c = max_v_cell(l0 & gm & s.own[1])) >= 0) consider(c, (1.0f - t) * (1.0f + ratio));
+        if ((c = max_v_cell(l0 & gm & emp)) >= 0) consider(c, 1.0f + t * (ratio - 1.0f));
     }
     if (best < 0) best = pop_lsb(l0);
+    float gsum = 0.0f; BB tg = gm;
+    while (tg) gsum += terminal_leaf(s, best, pop_lsb(tg));
     float sum = 0.0f; BB t = l1;
     while (t) sum += terminal_leaf(s, best, pop_lsb(t));
-    return (1.0f - par.eps) * terminal_leaf(s, best, pred1) + ur * sum;
+    return gp * gsum + ur * sum;
 }
 
 struct Drift {
@@ -610,7 +623,7 @@ inline float simulate_rollout(
         t.step(a0, a1);
         prev_a0 = a0; prev_a1 = a1;
     }
-    float val = end ? terminal_solve(t, par, rng) : leaf_eval_nn(t, par, left - d);
+    float val = end ? terminal_solve(t, par) : leaf_eval_nn(t, par, left - d);
     float res = val + scale * dr.acc;
     for (int i = 0; i < plen; ++i) {
         TNode* p = path[i]; if (p->key != keys[i]) continue;
