@@ -1,4 +1,4 @@
-"""Serializable reward scale and actor-only PPO-EWMA state."""
+"""Serializable actor-only PPO-EWMA state."""
 
 from __future__ import annotations
 
@@ -8,34 +8,6 @@ from typing import Any
 import torch
 
 from .model import Policy
-
-
-class RewardScaler:
-    def __init__(self) -> None:
-        self.count = 0
-        self.mean = 0.0
-        self.m2 = 0.0
-
-    def scale(self, rewards: torch.Tensor) -> torch.Tensor:
-        count = rewards.numel()
-        mean = float(rewards.mean())
-        m2 = float((rewards - mean).square().sum())
-        total = self.count + count
-        delta = mean - self.mean
-        self.m2 += m2 + delta * delta * self.count * count / total
-        self.mean += delta * count / total
-        self.count = total
-        return rewards / max((self.m2 / self.count) ** 0.5, 1.0)
-
-    def state_dict(self) -> dict[str, Any]:
-        return dict(count=self.count, mean=self.mean, m2=self.m2)
-
-    def load_state_dict(self, state: dict[str, Any]) -> None:
-        self.count, self.mean, self.m2 = (
-            int(state["count"]),
-            float(state["mean"]),
-            float(state["m2"]),
-        )
 
 
 class PolicyEWMA:
