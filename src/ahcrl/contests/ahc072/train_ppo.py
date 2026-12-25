@@ -21,6 +21,7 @@ from ahcrl.training import (
     OptimizerLike,
     RolloutBuffer,
     RolloutFieldSpec,
+    RunningRewardScaler,
     TrainingProgress,
     TrainingSeedCursor,
     WandbConfig,
@@ -157,40 +158,6 @@ WANDB_CONFIG_KEYS = {
 }
 OPTIONAL_INTEGER_CONFIG_KEYS = {"fixed_n", "fixed_k", "eval_fixed_n", "eval_fixed_k"}
 OPTIONAL_FLOAT_CONFIG_KEYS = {"fixed_rho", "fixed_beta", "eval_fixed_rho", "eval_fixed_beta"}
-
-
-class RunningRewardScaler:
-    def __init__(self, epsilon: float = 1e-8) -> None:
-        self.epsilon = epsilon
-        self.count = 0
-        self.mean = 0.0
-        self.m2 = 0.0
-
-    def scale(self, rewards: torch.Tensor) -> torch.Tensor:
-        values = rewards.detach().float().flatten()
-        if values.numel():
-            batch_count = int(values.numel())
-            batch_mean = float(values.mean())
-            batch_m2 = float((values - batch_mean).square().sum())
-            if self.count == 0:
-                self.count, self.mean, self.m2 = batch_count, batch_mean, batch_m2
-            else:
-                total = self.count + batch_count
-                delta = batch_mean - self.mean
-                self.mean += delta * batch_count / total
-                self.m2 += batch_m2 + delta * delta * self.count * batch_count / total
-                self.count = total
-        std = max((self.m2 / max(self.count, 1)) ** 0.5, self.epsilon)
-        return rewards / std
-
-    def state_dict(self) -> dict[str, float | int]:
-        return {"epsilon": self.epsilon, "count": self.count, "mean": self.mean, "m2": self.m2}
-
-    def load_state_dict(self, state: dict[str, Any]) -> None:
-        self.epsilon = float(state["epsilon"])
-        self.count = int(state["count"])
-        self.mean = float(state["mean"])
-        self.m2 = float(state["m2"])
 
 
 class ProximalPolicyEWMA:

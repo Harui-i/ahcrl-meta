@@ -12,7 +12,7 @@ from ahcrl.contests.ahc074 import train_ppo
 from ahcrl.contests.ahc074.evaluate import evaluation_order_metrics
 from ahcrl.contests.ahc074.model import PPOModel
 from ahcrl.contests.ahc074.ppo_metrics import PolicyMetrics, value_metrics
-from ahcrl.contests.ahc074.ppo_state import PolicyEWMA, RewardScaler
+from ahcrl.contests.ahc074.ppo_state import PolicyEWMA
 from ahcrl.contests.ahc074.train_ppo import (
     advantages_and_returns,
     completed_order_metrics,
@@ -21,6 +21,7 @@ from ahcrl.contests.ahc074.train_ppo import (
 )
 from ahcrl.contests.ahc074.train_supervised import parse_args as parse_supervised_args
 from ahcrl.envs.rust_vec_env import StepResult
+from ahcrl.training import RunningRewardScaler
 from ahcrl.training.ppo import policy_surrogate
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -246,9 +247,9 @@ def test_ewma_and_scaler_roundtrip() -> None:
     restored.load_state_dict(ewma.state_dict())
     for a, b in zip(ewma.model.parameters(), restored.model.parameters(), strict=True):
         torch.testing.assert_close(a, b)
-    scaler = RewardScaler()
+    scaler = RunningRewardScaler(epsilon=1.0)
     scaler.scale(torch.tensor([-1.0, -384.0]))
-    copy = RewardScaler()
+    copy = RunningRewardScaler(epsilon=1.0)
     copy.load_state_dict(scaler.state_dict())
     torch.testing.assert_close(scaler.scale(torch.tensor([-2.0])), copy.scale(torch.tensor([-2.0])))
 

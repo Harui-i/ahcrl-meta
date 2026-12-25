@@ -41,6 +41,7 @@ from .optimizer import (
     build_optimizer,
     optimizer_metrics,
 )
+from .reward_scaling import RunningRewardScaler
 from .rollout import RolloutBuffer, RolloutFieldSpec
 from .run import get_wandb_run_id, prepare_run_dir, update_run_state, write_config
 from .seed_cursor import TrainingSeedCursor
@@ -86,6 +87,7 @@ __all__ = [
     "resolve_config",
     "RolloutBuffer",
     "RolloutFieldSpec",
+    "RunningRewardScaler",
     "save_training_checkpoint",
     "update_run_state",
     "write_config",

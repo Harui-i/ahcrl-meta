@@ -12,7 +12,7 @@ import torch
 from torch import nn
 from torch.distributions import Categorical
 
-from ahcrl.contests.ahc063.train_ppo import ProximalPolicyEWMA, RunningRewardScaler
+from ahcrl.contests.ahc063.train_ppo import ProximalPolicyEWMA
 from ahcrl.envs import RustVecEnv, cargo_server_command
 from ahcrl.training import (
     ENTROPY_CONFIG_DEFAULTS,
@@ -23,6 +23,7 @@ from ahcrl.training import (
     NormalizedEntropyAccumulator,
     RolloutBuffer,
     RolloutFieldSpec,
+    RunningRewardScaler,
     TrainingProgress,
     TrainingSeedCursor,
     WandbConfig,

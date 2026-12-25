@@ -17,7 +17,7 @@ from torch.distributions import Categorical
 
 from ahcrl.contests.ahc058.encoder import ACTION_COUNT, EPISODE_STEPS, NUM_FEATURES
 from ahcrl.contests.ahc058.model import PPOModel
-from ahcrl.contests.ahc061.train_ppo import ProximalPolicyEWMA, RunningRewardScaler
+from ahcrl.contests.ahc061.train_ppo import ProximalPolicyEWMA
 from ahcrl.envs import RustVecEnv, cargo_server_command
 from ahcrl.training import (
     ENTROPY_CONFIG_DEFAULTS,
@@ -28,6 +28,7 @@ from ahcrl.training import (
     NormalizedEntropyAccumulator,
     RolloutBuffer,
     RolloutFieldSpec,
+    RunningRewardScaler,
     TrainingProgress,
     WandbConfig,
     build_entropy_controller,

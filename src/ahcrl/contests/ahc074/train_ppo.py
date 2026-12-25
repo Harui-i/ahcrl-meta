@@ -17,6 +17,7 @@ from ahcrl.training import (
     HybridModularOptimizer,
     RolloutBuffer,
     RolloutFieldSpec,
+    RunningRewardScaler,
     TrainingProgress,
     TrainingSeedCursor,
     WandbConfig,
@@ -43,7 +44,7 @@ from .evaluate import ROOT, Observation, evaluate, make_env, observation_tensors
 from .inference import NNUEInference
 from .model import ARCHITECTURE, PPOModel, validate_checkpoint
 from .ppo_metrics import PolicyMetrics, value_metrics
-from .ppo_state import PolicyEWMA, RewardScaler
+from .ppo_state import PolicyEWMA
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "env_workers": 0,
@@ -258,7 +259,7 @@ def main(argv: list[str] | None = None) -> Path:
         load_initial_model(args.init_checkpoint, model=model, device=device)
         masters.copy_model_to_master()
     runtime = NNUEInference(model.policy, model.critic, compile=args.compile)
-    scaler = RewardScaler()
+    scaler = RunningRewardScaler(epsilon=1.0)
     cursor = TrainingSeedCursor(args.seed_start, args.seed_stride)
     global_step = update = 0
     restored_ewma = None
