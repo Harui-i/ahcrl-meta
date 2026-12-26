@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -141,3 +142,105 @@ def policy_surrogate(
         observed_max_abs.detach(),
         None,
     )
+
+
+def compute_gae(
+    rewards: torch.Tensor,
+    values: torch.Tensor,
+    dones: torch.Tensor,
+    next_value: torch.Tensor,
+    *,
+    gamma: float,
+    gae_lambda: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute Generalized Advantage Estimation (GAE) advantages and lambda-returns.
+
+    All inputs have time-major shape ``[steps, envs]`` except ``next_value``
+    with shape ``[envs]``. ``dones`` may be boolean or float (1.0 = terminal).
+    """
+    if rewards.ndim != 2 or values.shape != rewards.shape or dones.shape != rewards.shape:
+        raise ValueError(
+            f"rewards {tuple(rewards.shape)}, values {tuple(values.shape)}, and dones "
+            f"{tuple(dones.shape)} must share 2D shape [steps, envs]"
+        )
+    if next_value.shape != (rewards.shape[1],):
+        raise ValueError(
+            f"next_value shape {tuple(next_value.shape)} must match ({rewards.shape[1]},)"
+        )
+    rewards_f = rewards.float()
+    values_f = values.float()
+    next_value_f = next_value.float()
+    dones_f = dones.float() if dones.dtype == torch.bool else dones.float()
+    steps = rewards_f.shape[0]
+    advantages = torch.zeros_like(rewards_f)
+    last_gae = torch.zeros_like(next_value_f)
+    for step in reversed(range(steps)):
+        following = next_value_f if step == steps - 1 else values_f[step + 1]
+        nonterminal = 1.0 - dones_f[step]
+        delta = rewards_f[step] + gamma * following * nonterminal - values_f[step]
+        last_gae = delta + gamma * gae_lambda * nonterminal * last_gae
+        advantages[step] = last_gae
+    return advantages, advantages + values_f
+
+
+class PolicyUpdateMetrics:
+    """Accumulates PPO ratio / KL / clipfrac diagnostics across minibatches."""
+
+    def __init__(self, clip: float) -> None:
+        self.clip = float(clip)
+        self.totals: dict[str, float] = {}
+        self.counts: dict[str, int] = {}
+        self.extrema: dict[str, float] = {}
+
+    def _mean(self, name: str, value: torch.Tensor) -> None:
+        self.totals[name] = self.totals.get(name, 0.0) + float(value.double().sum().item())
+        self.counts[name] = self.counts.get(name, 0) + int(value.numel())
+
+    def _maximum(self, name: str, value: torch.Tensor) -> None:
+        self.extrema[name] = max(self.extrema.get(name, -math.inf), float(value.max().item()))
+
+    @torch.no_grad()
+    def add(
+        self,
+        result: PolicySurrogateResult,
+        new_logprob: torch.Tensor,
+        behavior_logprob: torch.Tensor,
+        proximal_logprob: torch.Tensor | None,
+    ) -> None:
+        logs = {"current_behavior": new_logprob - behavior_logprob}
+        if proximal_logprob is not None:
+            logs["current_proximal"] = new_logprob - proximal_logprob
+            logs["proximal_behavior"] = proximal_logprob - behavior_logprob
+        for name, log_ratio in logs.items():
+            self._maximum(f"train/{name}_max_abs_log_ratio", log_ratio.abs())
+        self._maximum("train/max_abs_log_ratio", result.max_abs_log_ratio)
+        clipping_log_ratio = logs.get("current_proximal", logs["current_behavior"])
+        lower = math.log1p(-self.clip) if self.clip < 1.0 else -math.inf
+        self._mean(
+            "train/clipfrac_all",
+            (clipping_log_ratio < lower) | (clipping_log_ratio > math.log1p(self.clip)),
+        )
+        if result.current_behavior_approx_kl is not None:
+            n = int(new_logprob.numel())
+            key = "train/current_behavior_approx_kl"
+            self.totals[key] = (
+                self.totals.get(key, 0.0) + float(result.current_behavior_approx_kl.item()) * n
+            )
+            self.counts[key] = self.counts.get(key, 0) + n
+        if result.proximal_behavior_ratio is not None:
+            ratio = result.proximal_behavior_ratio
+            self._mean("train/proximal_behavior_ratio_mean", ratio)
+            self._mean("train/proximal_behavior_ratio_second_moment", ratio.double().square())
+            self._maximum("train/proximal_behavior_ratio_max", ratio)
+            key = "train/proximal_behavior_ratio_min"
+            self.extrema[key] = min(self.extrema.get(key, math.inf), float(ratio.min().item()))
+
+    def metrics(self) -> dict[str, float]:
+        result = {key: value / self.counts[key] for key, value in self.totals.items()}
+        result.update(self.extrema)
+        second = result.pop("train/proximal_behavior_ratio_second_moment", None)
+        if second is not None:
+            mean = result["train/proximal_behavior_ratio_mean"]
+            result["train/proximal_behavior_ratio_std"] = math.sqrt(max(second - mean**2, 0.0))
+            result["train/proximal_behavior_ratio_ess_fraction"] = mean**2 / max(second, 1e-30)
+        return result

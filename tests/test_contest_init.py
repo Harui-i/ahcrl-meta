@@ -2,40 +2,17 @@ import subprocess
 import tomllib
 from pathlib import Path
 
+import pytest
+
 import scripts.contest_init as contest_init
+from ahcrl.training import DEFAULT_PPO_CONFIG
 from ahcrl.training.config import load_toml_config
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_DEFAULTS = {
-    "num_envs": 1,
-    "env_workers": 0,
-    "total_steps": 1,
-    "rollout_steps": 1,
-    "seed_start": 0,
-    "seed_stride": 1,
-    "device": "cpu",
-    "compile": False,
-    "artifact_dir": "artifacts",
-    "checkpoint_interval_updates": 1,
-    "lr": 0.1,
-    "gamma": 0.99,
-    "gae_lambda": 0.95,
-    "clip": 0.2,
-    "epochs": 1,
-    "minibatch_size": 1,
-    "entropy_coef": 0.0,
-    "value_coef": 0.5,
-    "max_grad_norm": 0.5,
-    "proximal_ewma": True,
-    "proximal_ewma_com": 256.0,
-    "wandb_enabled": False,
-    "wandb_project": "project",
-    "wandb_name": None,
-    "wandb_mode": "online",
-    "wandb_tags": [],
-    "model_channels": 1,
-    "model_blocks": 1,
-    "optimizer": "adamw",
+    **DEFAULT_PPO_CONFIG,
+    "model_channels": 64,
+    "model_blocks": 4,
 }
 
 
@@ -57,7 +34,7 @@ def test_rust_type_stem_is_a_pascal_case_identifier() -> None:
     assert contest_init.rust_type_stem("c_league2026_2_open") == "CLeague20262Open"
 
 
-def test_starter_pahcer_config_is_valid_toml() -> None:
+def test_starter_pahcer_config_is_valid_toml_for_standard_and_interactive() -> None:
     files = contest_init.starter_files("ahc068", "ahc-068")
     config = tomllib.loads(files["contests/ahc-068/eval/pahcer_config.toml"])
 
@@ -65,28 +42,40 @@ def test_starter_pahcer_config_is_valid_toml() -> None:
     assert config["problem"]["objective"] == "Max"
     assert len(config["test"]["test_steps"]) == 2
     assert config["test"]["test_steps"][1]["current_dir"] == "../tools"
+    assert config["test"]["test_steps"][1]["program"] == "./target/release/vis"
+
+    interactive_files = contest_init.starter_files("ahc068", "ahc-068", interactive=True)
+    interactive_config = tomllib.loads(
+        interactive_files["contests/ahc-068/eval/pahcer_config.toml"]
+    )
+    assert len(interactive_config["test"]["test_steps"]) == 1
+    assert (
+        interactive_config["test"]["test_steps"][0]["program"] == "../tools/target/release/tester"
+    )
 
 
 def test_starter_ppo_configs_use_shared_training_sections(tmp_path: Path) -> None:
     files = contest_init.starter_files("ahc068", "ahc-068")
 
-    for name in ("ppo_smoke.toml", "ppo_train.toml"):
+    for name in ("ppo_smoke.toml", "ppo_fast.toml", "ppo_train.toml"):
         path = tmp_path / name
         path.write_text(files[f"contests/ahc-068/configs/{name}"], encoding="utf-8")
         parsed = tomllib.loads(path.read_text(encoding="utf-8"))
         config = load_toml_config(path, defaults=CONFIG_DEFAULTS)
 
         assert "train" not in parsed
-        assert set(parsed) == {"training", "ppo", "wandb", "model"}
+        assert set(parsed) == {"training", "ppo", "evaluation", "wandb", "model"}
         assert config["wandb_project"] == "ahcrl-meta-ahc068"
+        assert config["optimizer"] == "modula"
         assert config["proximal_ewma"] is True
         assert config["proximal_ewma_com"] == 256.0
         assert "ppo-ewma" in config["wandb_name"]
         assert "ewma" in config["wandb_tags"]
 
 
-def test_starter_uses_shared_rust_env_protocol(tmp_path: Path) -> None:
-    files = contest_init.starter_files("ahc068", "ahc-068")
+@pytest.mark.parametrize("template", ["grid", "set", "mlp"])
+def test_starter_uses_shared_rust_env_protocol(tmp_path: Path, template: str) -> None:
+    files = contest_init.starter_files("ahc068", "ahc-068", template=template)
     manifest = files["contests/ahc-068/rl-tools/Cargo.toml"]
     library = files["contests/ahc-068/rl-tools/src/lib.rs"]
     server = files["contests/ahc-068/rl-tools/src/bin/rl_env.rs"]
@@ -97,12 +86,13 @@ def test_starter_uses_shared_rust_env_protocol(tmp_path: Path) -> None:
     assert "impl ContestEnv for Ahc068Env" in library
     assert "StepOutcome" in library
     assert "fn initial_outcome(&self) -> StepOutcome" in library
-    assert "fn step(&mut self, _action: u32) -> Result<StepOutcome, String>" in library
+    assert "fn step(&mut self, action: u32) -> Result<StepOutcome, String>" in library
     assert "fn reward(&self)" not in library
     assert "pub fn from_seed(seed: u64, _config: &Ahc068EnvConfig)" in library
     assert "TODO: 公式 simulator を1ターン進める" in library
     assert "server_main::<Ahc068Factory>()" in server
     assert "src/ahcrl/contests/ahc068/rust_vec_env.py" not in files
+    assert "contests/ahc-068/scripts/export_submit.py" in files
     assert files["contests/ahc-068/rust-toolchain.toml"].startswith(
         '[toolchain]\nchannel = "stable"'
     )
@@ -111,7 +101,7 @@ def test_starter_uses_shared_rust_env_protocol(tmp_path: Path) -> None:
     )
     assert "tools/src/rl_bridge.rs" in files["contests/ahc-068/README.md"]
 
-    library_path = tmp_path / "lib.rs"
+    library_path = tmp_path / f"lib_{template}.rs"
     library_path.write_text(library, encoding="utf-8")
     subprocess.run(["rustfmt", "--check", str(library_path)], check=True)
 
@@ -146,6 +136,7 @@ def test_main_creates_layout_and_preserves_existing_files(tmp_path, monkeypatch)
     assert contest_init.main(["ahc068"]) == 0
     contest_root = tmp_path / "contests" / "ahc-068"
     assert (contest_root / "README.md").exists()
+    assert (contest_root / "scripts" / "export_submit.py").exists()
     assert (contest_root / "tools" / "in").is_dir()
     assert (contest_root / "tools" / "out").is_dir()
     assert not (contest_root / "eval" / "tools").exists()

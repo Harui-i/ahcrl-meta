@@ -39,6 +39,30 @@ pub struct TensorSpec {
 }
 
 impl TensorSpec {
+    pub fn new(name: impl Into<String>, dtype: DType, shape: impl Into<Vec<usize>>) -> Self {
+        Self {
+            name: name.into(),
+            dtype,
+            shape: shape.into(),
+        }
+    }
+
+    pub fn u8(name: impl Into<String>, shape: impl Into<Vec<usize>>) -> Self {
+        Self::new(name, DType::U8, shape)
+    }
+
+    pub fn f32(name: impl Into<String>, shape: impl Into<Vec<usize>>) -> Self {
+        Self::new(name, DType::F32, shape)
+    }
+
+    pub fn f16(name: impl Into<String>, shape: impl Into<Vec<usize>>) -> Self {
+        Self::new(name, DType::F16, shape)
+    }
+
+    pub fn i64(name: impl Into<String>, shape: impl Into<Vec<usize>>) -> Self {
+        Self::new(name, DType::I64, shape)
+    }
+
     pub fn elements_per_env(&self) -> Result<usize, String> {
         self.shape.iter().try_fold(1_usize, |size, &dimension| {
             if dimension == 0 {
@@ -64,6 +88,14 @@ pub struct EnvSpec {
 }
 
 impl EnvSpec {
+    pub fn new(observations: Vec<TensorSpec>, metrics: Vec<TensorSpec>) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            observations,
+            metrics,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.protocol_version != PROTOCOL_VERSION {
             return Err(format!(
@@ -1166,6 +1198,46 @@ fn write_batch<F: EnvFactory>(
         .map_err(|error| format!("failed to finish batch header: {error}"))
 }
 
+pub fn write_u8_slice(values: &[u8], destination: &mut [u8]) -> Result<(), String> {
+    if destination.len() != values.len() {
+        return Err(format!(
+            "destination has {} bytes, expected {}",
+            destination.len(),
+            values.len()
+        ));
+    }
+    destination.copy_from_slice(values);
+    Ok(())
+}
+
+pub fn write_bool_slice(values: &[bool], destination: &mut [u8]) -> Result<(), String> {
+    write_bool_iter(values.iter().copied(), destination)
+}
+
+pub fn write_bool_iter(
+    values: impl IntoIterator<Item = bool>,
+    destination: &mut [u8],
+) -> Result<(), String> {
+    let mut written = 0_usize;
+    for value in values {
+        if written >= destination.len() {
+            return Err(format!(
+                "bool iterator exceeded destination length {}",
+                destination.len()
+            ));
+        }
+        destination[written] = u8::from(value);
+        written += 1;
+    }
+    if written != destination.len() {
+        return Err(format!(
+            "destination has {} bytes, expected {written}",
+            destination.len()
+        ));
+    }
+    Ok(())
+}
+
 pub fn write_f32_slice(values: &[f32], destination: &mut [u8]) -> Result<(), String> {
     write_numeric_slice(values, destination, f32::to_le_bytes)
 }
@@ -1673,5 +1745,30 @@ mod tests {
                 .unwrap_err();
         std::fs::remove_file(shared_path).unwrap();
         assert!(error.contains("failed to read actions"));
+    }
+
+    #[test]
+    fn tensor_spec_and_u8_bool_write_helpers_validate_lengths() {
+        let spec = EnvSpec::new(
+            vec![
+                TensorSpec::u8("board", [2, 3]),
+                TensorSpec::f32("feat", [4]),
+                TensorSpec::f16("half", [2]),
+                TensorSpec::i64("ids", [1]),
+            ],
+            Vec::new(),
+        );
+        spec.validate().unwrap();
+        assert_eq!(spec.protocol_version, PROTOCOL_VERSION);
+
+        let mut bytes = [0_u8; 3];
+        write_u8_slice(&[1, 2, 3], &mut bytes).unwrap();
+        assert_eq!(bytes, [1, 2, 3]);
+        assert!(write_u8_slice(&[1, 2], &mut bytes).is_err());
+
+        write_bool_slice(&[true, false, true], &mut bytes).unwrap();
+        assert_eq!(bytes, [1, 0, 1]);
+        assert!(write_bool_iter([true, false], &mut bytes).is_err());
+        assert!(write_bool_iter([true, false, true, false], &mut bytes).is_err());
     }
 }

@@ -1,0 +1,34 @@
+[general]
+version = "0.3.1"
+
+[problem]
+problem_name = "ahc076"
+objective = "Max"
+score_regex = '(?m)^\s*Score\s*=\s*(?P<score>-?\d+)\s*$'
+
+[test]
+start_seed = 0
+end_seed = 100
+threads = 0
+out_dir = "./pahcer"
+
+[[test.compile_steps]]
+program = "cargo"
+args = ["build", "--release", "--manifest-path", "../tools/Cargo.toml"]
+
+[[test.compile_steps]]
+program = "../../../scripts/build_cpp.sh"
+args = ["main.cpp", "a.out"]
+
+[[test.test_steps]]
+program = "./a.out"
+stdin = "../tools/in/{SEED04}.txt"
+stdout = "../tools/out/{SEED04}.txt"
+stderr = "../tools/err/{SEED04}.txt"
+measure_time = true
+
+[[test.test_steps]]
+program = "./target/release/vis"
+args = ["./in/{SEED04}.txt", "./out/{SEED04}.txt"]
+current_dir = "../tools"
+measure_time = false
