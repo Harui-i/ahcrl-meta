@@ -395,6 +395,24 @@ PII mc_hyb_search(
     int k2_run = SEARCH_MC_TWO_STEP_K;
     while (k2_run >= 2 && avail < (1.0 + S * count) * nn_ms + k2_run * k2_unit + 0.12 * S * non_nn) --k2_run;
 
+    vector<vector<PII>> scenarios(S, vector<PII>(st.m));
+    for (int p = 1; p < st.m; ++p) {
+        vector<int> strata(S);
+        iota(strata.begin(), strata.end(), 0);
+        for (int i = S - 1; i > 0; --i) {
+            swap(strata[i], strata[static_cast<int>(rng.next_f64() * (i + 1))]);
+        }
+        for (int s = 0; s < S; ++s) {
+            double u = (strata[s] + rng.next_f64()) / S, c = 0.0;
+            int pick = st.pos[p].first * N + st.pos[p].second;
+            for (int idx = 0; idx < HW; ++idx) {
+                c += dists[p - 1][idx];
+                if (dists[p - 1][idx] > 0) pick = idx;
+                if (c > u) break;
+            }
+            scenarios[s][p] = {pick / N, pick % N};
+        }
+    }
     auto base_cf = compact_filters(pfilters, SEARCH_CHILD_PF_PARTICLES);
     vector<double> scores(count, 0.0);
     vector<PII> mv(st.m);
@@ -402,7 +420,7 @@ PII mc_hyb_search(
     vector<vector<PF>> sampled_cfs;
     for (int s = 0; s < S; ++s) {
         auto cf = base_cf;
-        sample_opp(rng, mv);
+        mv = scenarios[s];
         for (int p = 1; p < st.m; ++p) if (st.turn + 1 < T) cf[p - 1].update(st, p, mv[p]);
         const bool rot = (s & 1) != 0;
         for (int i = 0; i < count; ++i) {
@@ -481,6 +499,11 @@ PII choose_action(
     if (g_stats.t0_ms < 0.0) g_stats.t0_ms = elapsed_ms();
     auto candidates = get_candidates(st, 0);
     if (candidates.size() <= 1) return candidates.empty() ? st.pos[0] : candidates.front();
+#ifdef AHC061_MC_HYB
+    if (st.m >= 3 && st.turn == T - 1) {
+        return mc_hyb_search(model, st, pfilters, candidates, static_cast<int>(candidates.size()), {});
+    }
+#endif
 #ifdef AHC061_U1M2_DEDICATED
     if (st.u == 1 && st.m == 2) {
         ++g_stats.one_ply;
