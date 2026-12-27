@@ -658,16 +658,22 @@ constexpr int ACTION_COUNT = BOARD_HEIGHT * BOARD_WIDTH;"""
     State best = initial;
     bool has_best = false;
     for (int trial = 0; trial < MAX_TRIALS; ++trial) {
-        if (trial > 0 && timer.elapsed_sec() >= TIME_BUDGET_SEC) break;
+        if (has_best && timer.elapsed_sec() >= TIME_BUDGET_SEC) break;
         State state = initial;
         double temp = (trial == 0 && GREEDY_FIRST) ? 0.0 : TEMPERATURE;
+        bool timed_out = false;
         for (int turn = 0; turn < MAX_TURNS && !state.done(); ++turn) {
+            if (has_best && timer.elapsed_sec() >= TIME_BUDGET_SEC) {
+                timed_out = true;
+                break;
+            }
             state.encode();
             auto logits = state.forward(model);
             int action = ahcrl_rt::select_action(logits, state.mask.data(), ACTION_COUNT, temp, rng);
             if (action < 0) break;
             state.apply(action);
         }
+        if (timed_out) break;
         if (!has_best || state.is_better_than(best)) {
             best = std::move(state);
             has_best = true;
