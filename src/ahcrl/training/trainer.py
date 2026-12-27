@@ -416,6 +416,9 @@ def run_ppo(
         checkpoint = load_latest_training_checkpoint(
             args.resume_dir, model=raw_model, optimizer=optimizer, device=device
         )
+        if isinstance(optimizer, torch.optim.Optimizer):
+            for param_group in optimizer.param_groups:
+                param_group["lr"] = float(args.lr)
         global_step = checkpoint.progress.global_step
         update = checkpoint.progress.update
         seed_cursor = TrainingSeedCursor.from_checkpoint(
@@ -638,9 +641,6 @@ def run_ppo(
             is_eval = bool(args.eval_enabled) and (
                 is_final or update % args.eval_interval_updates == 0
             )
-            checkpoint_path: Path | None = None
-            if is_final or is_eval or update % args.checkpoint_interval_updates == 0:
-                checkpoint_path = save_checkpoint()
 
             elapsed = max(time.perf_counter() - started, 1e-6)
             metrics = build_standard_ppo_metrics(
@@ -662,8 +662,9 @@ def run_ppo(
                 metrics |= extra_metrics_fn(rollout, args)
 
             eval_summary_text = ""
+            eval_result: Any = None
+            is_best = False
             if is_eval:
-                assert checkpoint_path is not None
                 eval_result = _evaluate_policy(
                     policy_fn=policy_fn,
                     make_env=make_env,
@@ -676,6 +677,19 @@ def run_ppo(
                     eval_result, temperature=float(args.eval_temperature)
                 )
                 metrics |= eval_metrics
+                eval_mean = float(eval_metrics["eval/score_mean"])
+                objective = str(args.eval_objective).lower()
+                is_best = _is_better_score(eval_mean, best_eval_score, objective)
+                if is_best:
+                    best_eval_score = eval_mean
+                eval_summary_text = f" eval_mean={eval_mean:.2f}{'*' if is_best else ''}"
+
+            checkpoint_path: Path | None = None
+            if is_final or is_eval or update % args.checkpoint_interval_updates == 0:
+                checkpoint_path = save_checkpoint()
+            if is_eval:
+                assert checkpoint_path is not None
+                assert eval_result is not None
                 append_evaluation_record(
                     args.run_dir,
                     global_step=global_step,
@@ -689,13 +703,8 @@ def run_ppo(
                     },
                     result=eval_result,
                 )
-                eval_mean = float(eval_metrics["eval/score_mean"])
-                objective = str(args.eval_objective).lower()
-                is_best = _is_better_score(eval_mean, best_eval_score, objective)
                 if is_best:
-                    best_eval_score = eval_mean
                     shutil.copy2(checkpoint_path, args.run_dir / BEST_CHECKPOINT_NAME)
-                eval_summary_text = f" eval_mean={eval_mean:.2f}{'*' if is_best else ''}"
 
             update_run_state(
                 args.run_dir,

@@ -6,6 +6,7 @@ import copy
 import subprocess
 from pathlib import Path
 
+import pytest
 import torch
 
 from ahcrl.export import (
@@ -80,6 +81,16 @@ def test_pack_and_dequantize_q4_modes() -> None:
     max_err = float((restored_large - large).abs().max().item())
     assert max_err < 0.35 * float(large.abs().max().item())
 
+    packed_g64 = pack_q4_tensor(large, group_size=64)
+    restored_g64 = dequantize_q4_tensor(packed_g64, tuple(large.shape))
+    assert torch.equal(
+        restored_g64, dequantize_q4_tensor(packed_g64, tuple(large.shape), group_size=64)
+    )
+    with pytest.raises(ValueError, match="group_size mismatch"):
+        dequantize_q4_tensor(packed_g64, tuple(large.shape), group_size=128)
+    with pytest.raises(ValueError, match="even integer"):
+        pack_q4_tensor(large, group_size=63)
+
 
 def test_preflight_reports_size_and_latency() -> None:
     model = SetTransformerActorCritic(
@@ -145,3 +156,22 @@ def test_cpp_libtorch_loads_q4_and_matches_python_logits(tmp_path: Path) -> None
         expected_fp32 = model.policy.eval()(board, global_feat).reshape(-1)
     assert float((actual_fp32 - expected_fp32).abs().max().item()) < 1e-4
     assert len(base91_encode(q4_bytes)) < len(base91_encode(fp32_bytes))
+
+    # Also verify non-default group_size works end-to-end in C++ Q4Reader!
+    q4_g64_policy = copy.deepcopy(model.policy).eval()
+    with torch.no_grad():
+        for param in q4_g64_policy.parameters():
+            param.copy_(
+                dequantize_q4_tensor(pack_q4_tensor(param, group_size=64), tuple(param.shape))
+            )
+        expected_g64 = q4_g64_policy(board, global_feat).reshape(-1)
+    q4_g64_bytes = export_q4_torchscript(model.policy, (board, global_feat), group_size=64)
+    g64_cpp = tmp_path / "test_q4_g64.cpp"
+    g64_bin = tmp_path / "test_q4_g64.out"
+    g64_cpp.write_text(render_submission(CPP_HARNESS, q4_g64_bytes), encoding="utf-8")
+    subprocess.run([str(BUILD_SCRIPT), str(g64_cpp), str(g64_bin)], check=True)
+    completed_g64 = subprocess.run([str(g64_bin)], check=True, capture_output=True, text=True)
+    actual_g64 = torch.tensor(
+        [float(x) for x in completed_g64.stdout.strip().split()], dtype=torch.float32
+    )
+    assert float((actual_g64 - expected_g64).abs().max().item()) < 1e-4

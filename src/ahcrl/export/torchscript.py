@@ -59,6 +59,11 @@ def c_string_chunks(value: str, width: int = 120) -> str:
     return "\n".join(chunks)
 
 
+def _validate_q4_group_size(group_size: int) -> None:
+    if group_size <= 0 or group_size % 2 != 0 or group_size > 65534:
+        raise ValueError(f"group_size must be an even integer in [2, 65534], got {group_size}")
+
+
 def pack_q4_tensor(
     tensor: torch.Tensor,
     *,
@@ -66,6 +71,7 @@ def pack_q4_tensor(
     min_values: int = Q4_MIN_VALUES,
 ) -> bytes:
     """Pack a tensor into grouped signed-int4 (mode 0) or FP16 (mode 1 for small tensors)."""
+    _validate_q4_group_size(group_size)
     values = tensor.detach().cpu().float().contiguous().reshape(-1)
     n = values.numel()
     if not bool(torch.isfinite(values).all()):
@@ -86,14 +92,14 @@ def pack_q4_tensor(
             quantized = torch.cat((quantized, torch.zeros(1, dtype=torch.int16)))
         packed = (quantized[::2] | (quantized[1::2] << 4)).to(torch.uint8)
         codes += packed.numpy().tobytes()
-    return b"\x00" + bytes(codes) + bytes(scales)
+    return b"\x00" + struct.pack("<H", group_size) + bytes(codes) + bytes(scales)
 
 
 def dequantize_q4_tensor(
     payload: bytes,
     shape: tuple[int, ...],
     *,
-    group_size: int = Q4_GROUP_SIZE,
+    group_size: int | None = None,
 ) -> torch.Tensor:
     """Inverse of :func:`pack_q4_tensor` for Python-side error checks and tests."""
     count = 1
@@ -106,8 +112,17 @@ def dequantize_q4_tensor(
         return torch.from_numpy(values.copy()).reshape(shape)
     if mode != 0:
         raise ValueError(f"unsupported q4 tensor mode: {mode}")
+    if len(body) < 2:
+        raise ValueError("truncated q4 tensor header")
+    stored_group_size = int(struct.unpack_from("<H", body, 0)[0])
+    _validate_q4_group_size(stored_group_size)
+    if group_size is not None and group_size != stored_group_size:
+        raise ValueError(
+            f"group_size mismatch: expected {group_size}, payload has {stored_group_size}"
+        )
+    body = body[2:]
     code_bytes = (count + 1) // 2
-    num_scales = (count + group_size - 1) // group_size
+    num_scales = (count + stored_group_size - 1) // stored_group_size
     raw_codes = np.frombuffer(body[:code_bytes], dtype=np.uint8)
     scales = np.frombuffer(
         body[code_bytes : code_bytes + 2 * num_scales], dtype="<f2", count=num_scales
@@ -119,7 +134,7 @@ def dequantize_q4_tensor(
     unpacked[1::2] = hi
     unpacked = unpacked[:count]
     unpacked = np.where(unpacked >= 8, unpacked - 16, unpacked).astype(np.float32)
-    scale_per_elem = np.repeat(scales, group_size)[:count]
+    scale_per_elem = np.repeat(scales, stored_group_size)[:count]
     return torch.from_numpy((unpacked * scale_per_elem).copy()).reshape(shape)
 
 
@@ -159,6 +174,7 @@ def export_q4_torchscript(
     The C++ runtime restores all parameters via ``set_data`` and freezes the module
     at startup, so any PyTorch architecture exports with zero C++ model code.
     """
+    _validate_q4_group_size(group_size)
     traced = _trace_cpu_policy(policy, example_inputs)
     parameters = list(traced.named_parameters())
     weights = bytearray(struct.pack("<I", len(parameters)))
@@ -289,14 +305,18 @@ struct Q4Reader {
         if (mode == 1) {
             for (float& v : values) v = half();
         } else if (mode == 0) {
+            int64_t group_size = u16();
+            if (group_size <= 0 || (group_size & 1) != 0) {
+                throw std::runtime_error("bad q4 group_size");
+            }
             size_t codes = pos;
             text(static_cast<size_t>((count + 1) / 2));
-            std::vector<float> scales(static_cast<size_t>((count + 127) / 128));
+            std::vector<float> scales(static_cast<size_t>((count + group_size - 1) / group_size));
             for (float& s : scales) s = half();
             for (int64_t i = 0; i < count; ++i) {
                 int code = (data.at(codes + static_cast<size_t>(i / 2)) >> (4 * (i & 1))) & 15;
                 if (code >= 8) code -= 16;
-                values[static_cast<size_t>(i)] = code * scales[static_cast<size_t>(i / 128)];
+                values[static_cast<size_t>(i)] = code * scales[static_cast<size_t>(i / group_size)];
             }
         } else {
             throw std::runtime_error("bad q4 tensor mode");

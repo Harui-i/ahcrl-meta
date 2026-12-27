@@ -208,3 +208,167 @@ def test_run_ppo_trains_evaluates_saves_best_and_resumes(tmp_path: Path) -> None
         source_model.policy.parameters(), target_model.policy.parameters(), strict=True
     ):
         assert torch.allclose(p_src, p_dst)
+
+
+def test_run_ppo_persists_best_eval_score_on_final_eval_and_resume(tmp_path: Path) -> None:
+    class _FixedScoreEnv(_DummyVecEnv):
+        def __init__(
+            self, num_envs: int, seed_start: int, seed_stride: int, fixed_score: int
+        ) -> None:
+            self._fixed_score = fixed_score
+            super().__init__(num_envs, seed_start, seed_stride)
+
+        def step_mask(self, active: np.ndarray, actions: np.ndarray) -> StepResult:
+            self._steps[active] += 1
+            reward = np.zeros(self.num_envs, dtype=np.float32)
+            done = self._steps >= 2
+            self._scores = np.where(done, self._fixed_score, 0).astype(np.int64)
+            self.obs = self._make_obs()
+            return StepResult(self.obs, reward, done, self._scores.copy(), {})
+
+    def make_model(args: argparse.Namespace) -> MLPActorCritic:
+        return MLPActorCritic(
+            obs_dim=6,
+            action_dim=4,
+            channels=int(args.model_channels),
+            blocks=int(args.model_blocks),
+        )
+
+    eval_score = {"value": 100}
+
+    def make_env(
+        num_envs: int, seed_start: int, seed_stride: int, _args: argparse.Namespace
+    ) -> _FixedScoreEnv:
+        return _FixedScoreEnv(num_envs, seed_start, seed_stride, eval_score["value"])
+
+    defaults: dict[str, Any] = {
+        "artifact_dir": tmp_path / "ppo",
+        "model_channels": 16,
+        "model_blocks": 1,
+    }
+    run_dir = run_ppo(
+        model_factory=make_model,
+        env_factory=make_env,
+        contest_defaults=defaults,
+        argv=[
+            "--device",
+            "cpu",
+            "--no-compile",
+            "--no-amp-bf16",
+            "--num-envs",
+            "2",
+            "--rollout-steps",
+            "4",
+            "--total-steps",
+            "8",
+            "--minibatch-size",
+            "4",
+            "--eval-enabled",
+            "--eval-seed-num",
+            "2",
+            "--eval-num-envs",
+            "2",
+            "--eval-interval-updates",
+            "10",
+            "--no-wandb",
+        ],
+    )
+
+    latest_payload = torch.load(
+        run_dir / "checkpoint_latest.pt", map_location="cpu", weights_only=False
+    )
+    best_payload = torch.load(
+        run_dir / BEST_CHECKPOINT_NAME, map_location="cpu", weights_only=False
+    )
+    assert latest_payload["extras"]["best_eval_score"] == 100.0
+    assert best_payload["extras"]["best_eval_score"] == 100.0
+    assert best_payload["progress"]["update"] == 1
+
+    # Resume with a worse evaluation score: best checkpoint must NOT be overwritten.
+    eval_score["value"] = 50
+    run_ppo(
+        model_factory=make_model,
+        env_factory=make_env,
+        contest_defaults=defaults,
+        argv=[
+            "--resume-dir",
+            str(run_dir),
+            "--total-steps",
+            "16",
+            "--no-wandb",
+        ],
+    )
+    latest_after = torch.load(
+        run_dir / "checkpoint_latest.pt", map_location="cpu", weights_only=False
+    )
+    best_after = torch.load(run_dir / BEST_CHECKPOINT_NAME, map_location="cpu", weights_only=False)
+    assert latest_after["progress"]["update"] == 2
+    assert latest_after["extras"]["best_eval_score"] == 100.0
+    assert best_after["progress"]["update"] == 1
+    assert best_after["extras"]["best_eval_score"] == 100.0
+
+
+def test_run_ppo_adamw_resume_applies_overridden_lr(tmp_path: Path) -> None:
+    def make_model(args: argparse.Namespace) -> MLPActorCritic:
+        return MLPActorCritic(
+            obs_dim=6,
+            action_dim=4,
+            channels=int(args.model_channels),
+            blocks=int(args.model_blocks),
+        )
+
+    def make_env(
+        num_envs: int, seed_start: int, seed_stride: int, _args: argparse.Namespace
+    ) -> _DummyVecEnv:
+        return _DummyVecEnv(num_envs, seed_start, seed_stride)
+
+    defaults: dict[str, Any] = {
+        "artifact_dir": tmp_path / "ppo",
+        "model_channels": 16,
+        "model_blocks": 1,
+    }
+    run_dir = run_ppo(
+        model_factory=make_model,
+        env_factory=make_env,
+        contest_defaults=defaults,
+        argv=[
+            "--device",
+            "cpu",
+            "--no-compile",
+            "--no-amp-bf16",
+            "--optimizer",
+            "adamw",
+            "--lr",
+            "0.001",
+            "--num-envs",
+            "2",
+            "--rollout-steps",
+            "4",
+            "--total-steps",
+            "8",
+            "--minibatch-size",
+            "4",
+            "--no-eval-enabled",
+            "--no-wandb",
+        ],
+    )
+
+    run_ppo(
+        model_factory=make_model,
+        env_factory=make_env,
+        contest_defaults=defaults,
+        argv=[
+            "--resume-dir",
+            str(run_dir),
+            "--lr",
+            "0.0002",
+            "--total-steps",
+            "16",
+            "--no-wandb",
+        ],
+    )
+    resumed_payload = torch.load(
+        run_dir / "checkpoint_latest.pt", map_location="cpu", weights_only=False
+    )
+    assert resumed_payload["config"]["lr"] == 0.0002
+    assert all(group["lr"] == 0.0002 for group in resumed_payload["optimizer"]["param_groups"])
