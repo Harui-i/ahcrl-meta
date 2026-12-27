@@ -655,6 +655,7 @@ def run_ppo(
                 rollout=rollout,
                 update_stats=stats,
             )
+            metrics |= {key: value for key, value in stats.items() if key.startswith("train/")}
             metrics["train/next_seed_start"] = seed_cursor.next_seed_start
             metrics["timing/collection_sec"] = collection_seconds
             metrics["timing/update_sec"] = update_seconds
@@ -724,10 +725,11 @@ def run_ppo(
 
             ep_score = metrics.get("episode/score_mean")
             ep_text = f" ep_score={ep_score:.2f}" if isinstance(ep_score, (int, float)) else ""
+            approx_kl = float(metrics.get("train/current_behavior_approx_kl", 0.0))
             print(
                 f"upd={update} step={global_step} fps={metrics['summary/fps']:.0f} "
                 f"rew={metrics['train/mean_reward']:.4f}{ep_text}{eval_summary_text} "
-                f"ent={stats['entropy']:.3f} kl={stats.get('current_behavior_approx_kl', 0.0):.4f} "
+                f"ent={stats['entropy']:.3f} kl={approx_kl:.4f} "
                 f"ev={metrics['train/explained_variance']:.3f}",
                 flush=True,
             )

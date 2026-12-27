@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 from typing import Any
 
@@ -183,6 +184,20 @@ def test_run_ppo_trains_evaluates_saves_best_and_resumes(tmp_path: Path) -> None
     assert (run_dir / BEST_CHECKPOINT_NAME).exists()
     assert (run_dir / "evaluations.jsonl").exists()
     assert (run_dir / "metrics.jsonl").exists()
+
+    metric_rows = [
+        json.loads(line)
+        for line in (run_dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert metric_rows
+    for required_key in (
+        "train/max_abs_log_ratio",
+        "train/clipfrac_all",
+        "train/current_behavior_approx_kl",
+        "train/proximal_behavior_ratio_mean",
+        "train/proximal_behavior_ratio_ess_fraction",
+    ):
+        assert required_key in metric_rows[-1]
 
     # Resume and run 1 more update
     resumed_dir = run_ppo(
