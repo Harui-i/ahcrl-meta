@@ -17,6 +17,7 @@ from ahcrl.export.torchscript import (
     find_latest_checkpoint,
     load_policy_from_checkpoint,
     pack_q4_tensor,
+    quantize_policy_q4,
     render_submission,
 )
 
@@ -38,6 +39,7 @@ __all__ = [
     "find_latest_checkpoint",
     "load_policy_from_checkpoint",
     "pack_q4_tensor",
+    "quantize_policy_q4",
     "render_submission",
     "run_preflight",
 ]

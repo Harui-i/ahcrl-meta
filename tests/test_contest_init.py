@@ -92,7 +92,9 @@ def test_starter_uses_shared_rust_env_protocol(tmp_path: Path, template: str) ->
     assert "TODO: 公式 simulator を1ターン進める" in library
     assert "server_main::<Ahc068Factory>()" in server
     assert "src/ahcrl/contests/ahc068/rust_vec_env.py" not in files
-    assert "contests/ahc-068/scripts/export_submit.py" in files
+    export_script = files["contests/ahc-068/scripts/export_submit.py"]
+    assert "quantize_policy_q4" in export_script
+    assert "parity_policy = policy if args.fp32 else quantize_policy_q4(policy)" in export_script
     assert files["contests/ahc-068/rust-toolchain.toml"].startswith(
         '[toolchain]\nchannel = "stable"'
     )

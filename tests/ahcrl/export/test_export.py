@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import subprocess
 from pathlib import Path
 
@@ -15,6 +14,7 @@ from ahcrl.export import (
     export_q4_torchscript,
     export_torchscript,
     pack_q4_tensor,
+    quantize_policy_q4,
     render_submission,
     run_preflight,
 )
@@ -122,10 +122,11 @@ def test_cpp_libtorch_loads_q4_and_matches_python_logits(tmp_path: Path) -> None
     global_feat = torch.full((1, 3), -0.25, dtype=torch.float32)
 
     # Reference logits using Python-side Q4 dequantization
-    q4_policy = copy.deepcopy(model.policy).eval()
+    orig_params = [param.detach().clone() for param in model.policy.parameters()]
+    q4_policy = quantize_policy_q4(model.policy)
+    for orig, current in zip(orig_params, model.policy.parameters(), strict=True):
+        assert torch.equal(orig, current)
     with torch.no_grad():
-        for param in q4_policy.parameters():
-            param.copy_(dequantize_q4_tensor(pack_q4_tensor(param), tuple(param.shape)))
         expected = q4_policy(board, global_feat).reshape(-1)
 
     q4_bytes = export_q4_torchscript(model.policy, (board, global_feat))
@@ -158,12 +159,8 @@ def test_cpp_libtorch_loads_q4_and_matches_python_logits(tmp_path: Path) -> None
     assert len(base91_encode(q4_bytes)) < len(base91_encode(fp32_bytes))
 
     # Also verify non-default group_size works end-to-end in C++ Q4Reader!
-    q4_g64_policy = copy.deepcopy(model.policy).eval()
+    q4_g64_policy = quantize_policy_q4(model.policy, group_size=64)
     with torch.no_grad():
-        for param in q4_g64_policy.parameters():
-            param.copy_(
-                dequantize_q4_tensor(pack_q4_tensor(param, group_size=64), tuple(param.shape))
-            )
         expected_g64 = q4_g64_policy(board, global_feat).reshape(-1)
     q4_g64_bytes = export_q4_torchscript(model.policy, (board, global_feat), group_size=64)
     g64_cpp = tmp_path / "test_q4_g64.cpp"

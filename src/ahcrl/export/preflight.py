@@ -14,10 +14,9 @@ from ahcrl.export.torchscript import (
     ATCODER_SOURCE_LIMIT_BYTES,
     base91_encode,
     c_string_chunks,
-    dequantize_q4_tensor,
     export_q4_torchscript,
     export_torchscript,
-    pack_q4_tensor,
+    quantize_policy_q4,
 )
 
 
@@ -68,11 +67,8 @@ def run_preflight(
     estimated_cpp_bytes = len(encoded_q4) + cpp_overhead_bytes
 
     # Check Q4 quantization error in Python without compiling C++.
-    q4_policy = copy.deepcopy(cpu_policy)
+    q4_policy = quantize_policy_q4(cpu_policy)
     with torch.no_grad():
-        for param in q4_policy.parameters():
-            packed = pack_q4_tensor(param)
-            param.copy_(dequantize_q4_tensor(packed, tuple(param.shape)))
         ref_out = cpu_policy(*cpu_inputs)
         q4_out = q4_policy(*cpu_inputs)
         if isinstance(ref_out, tuple):

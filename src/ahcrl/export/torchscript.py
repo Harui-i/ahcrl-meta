@@ -138,6 +138,22 @@ def dequantize_q4_tensor(
     return torch.from_numpy((unpacked * scale_per_elem).copy()).reshape(shape)
 
 
+def quantize_policy_q4(
+    policy: nn.Module,
+    *,
+    group_size: int = Q4_GROUP_SIZE,
+    min_values: int = Q4_MIN_VALUES,
+) -> nn.Module:
+    """Return a CPU FP32 copy of ``policy`` with Q4/FP16 round-tripped parameters."""
+    _validate_q4_group_size(group_size)
+    quantized = copy.deepcopy(policy).to(device="cpu", dtype=torch.float32).eval()
+    with torch.no_grad():
+        for parameter in quantized.parameters():
+            packed = pack_q4_tensor(parameter, group_size=group_size, min_values=min_values)
+            parameter.copy_(dequantize_q4_tensor(packed, tuple(parameter.shape)))
+    return quantized
+
+
 def _trace_cpu_policy(
     policy: nn.Module,
     example_inputs: tuple[torch.Tensor, ...],

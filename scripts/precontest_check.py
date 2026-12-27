@@ -5,16 +5,14 @@
 from __future__ import annotations
 
 import argparse
-import copy
 from pathlib import Path
 from typing import cast
 
 import torch
 
 from ahcrl.export import (
-    dequantize_q4_tensor,
     export_q4_torchscript,
-    pack_q4_tensor,
+    quantize_policy_q4,
     render_submission,
     run_preflight,
 )
@@ -112,10 +110,8 @@ def generate_codetest_probes(out_dir: Path) -> None:
     for name, (model, inputs, cpp_in) in _build_cases().items():
         torch.manual_seed(0)
         policy = cast(torch.nn.Module, model.policy).eval()
-        q4_ref = copy.deepcopy(policy)
+        q4_ref = quantize_policy_q4(policy)
         with torch.no_grad():
-            for param in q4_ref.parameters():
-                param.copy_(dequantize_q4_tensor(pack_q4_tensor(param), tuple(param.shape)))
             ref_logits = q4_ref(*inputs).reshape(-1)[:5].tolist()
         q4_bytes = export_q4_torchscript(policy, inputs)
         source = render_submission(PROBE_CPP_TEMPLATE, q4_bytes, {"INPUTS": cpp_in})

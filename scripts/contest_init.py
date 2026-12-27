@@ -712,6 +712,7 @@ from ahcrl.export import (
     export_torchscript,
     find_latest_checkpoint,
     load_policy_from_checkpoint,
+    quantize_policy_q4,
     render_submission,
     run_preflight,
 )
@@ -842,8 +843,9 @@ def main() -> None:
                 cwd=ROOT,
             )
 
+        parity_policy = policy if args.fp32 else quantize_policy_q4(policy)
         parity = check_score_parity(
-            policy=policy,
+            policy=parity_policy,
             make_env=make_env,
             obs_keys=OBS_KEYS,
             mask_key=MASK_KEY,
