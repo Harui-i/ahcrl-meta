@@ -22,8 +22,6 @@ checkpoint_interval_updates = 40
 
 [ppo]
 lr = 0.00088296365
-lr_schedule = "power"
-lr_warmup = false
 lr_power_t0 = 150000000
 lr_power_exponent = 0.7
 lr_min_ratio = 0.025
@@ -35,20 +33,16 @@ epochs = 1
 minibatch_size = 1024
 entropy_coef = 0.00005
 normalized_entropy = true
-entropy_target_start = 0.85
-entropy_target_end = 0.1
+entropy_target_start = 0.5
+entropy_target_end = 0.5
 entropy_target_schedule = "linear"
 entropy_auto_lr = 0.5
 value_coef = 0.5
 max_grad_norm = 0.5
-proximal_ewma = false
-proximal_ewma_com = 256.0
 reward_scale = true
-per_mu_reward_scale = true
 per_step_adv_norm = true
 adv_norm_floor = 0.02
 grpo_weight = 0.2
-grpo_mode = "max_rel"
 obs_norm = true
 obs_norm_epsilon = 1e-8
 
@@ -63,7 +57,7 @@ pf_particles = 64
 [evaluation]
 enabled = true
 interval_updates = 20
-pf_particles = 64
+pf_particles = 512
 seed_num = 512
 
 [wandb]

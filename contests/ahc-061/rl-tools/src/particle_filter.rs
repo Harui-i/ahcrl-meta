@@ -163,30 +163,6 @@ impl ParticleFilterSmc {
         mean
     }
 
-    pub fn predictive_distribution(&self, input: &Input, state: &State, player: usize) -> Vec<f32> {
-        let candidates = get_candidates(input, state, player);
-        self.predictive_distribution_for_candidates(input, state, player, &candidates)
-    }
-
-    pub fn predictive_distribution_for_candidates(
-        &self,
-        input: &Input,
-        state: &State,
-        player: usize,
-        candidates: &[(usize, usize)],
-    ) -> Vec<f32> {
-        let mut dist = vec![0.0_f64; input.N * input.N];
-        if candidates.is_empty() {
-            return vec![0.0; input.N * input.N];
-        }
-        for (particle, &weight) in self.particles.iter().zip(self.weights.iter()) {
-            add_policy_distribution(
-                input, state, player, candidates, particle, weight, &mut dist,
-            );
-        }
-        dist.into_iter().map(|v| v as f32).collect()
-    }
-
     pub fn predictive_distribution_board100_for_candidates(
         &self,
         input: &Input,
@@ -467,7 +443,9 @@ mod tests {
         pf.update(&input, &state, 1, observed);
         assert!((pf.weights().iter().sum::<f64>() - 1.0).abs() < 1e-9);
         assert!(pf.weights().iter().all(|w| w.is_finite() && *w >= 0.0));
-        let dist = pf.predictive_distribution(&input, &state, 1);
+        let candidates = get_candidates(&input, &state, 1);
+        let dist =
+            pf.predictive_distribution_board100_for_candidates(&input, &state, 1, &candidates);
         assert!(dist.iter().all(|v| v.is_finite() && *v >= 0.0));
         assert!((dist.iter().sum::<f32>() - 1.0).abs() < 1e-5);
     }

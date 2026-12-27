@@ -9,83 +9,20 @@ struct SearchStats {
     double t0_ms = -1.0;
 } g_stats;
 
-inline double elapsed_ms() {
-    return chrono::duration<double, milli>(chrono::steady_clock::now() - g_start_time).count();
-}
-
-inline pair<int, int> d4_coord(int x, int y, int sym) {
-    if (sym & 4) swap(x, y);
-    if (sym & 1) x = N - 1 - x;
-    if (sym & 2) y = N - 1 - y;
-    return {x, y};
-}
-
-inline const int* d4_syms(int folds) {
-    static constexpr int kSyms2[2] = {0, 3};
-    static constexpr int kSyms4[4] = {0, 3, 5, 6};
-    static constexpr int kSyms8[8] = {0, 1, 2, 3, 4, 5, 6, 7};
-    return folds == 2 ? kSyms2 : (folds == 4 ? kSyms4 : kSyms8);
-}
-
-vector<float> apply_d4_spatial(const vector<float>& src, int channels, int sym) {
-    if (sym == 0) return src;
-    vector<float> dst(src.size());
-    for (int r = 0; r < N; ++r) {
-        for (int c = 0; c < N; ++c) {
-            auto [nr, nc] = d4_coord(r, c, sym);
-            const int sidx = r * N + c, didx = nr * N + nc;
-            for (int ch = 0; ch < channels; ++ch) dst[ch * HW + didx] = src[ch * HW + sidx];
-        }
-    }
-    return dst;
-}
-
-vector<float> apply_d4_planes(const vector<float>& src, int sym, pair<int, int> pos0) {
-    if (sym == 0) return src;
-    vector<float> dst = apply_d4_spatial(src, NUM_PLANES, sym);
-    auto [nx, ny] = d4_coord(pos0.first, pos0.second, sym);
-    memcpy(&dst[PLANE_X_NORM * HW], &src[PLANE_X_NORM * HW], sizeof(float) * HW);
-    memcpy(&dst[PLANE_Y_NORM * HW], &src[PLANE_Y_NORM * HW], sizeof(float) * HW);
-    fill_n(&dst[PLANE_POS0_X_NORM * HW], HW, static_cast<float>(nx) / 9.0f);
-    fill_n(&dst[PLANE_POS0_Y_NORM * HW], HW, static_cast<float>(ny) / 9.0f);
-    return dst;
-}
-
 vector<float> forward_policy_tta(
     const PurePolicyValueModel& model, vector<float>& planes, const vector<float>& af,
-    const vector<pair<int, int>>& candidates, pair<int, int> pos0
+    const vector<PII>&, PII
 ) {
-    if constexpr (SEARCH_POLICY_TTA <= 1) {
-        ++g_stats.policy;
-        const double t0 = elapsed_ms();
-        auto r = model.forward_policy(planes, af);
-        g_stats.nn_ms += elapsed_ms() - t0;
-        return r;
-    } else {
-        const double t0 = elapsed_ms();
-        const int* syms = d4_syms(SEARCH_POLICY_TTA);
-        vector<float> acc(HW, -INFINITY);
-        for (auto [r, c] : candidates) acc[r * N + c] = 0.0f;
-        for (int i = 0; i < SEARCH_POLICY_TTA; ++i) {
-            auto p = apply_d4_planes(planes, syms[i], pos0);
-            auto a = apply_d4_spatial(af, ACTION_FEATURE_DIM, syms[i]);
-            auto out = model.forward_policy(p, a);
-            ++g_stats.policy;
-            for (auto [r, c] : candidates) {
-                auto [nr, nc] = d4_coord(r, c, syms[i]);
-                acc[r * N + c] += out[nr * N + nc];
-            }
-        }
-        g_stats.nn_ms += elapsed_ms() - t0;
-        const float inv = 1.0f / static_cast<float>(SEARCH_POLICY_TTA);
-        for (auto [r, c] : candidates) acc[r * N + c] *= inv;
-        return acc;
-    }
+    ++g_stats.policy;
+    const double t0 = elapsed_ms();
+    auto r = model.forward_policy(planes, af);
+    g_stats.nn_ms += elapsed_ms() - t0;
+    return r;
 }
 
 float forward_value_orient(
     const PurePolicyValueModel& model, vector<float>& planes,
-    const array<float, MAX_PLAYERS * 5>& cf, pair<int, int> pos0, bool rot
+    const array<float, MAX_PLAYERS * 5>& cf, PII pos0, bool rot
 ) {
     ++g_stats.value;
     const double t0 = elapsed_ms();
@@ -107,31 +44,21 @@ float forward_value_orient(
 
 float forward_value_tta(
     const PurePolicyValueModel& model, vector<float>& planes,
-    const array<float, MAX_PLAYERS * 5>& cf, pair<int, int> pos0
+    const array<float, MAX_PLAYERS * 5>& cf, PII pos0
 ) {
     if constexpr (SEARCH_VALUE_TTA <= 1) {
         return forward_value_orient(model, planes, cf, pos0, false);
-    } else if constexpr (SEARCH_VALUE_TTA == 2) {
+    } else {
+        // Run rotated copy before in-place normalization on unrotated planes.
         const float v1 = forward_value_orient(model, planes, cf, pos0, true);
         const float v0 = forward_value_orient(model, planes, cf, pos0, false);
         return 0.5f * (v0 + v1);
-    } else {
-        const double t0 = elapsed_ms();
-        const int* syms = d4_syms(SEARCH_VALUE_TTA);
-        float sum = 0.0f;
-        for (int i = 0; i < SEARCH_VALUE_TTA; ++i) {
-            auto p = apply_d4_planes(planes, syms[i], pos0);
-            sum += model.forward_value(p, cf);
-            ++g_stats.value;
-        }
-        g_stats.nn_ms += elapsed_ms() - t0;
-        return sum / static_cast<float>(SEARCH_VALUE_TTA);
     }
 }
 
-vector<ParticleFilterSmc> compact_filters(const vector<ParticleFilterSmc>& src, int max_p) {
+vector<PF> compact_filters(const vector<PF>& src, int max_p) {
     if (max_p <= 0) return src;
-    vector<ParticleFilterSmc> dst;
+    vector<PF> dst;
     dst.reserve(src.size());
     for (const auto& pf : src) {
         const int n = static_cast<int>(pf.particles.size());
@@ -139,7 +66,7 @@ vector<ParticleFilterSmc> compact_filters(const vector<ParticleFilterSmc>& src, 
             dst.push_back(pf);
             continue;
         }
-        ParticleFilterSmc c(1, 1);
+        PF c(1, 1);
         c.particles.clear();
         c.weights.clear();
         c.rng = pf.rng;
@@ -183,7 +110,6 @@ PII endgame_beam_search(
         State st;
         vector<PF> filters;
         int root_idx;
-        double logit_sum;
         double score;
     };
     const double eg_t0 = elapsed_ms();
@@ -200,14 +126,7 @@ PII endgame_beam_search(
         State child = simulate_step(st, root_moves);
         const double rlogit = root_logits[root_candidates[i].first * N + root_candidates[i].second];
         double sc = round(official_score_f64(child)) / reward_scale + SEARCH_ENDGAME_PW * rlogit;
-        if constexpr (SEARCH_ENDGAME_VALUE_PRUNE) {
-            if (child.turn < T) {
-                auto [cp, unused] = encode(child, get_candidates(child, 0), child_filters, 0, false);
-                sc += SEARCH_GAMMA * forward_value_orient(
-                    model, cp, build_critic_features(child, child_filters), child.pos[0], false);
-            }
-        }
-        beam.push_back({move(child), child_filters, i, 0.0, sc});
+        beam.push_back({move(child), child_filters, i, sc});
     }
     while (!beam.empty() && beam.front().st.turn < T) {
         if (elapsed_ms() >= turn_lim) break;
@@ -218,10 +137,9 @@ PII endgame_beam_search(
             auto cands = get_candidates(node.st, 0);
             if (cands.empty()) cands.push_back(node.st.pos[0]);
             int k = min(SEARCH_ENDGAME_K, static_cast<int>(cands.size()));
-            vector<float> l;
-            if (static_cast<int>(cands.size()) > k || SEARCH_ENDGAME_STEP_PW > 0.0) {
+            if (static_cast<int>(cands.size()) > k) {
                 auto [p, a] = encode(node.st, cands, node.filters);
-                l = forward_policy_tta(model, p, a, cands, node.st.pos[0]);
+                auto l = forward_policy_tta(model, p, a, cands, node.st.pos[0]);
                 partial_sort(cands.begin(), cands.begin() + k, cands.end(),
                              [&](auto u, auto v) { return l[u.first * N + u.second] > l[v.first * N + v.second]; });
             }
@@ -233,16 +151,8 @@ PII endgame_beam_search(
             for (int j = 0; j < k; ++j) {
                 mv[0] = cands[j];
                 State nxt = simulate_step(node.st, mv);
-                const double lsum = node.logit_sum + (l.empty() ? 0.0 : static_cast<double>(l[mv[0].first * N + mv[0].second]));
-                double sc = round(official_score_f64(nxt)) / reward_scale + root_bonus + SEARCH_ENDGAME_STEP_PW * lsum;
-                if constexpr (SEARCH_ENDGAME_VALUE_PRUNE) {
-                    if (nxt.turn < T) {
-                        auto [np, unused] = encode(nxt, get_candidates(nxt, 0), nf, 0, false);
-                        sc += SEARCH_GAMMA * forward_value_orient(
-                            model, np, build_critic_features(nxt, nf), nxt.pos[0], false);
-                    }
-                }
-                next_beam.push_back({move(nxt), need_filter ? nf : vector<PF>{}, node.root_idx, lsum, sc});
+                double sc = round(official_score_f64(nxt)) / reward_scale + root_bonus;
+                next_beam.push_back({move(nxt), need_filter ? nf : vector<PF>{}, node.root_idx, sc});
             }
         }
         if (cut) break;
@@ -258,19 +168,19 @@ PII endgame_beam_search(
     return best == beam.end() ? root_candidates.front() : root_candidates[best->root_idx];
 }
 
-vector<pair<double, pair<int, int>>> m2_top_opp_moves(
-    const State& st, const ParticleFilterSmc& pf, int max_k, double min_prob = 0.01, int max_p = 512
+vector<pair<double, PII>> m2_top_opp_moves(
+    const State& st, const PF& pf, int max_k, double min_prob = 0.01, int max_p = 512
 ) {
     auto cands = get_candidates(st, 1);
     if (cands.empty()) return {{1.0, st.pos[1]}};
     const auto dist = pf.predictive_distribution(st, 1, max_p);
-    vector<pair<double, pair<int, int>>> items;
+    vector<pair<double, PII>> items;
     items.reserve(cands.size());
     for (auto xy : cands) {
         items.push_back({static_cast<double>(dist[xy.first * N + xy.second]), xy});
     }
     sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    vector<pair<double, pair<int, int>>> out;
+    vector<pair<double, PII>> out;
     double wsum = 0.0;
     const int lim = min(max_k, static_cast<int>(items.size()));
     for (int i = 0; i < lim; ++i) {
@@ -514,7 +424,7 @@ PII choose_action(
 
     auto [planes, af] = encode(st, candidates, pfilters);
     const auto logits = forward_policy_tta(model, planes, af, candidates, st.pos[0]);
-    auto logit = [&](pair<int, int> move) { return logits[move.first * N + move.second]; };
+    auto logit = [&](PII move) { return logits[move.first * N + move.second]; };
     const int count = min(SEARCH_TOP_K, static_cast<int>(candidates.size()));
     partial_sort(candidates.begin(), candidates.begin() + count, candidates.end(),
                  [&](auto a, auto b) { return logit(a) > logit(b); });
@@ -530,7 +440,7 @@ PII choose_action(
     const int nn_done = g_stats.policy + g_stats.value;
     const double ms_per_nn = (nn_done >= 15) ? clamp(g_stats.nn_ms / static_cast<double>(nn_done), 0.15, 3.0) : 0.45;
     const double non_nn_t = max(0.0, (elapsed - g_stats.t0_ms - g_stats.nn_ms) / max(1, st.turn + 1));
-    if (elapsed + (max(1.0, 1.2 * SEARCH_POLICY_TTA * ms_per_nn) + non_nn_t) * (T - st.turn) >= SEARCH_TIME_LIMIT_MS) {
+    if (elapsed + (max(1.0, 1.2 * ms_per_nn) + non_nn_t) * (T - st.turn) >= SEARCH_TIME_LIMIT_MS) {
         ++g_stats.time_skip;
         return candidates.front();
     }
@@ -549,19 +459,12 @@ PII choose_action(
         }
     }
 
-    if constexpr (SEARCH_SKIP_PROB < 1.0) {
-        const float max_l = logit(candidates.front());
-        double sum_exp = 0.0;
-        for (auto mv : candidates) sum_exp += exp(static_cast<double>(logit(mv) - max_l));
-        if (1.0 / sum_exp >= SEARCH_SKIP_PROB) return candidates.front();
-    }
-
     vector<PF> child_filters;
     auto moves = predict_opponent_moves(st, pfilters, &child_filters);
 
     ++g_stats.one_ply;
     const double reward_scale = 100000.0 * SEARCH_REWARD_STD_TABLE[(st.u - 1) * 7 + (st.m - 2)];
-    const bool use_two_step = (SEARCH_TWO_STEP_K >= 2 && count >= 2 && st.m <= SEARCH_TWO_STEP_MAX_M);
+    const bool use_two_step = (SEARCH_TWO_STEP_K >= 2 && count >= 2);
     vector<double> scores(count);
     vector<State> children;
     if (use_two_step) children.reserve(count);
@@ -585,21 +488,20 @@ PII choose_action(
 
     if (use_two_step) {
         const int k2 = min(SEARCH_TWO_STEP_K, count);
-        const double gap = scores[order[0]] - scores[order[1]];
         const double now_ms = elapsed_ms();
         const int nn_cur = g_stats.policy + g_stats.value;
         const double nn_ms = (nn_cur >= 15) ? clamp(g_stats.nn_ms / static_cast<double>(nn_cur), 0.15, 3.0) : 0.45;
         const double non_nn = max(0.0, (now_ms - g_stats.t0_ms - g_stats.nn_ms) / max(1, st.turn + 1));
         const int eg_t = max(0, SEARCH_ENDGAME_TURNS - 1);
-        const double eg_res = (SEARCH_ENDGAME_TURNS >= 2 ? (SEARCH_ENDGAME_TURNS * 18.0 * SEARCH_POLICY_TTA + 15.0) : 10.0) * nn_ms + eg_t * non_nn + 25.0;
+        const double eg_res = (SEARCH_ENDGAME_TURNS >= 2 ? (SEARCH_ENDGAME_TURNS * 18.0 + 15.0) : 10.0) * nn_ms + eg_t * non_nn + 25.0;
         const double rem_ms = SEARCH_TIME_LIMIT_MS - now_ms - eg_res;
         const int rem_t = max(1, T - st.turn - eg_t);
         const double per_t = rem_ms / rem_t - non_nn;
-        const double min_1ply = (SEARCH_POLICY_TTA + SEARCH_TOP_K * SEARCH_VALUE_TTA) * nn_ms;
-        const double need_per_k2 = (SEARCH_POLICY_TTA + SEARCH_TWO_STEP_CHILD_K * SEARCH_VALUE_TTA) * nn_ms + 0.15 * non_nn;
+        const double min_1ply = (1.0 + SEARCH_TOP_K * SEARCH_VALUE_TTA) * nn_ms;
+        const double need_per_k2 = (1.0 + SEARCH_TWO_STEP_CHILD_K * SEARCH_VALUE_TTA) * nn_ms + 0.15 * non_nn;
         int k2_run = k2;
         while (k2_run >= 2 && per_t < min_1ply + k2_run * need_per_k2) --k2_run;
-        if (st.turn + 1 < T && gap <= SEARCH_TWO_STEP_GAP && k2_run >= 2) {
+        if (st.turn + 1 < T && k2_run >= 2) {
             for (int r = 0; r < k2_run; ++r) {
                 const int idx = order[r];
                 const State& child = children[idx];
@@ -608,10 +510,9 @@ PII choose_action(
                 const bool do_three = (st.turn >= SEARCH_LATE_THREE_STEP_TURN && child.turn + 1 < T
                     && per_t >= min_1ply + k2_run * need_per_k2 + (2.5 * SEARCH_VALUE_TTA * k2_run) * nn_ms);
                 const int ck = min(do_three ? 2 : SEARCH_TWO_STEP_CHILD_K, static_cast<int>(cands2.size()));
-                vector<float> logits2;
                 if (static_cast<int>(cands2.size()) > 1) {
                     auto [p2, a2] = encode(child, cands2, child_filters);
-                    logits2 = forward_policy_tta(model, p2, a2, cands2, child.pos[0]);
+                    auto logits2 = forward_policy_tta(model, p2, a2, cands2, child.pos[0]);
                     partial_sort(cands2.begin(), cands2.begin() + ck, cands2.end(),
                                  [&](auto u, auto v) { return logits2[u.first * N + u.second] > logits2[v.first * N + v.second]; });
                 }
@@ -654,14 +555,10 @@ PII choose_action(
                         gc_val += SEARCH_GAMMA * forward_value_tta(
                             model, gc_planes, build_critic_features(gc, gc_filters), gc.pos[0]);
                     }
-                    double gc_score = child_s + SEARCH_GAMMA * gc_val;
-                    if (!logits2.empty()) {
-                        gc_score += SEARCH_TWO_STEP_CHILD_PW * logits2[mv2[0].first * N + mv2[0].second];
-                    }
+                    const double gc_score = child_s + SEARCH_GAMMA * gc_val;
                     if (gc_score > best_gc) best_gc = gc_score;
                 }
-                const double s2 = best_gc + SEARCH_POLICY_WEIGHT * logit(candidates[idx]);
-                scores[idx] = (1.0 - SEARCH_TWO_STEP_WEIGHT) * scores[idx] + SEARCH_TWO_STEP_WEIGHT * s2;
+                scores[idx] = best_gc + SEARCH_POLICY_WEIGHT * logit(candidates[idx]);
             }
             sort(order.begin(), order.begin() + k2_run, [&](int a, int b) { return scores[a] > scores[b]; });
         }
