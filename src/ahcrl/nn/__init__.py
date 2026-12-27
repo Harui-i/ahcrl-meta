@@ -1,7 +1,20 @@
 """Neural network modules for PyTorch models."""
 
-from ahcrl.nn.blocks import ConvNeXtBlock
-from ahcrl.nn.components import make_group_norm
+from ahcrl.nn.blocks import (
+    ConvNeXtBlock,
+    GridAttentionBlock,
+    MultiHeadSelfAttention,
+    SwiGLU,
+    TransformerBlock,
+    TransformerEncoder,
+)
+from ahcrl.nn.components import (
+    Coord2dConcat,
+    GlobalMeanMaxPool,
+    ModularRMSNorm,
+    make_group_norm,
+    safe_amax,
+)
 from ahcrl.nn.fusion_blocks import (
     Abs,
     ConvexFusion,
@@ -31,10 +44,38 @@ from ahcrl.nn.observation import (
     CategoricalPlaneGroup,
     RunningObservationNormalizer,
 )
+from ahcrl.nn.templates import (
+    GridActorCritic,
+    GridPolicy,
+    GridValue,
+    MLPActorCritic,
+    MLPPolicy,
+    MLPValue,
+    SetTransformerActorCritic,
+    SetTransformerPolicy,
+    SetTransformerValue,
+)
 from ahcrl.nn.trunk import make_trunk
 
 __all__ = [
     "ConvNeXtBlock",
+    "Coord2dConcat",
+    "GlobalMeanMaxPool",
+    "GridActorCritic",
+    "GridAttentionBlock",
+    "GridPolicy",
+    "GridValue",
+    "MLPActorCritic",
+    "MLPPolicy",
+    "MLPValue",
+    "ModularRMSNorm",
+    "MultiHeadSelfAttention",
+    "SetTransformerActorCritic",
+    "SetTransformerPolicy",
+    "SetTransformerValue",
+    "SwiGLU",
+    "TransformerBlock",
+    "TransformerEncoder",
     "Abs",
     "ConvexFusion",
     "MeanSubtract",
@@ -60,4 +101,5 @@ __all__ = [
     "make_trunk",
     "mark_bounded_diagonal_parameter",
     "mark_bounded_rms_parameter",
+    "safe_amax",
 ]

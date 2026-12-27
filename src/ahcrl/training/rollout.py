@@ -2,10 +2,28 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+import numpy as np
 import torch
+
+from ahcrl.envs.rust_vec_env import TensorSpec
+
+
+def numpy_dtype_to_torch(dtype: np.dtype, *, is_mask: bool = False) -> torch.dtype:
+    """Map a RustVecEnv numpy dtype to the corresponding torch dtype."""
+    if is_mask:
+        return torch.bool
+    if dtype == np.dtype("<f2"):
+        return torch.float16
+    if dtype == np.dtype("<f4"):
+        return torch.float32
+    if dtype == np.dtype("<i8"):
+        return torch.int64
+    if dtype == np.dtype("u1"):
+        return torch.uint8
+    raise TypeError(f"unsupported numpy dtype for RolloutBuffer: {dtype}")
 
 
 @dataclass(frozen=True)
@@ -105,3 +123,31 @@ class RolloutBuffer:
 
     def reset(self) -> None:
         self._written.zero_()
+
+    @classmethod
+    def from_env_specs(
+        cls,
+        steps: int,
+        num_envs: int,
+        observation_specs: Sequence[TensorSpec],
+        extra_fields: Mapping[str, RolloutFieldSpec] | None = None,
+        *,
+        device: torch.device | str = "cpu",
+        mask_names: Sequence[str] = ("mask", "action_mask"),
+    ) -> RolloutBuffer:
+        """Build a RolloutBuffer automatically from RustVecEnv observation specs."""
+        target_device = torch.device(device)
+        mask_name_set = set(mask_names)
+        fields: dict[str, RolloutFieldSpec] = {}
+        for spec in observation_specs:
+            fields[spec.name] = RolloutFieldSpec(
+                shape=spec.shape,
+                dtype=numpy_dtype_to_torch(spec.dtype, is_mask=spec.name in mask_name_set),
+                device=target_device,
+            )
+        if extra_fields:
+            for name, field_spec in extra_fields.items():
+                if name in fields:
+                    raise ValueError(f"extra rollout field collides with observation: {name!r}")
+                fields[name] = field_spec
+        return cls(steps, num_envs, fields)
