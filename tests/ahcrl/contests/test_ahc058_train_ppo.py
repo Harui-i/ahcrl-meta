@@ -17,10 +17,11 @@ from ahcrl.contests.ahc058.train_ppo import (
     _compute_advantages,
     _entropy_coef,
     _learning_rate,
+    _load_ewma_state,
     parse_args,
 )
 from ahcrl.nn.modula import build_modula_parameter_specs
-from ahcrl.training import FP32MasterWeights, HybridModularOptimizer, build_optimizer
+from ahcrl.training import FP32MasterWeights, HybridModularOptimizer, PolicyEWMA, build_optimizer
 
 
 def test_ppo_configs_and_cli_expose_modula_ewma_and_wandb() -> None:
@@ -200,3 +201,32 @@ def test_model_modula_optimizer_step() -> None:
     next_logits, next_values = model(torch.randn(4, NUM_FEATURES))
     assert torch.isfinite(next_logits).all()
     assert torch.isfinite(next_values).all()
+
+
+def test_load_ewma_state_accepts_shared_and_legacy_checkpoint_formats() -> None:
+    model = PPOModel(channels=8, blocks=1, heads=4)
+    ewma = PolicyEWMA(model.policy, center_of_mass=8.0)
+    with torch.no_grad():
+        for p in model.policy.parameters():
+            p.fill_(2.0)
+    ewma.update(model.policy)
+
+    # Current shared PolicyEWMA format
+    restored_new = PolicyEWMA(model.policy, center_of_mass=8.0)
+    _load_ewma_state(restored_new, ewma.state_dict())
+    assert restored_new.weight == pytest.approx(ewma.weight)
+    assert restored_new.age == pytest.approx(ewma.age)
+
+    # Legacy ProximalPolicyEWMA format
+    legacy_state = {
+        "center_of_mass": ewma.center_of_mass,
+        "total_weight": ewma.weight,
+        "weighted_age": ewma.age,
+        "master_parameters": [p.detach().cpu().clone() for p in ewma.parameters],
+    }
+    restored_legacy = PolicyEWMA(model.policy, center_of_mass=8.0)
+    _load_ewma_state(restored_legacy, legacy_state)
+    assert restored_legacy.weight == pytest.approx(ewma.weight)
+    assert restored_legacy.age == pytest.approx(ewma.age)
+    for expected, actual in zip(ewma.parameters, restored_legacy.parameters, strict=True):
+        assert torch.equal(expected, actual)

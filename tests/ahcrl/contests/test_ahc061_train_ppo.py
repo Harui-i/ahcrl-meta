@@ -404,6 +404,95 @@ def test_resume_allows_extending_total_steps_and_cooldown(tmp_path: Path) -> Non
     assert resumed.lr_min_ratio == pytest.approx(0.01)
 
 
+def test_resume_migrates_legacy_rope_config_and_rejects_unsupported_settings(
+    tmp_path: Path,
+) -> None:
+    base = parse_args(["--total-steps", "200000000", "--entropy-target-start", "0.5"])
+    saved = config_for_save(vars(base), runtime_keys=RUNTIME_KEYS)
+    legacy_rope = {
+        **saved,
+        "proximal_ewma": False,
+        "proximal_ewma_com": 256.0,
+        "lr_schedule": "power",
+        "lr_warmup": False,
+        "lr_warmup_fraction": 0.04,
+        "lr_decay_fraction": 0.15,
+        "lr_resume_warmup_steps": 0,
+        "lr_resume_warmup_start_step": None,
+        "lr_resume_warmup_start_lr": None,
+        "grpo_mode": "max_rel",
+        "per_mu_reward_scale": True,
+        "entropy_coef_end": None,
+        "entropy_schedule_start_fraction": 0.0,
+        "distill_teacher_checkpoint": None,
+        "distill_coef": 0.0,
+        "distill_decay_steps": 100_000_000,
+        "distill_decay_start_steps": 0,
+        "distill_schedule_floor": 0.0,
+        "distill_teacher_steps": 0,
+        "distill_stop_after_teacher": False,
+        "distill_epochs": 1,
+        "distill_value_coef": 0.0,
+        "distill_value_follow_policy_schedule": False,
+        "model_critic_channels": 0,
+        "model_kernel_size": 3,
+        "model_global_context": False,
+        "model_grid_attention": False,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(legacy_rope))
+
+    resumed = parse_args(
+        [
+            "--resume-dir",
+            str(tmp_path),
+            "--total-steps",
+            "4500000000",
+            "--lr-decay-start-step",
+            "4100000000",
+            "--lr-min-ratio",
+            "0.01",
+        ]
+    )
+    assert resumed.total_steps == 4_500_000_000
+    assert resumed.model_token_heads == 2
+    assert not hasattr(resumed, "proximal_ewma")
+    assert not hasattr(resumed, "lr_schedule")
+
+    with pytest.raises(ValueError, match="disallowed keys"):
+        parse_args(["--resume-dir", str(tmp_path), "--model-channels", "128"])
+
+    for overrides, pattern in (
+        ({"model_token_heads": 0}, "non-token"),
+        ({"proximal_ewma": True}, "proximal_ewma"),
+        ({"lr_schedule": "wsd"}, "lr_schedule"),
+        ({"lr_warmup": True}, "lr_warmup"),
+        ({"per_mu_reward_scale": False}, "scalar reward scaling"),
+        ({"grpo_mode": "std"}, "grpo_mode"),
+        ({"distill_coef": 0.5}, "distillation"),
+        ({"entropy_coef_end": 0.001}, "entropy_coef_end"),
+        ({"unknown_flag": 1}, "unknown saved config keys"),
+    ):
+        (tmp_path / pattern.replace(" ", "_")).mkdir(exist_ok=True)
+        bad_dir = tmp_path / pattern.replace(" ", "_")
+        (bad_dir / "config.json").write_text(json.dumps({**legacy_rope, **overrides}))
+        with pytest.raises(ValueError, match=pattern):
+            parse_args(["--resume-dir", str(bad_dir)])
+
+    # Older pre-refactor configs omitting lr_schedule, per_mu_reward_scale, or grpo_mode
+    # are also rejected because their historical defaults are no longer supported.
+    for omitted_key, pattern in (
+        ("lr_schedule", "lr_schedule='cosine'"),
+        ("per_mu_reward_scale", "scalar reward scaling"),
+        ("grpo_mode", "grpo_mode='std'"),
+    ):
+        older = {k: v for k, v in legacy_rope.items() if k != omitted_key}
+        older_dir = tmp_path / f"omit_{omitted_key}"
+        older_dir.mkdir()
+        (older_dir / "config.json").write_text(json.dumps(older))
+        with pytest.raises(ValueError, match=pattern):
+            parse_args(["--resume-dir", str(older_dir)])
+
+
 def test_per_mu_reward_scaler_scales_buckets_independently_and_round_trips() -> None:
     scaler = PerMURewardScaler()
     rewards = torch.tensor([[10.0, -10.0, 1.0, -1.0], [10.0, -10.0, 1.0, -1.0]])

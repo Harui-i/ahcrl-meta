@@ -6,7 +6,7 @@ import argparse
 import contextlib
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -467,6 +467,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return argparse.Namespace(**config)
 
 
+def _load_ewma_state(proximal: PolicyEWMA, state: Mapping[str, Any]) -> None:
+    """Load PolicyEWMA state, translating legacy ProximalPolicyEWMA checkpoint keys."""
+    if "weight" not in state and "total_weight" in state:
+        state = {
+            "center_of_mass": state["center_of_mass"],
+            "weight": state["total_weight"],
+            "age": state["weighted_age"],
+            "parameters": state["master_parameters"],
+        }
+    proximal.load_state_dict(state)
+
+
 def main() -> None:
     args = parse_args()
     args.run_dir = prepare_run_dir(artifact_dir=args.artifact_dir, resume_dir=args.resume_dir)
@@ -495,7 +507,7 @@ def main() -> None:
         master.load_state_dict(checkpoint.extras["master_weights"])
         master.copy_master_to_model()
         if proximal is not None and checkpoint.extras.get("proximal_policy_ewma") is not None:
-            proximal.load_state_dict(checkpoint.extras["proximal_policy_ewma"])
+            _load_ewma_state(proximal, checkpoint.extras["proximal_policy_ewma"])
         if scaler is not None and checkpoint.extras.get("reward_scaler") is not None:
             scaler.load_state_dict(checkpoint.extras["reward_scaler"])
         if (

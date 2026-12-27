@@ -1,9 +1,11 @@
 """PPO trainer for AHC061 RoPE token models using the shared Rust vector-environment protocol."""
 
 import argparse
+import json
 import math
 import os
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -45,6 +47,7 @@ from ahcrl.training import (
     update_run_state,
     write_config,
 )
+from ahcrl.training.config import load_toml_config
 from ahcrl.training.ppo import policy_surrogate, tensor_range
 
 from .encoder import (
@@ -156,6 +159,92 @@ WANDB_CONFIG_KEYS = {
     "wandb_mode",
     "wandb_tags",
 }
+_LEGACY_INERT_CONFIG_KEYS = frozenset(
+    {
+        "proximal_ewma",
+        "proximal_ewma_com",
+        "lr_schedule",
+        "lr_warmup",
+        "lr_warmup_fraction",
+        "lr_decay_fraction",
+        "lr_resume_warmup_steps",
+        "lr_resume_warmup_start_step",
+        "lr_resume_warmup_start_lr",
+        "grpo_mode",
+        "per_mu_reward_scale",
+        "entropy_coef_end",
+        "entropy_schedule_start_fraction",
+        "distill_teacher_checkpoint",
+        "distill_coef",
+        "distill_decay_steps",
+        "distill_decay_start_steps",
+        "distill_schedule_floor",
+        "distill_teacher_steps",
+        "distill_stop_after_teacher",
+        "distill_epochs",
+        "distill_value_coef",
+        "distill_value_follow_policy_schedule",
+        "model_critic_channels",
+        "model_kernel_size",
+        "model_global_context",
+        "model_grid_attention",
+    }
+)
+
+
+def _load_migrated_saved_config(run_dir: Path) -> dict[str, Any]:
+    """Load saved config.json, migrating compatible pre-refactor RoPE configs."""
+    path = run_dir / "config.json"
+    if not path.exists():
+        raise FileNotFoundError(f"saved config not found: {path}")
+    raw = json.loads(path.read_text())
+    if not isinstance(raw, dict):
+        raise ValueError(f"saved config must be an object: {path}")
+    migrated = _migrate_legacy_saved_config(raw)
+    unknown = sorted(set(migrated) - set(DEFAULT_CONFIG))
+    if unknown:
+        raise ValueError(f"unknown saved config keys: {', '.join(unknown)}")
+    return migrated
+
+
+def _migrate_legacy_saved_config(raw: Mapping[str, Any]) -> dict[str, Any]:
+    is_legacy = bool(set(raw) & _LEGACY_INERT_CONFIG_KEYS)
+    if raw.get("proximal_ewma"):
+        raise ValueError("cannot resume legacy run with proximal_ewma enabled")
+    lr_schedule = raw.get("lr_schedule", "cosine" if is_legacy else "power")
+    if lr_schedule != "power":
+        raise ValueError(f"cannot resume legacy run with lr_schedule={lr_schedule!r}")
+    if raw.get("lr_warmup"):
+        raise ValueError("cannot resume legacy run with lr_warmup enabled")
+    if int(raw.get("lr_resume_warmup_steps") or 0) > 0:
+        raise ValueError("cannot resume legacy run with lr_resume_warmup_steps > 0")
+    per_mu = raw.get("per_mu_reward_scale", False if is_legacy else True)
+    if raw.get("reward_scale", True) and per_mu is False:
+        raise ValueError("cannot resume legacy run with scalar reward scaling")
+    grpo_mode = raw.get("grpo_mode", "std" if is_legacy else "max_rel")
+    if (
+        grpo_mode != "max_rel"
+        and float(raw.get("grpo_weight", 0.0)) > 0.0
+        and int(raw.get("seed_group_size", 1)) > 1
+    ):
+        raise ValueError(f"cannot resume legacy run with grpo_mode={grpo_mode!r}")
+    if raw.get("entropy_coef_end") is not None:
+        raise ValueError("cannot resume legacy run with linear entropy_coef_end schedule")
+    if float(raw.get("entropy_schedule_start_fraction") or 0.0) > 0.0:
+        raise ValueError("cannot resume legacy run with entropy_schedule_start_fraction > 0")
+    if (
+        raw.get("distill_teacher_checkpoint") is not None
+        or float(raw.get("distill_coef") or 0.0) > 0.0
+        or float(raw.get("distill_value_coef") or 0.0) > 0.0
+        or int(raw.get("distill_teacher_steps") or 0) > 0
+    ):
+        raise ValueError("cannot resume legacy run with distillation enabled")
+    if int(raw.get("model_token_heads", 0) or 0) <= 0:
+        raise ValueError("cannot resume legacy non-token (ConvNeXt) run")
+    critic_channels = int(raw.get("model_critic_channels") or 0)
+    if critic_channels not in (0, int(raw.get("model_channels", DEFAULT_CONFIG["model_channels"]))):
+        raise ValueError(f"cannot resume legacy run with model_critic_channels={critic_channels}")
+    return {key: value for key, value in raw.items() if key not in _LEGACY_INERT_CONFIG_KEYS}
 
 
 class PerMURewardScaler:
@@ -1484,14 +1573,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     config_path = cli.pop("config", None)
     stop_after_steps = cli.pop("stop_after_steps", None)
     resume_dir = cli.pop("resume_dir", None)
-    config = resolve_config(
-        DEFAULT_CONFIG,
-        cli_values=cli,
-        config_path=config_path,
-        resume_dir=resume_dir,
-        allowed_resume_override_keys=RESUME_ALLOWED_OVERRIDE_KEYS,
-        path_keys=("artifact_dir",),
-    )
+    if resume_dir is not None:
+        saved = _load_migrated_saved_config(resume_dir)
+        file_overrides = (
+            load_toml_config(config_path, defaults=DEFAULT_CONFIG)
+            if config_path is not None
+            else {}
+        )
+        disallowed = sorted((set(file_overrides) | set(cli)) - RESUME_ALLOWED_OVERRIDE_KEYS)
+        if disallowed:
+            raise ValueError(
+                "resume only allows approved training overrides; disallowed keys: "
+                + ", ".join(disallowed)
+            )
+        base_defaults = {**DEFAULT_CONFIG, **saved}
+        config = resolve_config(
+            base_defaults,
+            cli_values=cli,
+            config_path=config_path,
+            resume_dir=None,
+            allowed_resume_override_keys=RESUME_ALLOWED_OVERRIDE_KEYS,
+            path_keys=("artifact_dir",),
+        )
+    else:
+        config = resolve_config(
+            DEFAULT_CONFIG,
+            cli_values=cli,
+            config_path=config_path,
+            resume_dir=None,
+            allowed_resume_override_keys=RESUME_ALLOWED_OVERRIDE_KEYS,
+            path_keys=("artifact_dir",),
+        )
     config["resume_dir"] = resume_dir
     config["stop_after_steps"] = stop_after_steps
     if stop_after_steps is not None and not 0 < stop_after_steps <= config["total_steps"]:
