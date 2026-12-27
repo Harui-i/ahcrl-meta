@@ -1,13 +1,21 @@
 .DEFAULT_GOAL := help
 
 .PHONY: help ruff ruff-fix format format-check pyright test rust-format-check \
-	rust-clippy rust-test rust-check contest-check check contest-init
+	rust-clippy rust-test rust-check contest-check contest-fast contest-tools check contest-init
 
 help: ## 利用可能なコマンドを表示する
 	@awk 'BEGIN {FS = ":.*##"} /^[a-zA-Z0-9_-]+:.*##/ {printf "%-14s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
-contest-init: ## 新しいAHCの共通ディレクトリと設定雛形を作る
-	@python3 scripts/contest_init.py "$(if $(CONTEST),$(CONTEST),$(word 2,$(MAKECMDGOALS)))" $(if $(TOOLS_URL),--tools-url "$(TOOLS_URL)",)
+contest-init: ## 新しいAHCの共通ディレクトリと設定雛形を作る (TEMPLATE=grid|set|mlp INTERACTIVE=1)
+	@python3 scripts/contest_init.py "$(if $(CONTEST),$(CONTEST),$(word 2,$(MAKECMDGOALS)))" \
+		$(if $(TOOLS_URL),--tools-url "$(TOOLS_URL)",) \
+		$(if $(TEMPLATE),--template "$(TEMPLATE)",) \
+		$(if $(INTERACTIVE),--interactive,)
+
+contest-tools: ## 公式toolsを取得・releaseビルド・seed 0..99生成まで一括実行する
+	@python3 scripts/contest_init.py "$(if $(CONTEST),$(CONTEST),$(word 2,$(MAKECMDGOALS)))" \
+		$(if $(TOOLS_URL),--tools-url "$(TOOLS_URL)",) \
+		--setup-tools
 
 # `make contest-init ahc068` や `make contest-init c-league2026-2-open` の
 # コンテストIDを make の独立したゴールとして扱うための no-op パターンゴール。
@@ -57,5 +65,18 @@ contest-check: ## 指定AHCのrl-toolsを検証する。例: make contest-check 
 	cargo fmt --check --manifest-path contests/$(CONTEST)/rl-tools/Cargo.toml
 	cargo clippy --manifest-path contests/$(CONTEST)/rl-tools/Cargo.toml --all-targets --no-deps -- -D warnings
 	cargo test --manifest-path contests/$(CONTEST)/rl-tools/Cargo.toml
+
+contest-fast: ## 指定AHCだけ高速にlint/型検査/Rustテストを実行する。例: make contest-fast CONTEST=ahc-076
+	@test -n "$(CONTEST)" || (echo "CONTEST is required, e.g. CONTEST=ahc-076" >&2; exit 2)
+	@SLUG="$$(python3 -c 'import sys; from scripts.contest_init import normalize_contest; print(normalize_contest(sys.argv[1])[0])' "$(CONTEST)")"; \
+	uv run ruff check "src/ahcrl/contests/$${SLUG}" "contests/$(CONTEST)/scripts" && \
+	uv run pyright "src/ahcrl/contests/$${SLUG}" "contests/$(CONTEST)/scripts" && \
+	if [ -f "contests/$(CONTEST)/tools/Cargo.toml" ]; then \
+		cargo fmt --check --manifest-path "contests/$(CONTEST)/rl-tools/Cargo.toml" && \
+		cargo clippy --manifest-path "contests/$(CONTEST)/rl-tools/Cargo.toml" --all-targets --no-deps -- -D warnings && \
+		cargo test --manifest-path "contests/$(CONTEST)/rl-tools/Cargo.toml"; \
+	else \
+		echo "skipping rl-tools cargo check: contests/$(CONTEST)/tools/Cargo.toml not present yet"; \
+	fi
 
 check: ruff format-check pyright test rust-check ## lint・format・型検査・テストを一括実行する

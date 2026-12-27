@@ -220,11 +220,17 @@ def test_trainer_seed_paths_with_fake_env(contest: str) -> None:
 def test_contest_template_demonstrates_seed_lifecycle() -> None:
     files = starter_files("ahc099", "ahc-099")
     template = files["src/ahcrl/contests/ahc099/train_ppo.py"]
+    assert "from ahcrl.training import run_ppo" in template
+    assert "run_ppo(" in template
+
+    trainer_source = (
+        Path(__file__).resolve().parents[3] / "src" / "ahcrl" / "training" / "trainer.py"
+    ).read_text(encoding="utf-8")
     for snippet in [
         "TrainingSeedCursor.from_checkpoint",
-        "cursor.allocate_block(args.num_envs)",
-        "cursor.state_dict()",
+        "seed_cursor.allocate_block(args.num_envs)",
+        "seed_cursor.state_dict()",
         "train/next_seed_start",
         "result.done.any()",
     ]:
-        assert snippet in template
+        assert snippet in trainer_source
