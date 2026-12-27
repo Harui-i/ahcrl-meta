@@ -441,7 +441,12 @@ def run_ppo(
         if checkpoint.extras.get("best_eval_score") is not None:
             best_eval_score = float(checkpoint.extras["best_eval_score"])
         if device.type == "cuda" and checkpoint.extras.get("cuda_rng") is not None:
-            torch.cuda.set_rng_state_all(checkpoint.extras["cuda_rng"])
+            torch.cuda.set_rng_state_all(
+                [
+                    state.to(device="cpu", dtype=torch.uint8)
+                    for state in checkpoint.extras["cuda_rng"]
+                ]
+            )
 
     def make_env(num_envs: int, seed_start: int, seed_stride: int) -> Any:
         if env_factory is not None:

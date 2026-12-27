@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pytest
 import torch
 
 from ahcrl.envs.rust_vec_env import StepResult, TensorSpec
@@ -372,3 +373,61 @@ def test_run_ppo_adamw_resume_applies_overridden_lr(tmp_path: Path) -> None:
     )
     assert resumed_payload["config"]["lr"] == 0.0002
     assert all(group["lr"] == 0.0002 for group in resumed_payload["optimizer"]["param_groups"])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_run_ppo_cuda_resume_restores_cuda_rng_state(tmp_path: Path) -> None:
+    def make_model(args: argparse.Namespace) -> MLPActorCritic:
+        return MLPActorCritic(
+            obs_dim=6,
+            action_dim=4,
+            channels=int(args.model_channels),
+            blocks=int(args.model_blocks),
+        )
+
+    def make_env(
+        num_envs: int, seed_start: int, seed_stride: int, _args: argparse.Namespace
+    ) -> _DummyVecEnv:
+        return _DummyVecEnv(num_envs, seed_start, seed_stride)
+
+    defaults: dict[str, Any] = {
+        "artifact_dir": tmp_path / "ppo_cuda",
+        "model_channels": 16,
+        "model_blocks": 1,
+    }
+    run_dir = run_ppo(
+        model_factory=make_model,
+        env_factory=make_env,
+        contest_defaults=defaults,
+        argv=[
+            "--device",
+            "cuda",
+            "--no-compile",
+            "--num-envs",
+            "2",
+            "--rollout-steps",
+            "4",
+            "--total-steps",
+            "8",
+            "--minibatch-size",
+            "4",
+            "--no-eval-enabled",
+            "--no-wandb",
+        ],
+    )
+    resumed_dir = run_ppo(
+        model_factory=make_model,
+        env_factory=make_env,
+        contest_defaults=defaults,
+        argv=[
+            "--resume-dir",
+            str(run_dir),
+            "--device",
+            "cuda",
+            "--no-compile",
+            "--total-steps",
+            "16",
+            "--no-wandb",
+        ],
+    )
+    assert resumed_dir == run_dir
