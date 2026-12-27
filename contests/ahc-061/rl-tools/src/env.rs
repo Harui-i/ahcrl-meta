@@ -13,7 +13,6 @@ const MAX_PLAYERS: usize = 8;
 const MAX_LEVEL: usize = 5;
 const ORACLE_PARAMS_PER_PLAYER: usize = 5;
 const PLAYER_AGG_FEATURES: usize = 4;
-const NUM_PLANES: usize = 154;
 const NUM_SPATIAL_PLANES: usize = 64;
 const NUM_SCALARS: usize = 87;
 const ACTION_FEATURE_DIM: usize = 17;
@@ -34,24 +33,6 @@ const SCALAR_POS0_X_NORM: usize =
     SCALAR_ORACLE_PARAM_START + MAX_PLAYERS * ORACLE_PARAMS_PER_PLAYER;
 const SCALAR_POS0_Y_NORM: usize = SCALAR_POS0_X_NORM + 1;
 const SCALAR_PLAYER_AGG_START: usize = SCALAR_POS0_Y_NORM + 1;
-const PLANE_M: usize = 24;
-const PLANE_U: usize = 25;
-const PLANE_SCORE_RATIO: usize = 26;
-const PLANE_SCORE_DIFF: usize = 27;
-const PLANE_LEGAL_MASK: usize = 28;
-const PLANE_PLAYER_SCORE_START: usize = 29;
-const PLANE_ORACLE_PARAM_START: usize = PLANE_PLAYER_SCORE_START + MAX_PLAYERS;
-const PLANE_COMP_START: usize = PLANE_ORACLE_PARAM_START + MAX_PLAYERS * ORACLE_PARAMS_PER_PLAYER;
-const PLANE_REACH_START: usize = PLANE_COMP_START + MAX_PLAYERS;
-const PLANE_NEXT_GREEDY_START: usize = PLANE_REACH_START + MAX_PLAYERS;
-const PLANE_DIST_OWNER_START: usize = PLANE_NEXT_GREEDY_START + MAX_PLAYERS;
-const PLANE_DIST_COMP_START: usize = PLANE_DIST_OWNER_START + MAX_PLAYERS;
-const PLANE_DIST_CENTER: usize = PLANE_DIST_COMP_START + MAX_PLAYERS;
-const PLANE_X_NORM: usize = PLANE_DIST_CENTER + 1;
-const PLANE_Y_NORM: usize = PLANE_X_NORM + 1;
-const PLANE_POS0_X_NORM: usize = PLANE_Y_NORM + 1;
-const PLANE_POS0_Y_NORM: usize = PLANE_POS0_X_NORM + 1;
-const PLANE_PLAYER_AGG_START: usize = PLANE_POS0_Y_NORM + 1;
 const PLAYER_AGG_OWNER_LEVEL_SUM: usize = 0;
 const PLAYER_AGG_OWNER_LEVEL_VALUE_SUM: usize = 1;
 const PLAYER_AGG_COMP_LEVEL_SUM: usize = 2;
@@ -86,17 +67,6 @@ fn set_plane_idx(plane_bytes: &mut [u8], idx: usize, value: f32) {
 
 fn set_plane(plane_bytes: &mut [u8], plane: usize, x: usize, y: usize, value: f32) {
     set_plane_idx(plane_bytes, plane_idx(plane, x, y), value);
-}
-
-fn fill_plane(plane_bytes: &mut [u8], plane: usize, value: f32) {
-    let bits = f32_to_f16_bits(value).to_le_bytes();
-    let start = plane * BOARD_SIZE * BOARD_SIZE * std::mem::size_of::<u16>();
-    let end = start + BOARD_SIZE * BOARD_SIZE * std::mem::size_of::<u16>();
-    let (chunks, remainder) = plane_bytes[start..end].as_chunks_mut::<2>();
-    debug_assert!(remainder.is_empty());
-    for chunk in chunks {
-        chunk.copy_from_slice(&bits);
-    }
 }
 
 fn set_scalar(scalar_bytes: &mut [u8], idx: usize, value: f32) {
@@ -220,7 +190,6 @@ fn dist_to_sources(sources: &BoolBoard) -> FloatBoard {
 }
 
 pub(crate) struct EncodedSlot {
-    pub(crate) compact: bool,
     pub(crate) plane_bytes: Vec<u8>,
     pub(crate) scalar_bytes: Vec<u8>,
     pub(crate) action_feature_bytes: Vec<u8>,
@@ -229,23 +198,10 @@ pub(crate) struct EncodedSlot {
 }
 
 impl EncodedSlot {
-    pub(crate) fn new(compact: bool) -> Self {
-        let plane_count = if compact {
-            NUM_SPATIAL_PLANES
-        } else {
-            NUM_PLANES
-        };
+    pub(crate) fn new() -> Self {
         Self {
-            compact,
-            plane_bytes: vec![0_u8; plane_count * BOARD_CELLS * std::mem::size_of::<u16>()],
-            scalar_bytes: vec![
-                0_u8;
-                if compact {
-                    NUM_SCALARS * std::mem::size_of::<u16>()
-                } else {
-                    0
-                }
-            ],
+            plane_bytes: vec![0_u8; NUM_SPATIAL_PLANES * BOARD_CELLS * std::mem::size_of::<u16>()],
+            scalar_bytes: vec![0_u8; NUM_SCALARS * std::mem::size_of::<u16>()],
             action_feature_bytes: vec![
                 0_u8;
                 ACTION_FEATURE_DIM * BOARD_CELLS * std::mem::size_of::<u16>()
@@ -262,7 +218,6 @@ impl EncodedSlot {
 }
 
 pub(crate) fn encode_slot_into(slot: &EnvSlot, out: &mut EncodedSlot) {
-    let compact = out.compact;
     out.plane_bytes.fill(0);
     out.scalar_bytes.fill(0);
     out.action_feature_bytes.fill(0);
@@ -353,19 +308,11 @@ pub(crate) fn encode_slot_into(slot: &EnvSlot, out: &mut EncodedSlot) {
     let score_ratio = player0_score / max_ai_score.max(1.0);
     let score_diff = (player0_score - max_ai_score) / total_capacity;
 
-    if compact {
-        set_scalar(scalar_bytes, SCALAR_TURN, turn_val);
-        set_scalar(scalar_bytes, SCALAR_M, m_val);
-        set_scalar(scalar_bytes, SCALAR_U, u_val);
-        set_scalar(scalar_bytes, SCALAR_SCORE_RATIO, score_ratio);
-        set_scalar(scalar_bytes, SCALAR_SCORE_DIFF, score_diff);
-    } else {
-        fill_plane(plane_bytes, 23, turn_val);
-        fill_plane(plane_bytes, PLANE_M, m_val);
-        fill_plane(plane_bytes, PLANE_U, u_val);
-        fill_plane(plane_bytes, PLANE_SCORE_RATIO, score_ratio);
-        fill_plane(plane_bytes, PLANE_SCORE_DIFF, score_diff);
-    }
+    set_scalar(scalar_bytes, SCALAR_TURN, turn_val);
+    set_scalar(scalar_bytes, SCALAR_M, m_val);
+    set_scalar(scalar_bytes, SCALAR_U, u_val);
+    set_scalar(scalar_bytes, SCALAR_SCORE_RATIO, score_ratio);
+    set_scalar(scalar_bytes, SCALAR_SCORE_DIFF, score_diff);
 
     let occupied_pos_bits =
         slot.state
@@ -419,16 +366,11 @@ pub(crate) fn encode_slot_into(slot: &EnvSlot, out: &mut EncodedSlot) {
     for (idx, &ok) in reach[0].0.iter().enumerate() {
         out.mask[idx] = if ok { 1 } else { 0 };
     }
-    let legal_mask_plane = if compact {
-        SPATIAL_LEGAL_MASK
-    } else {
-        PLANE_LEGAL_MASK
-    };
     for x in 0..BOARD_SIZE {
         for y in 0..BOARD_SIZE {
             set_plane(
                 plane_bytes,
-                legal_mask_plane,
+                SPATIAL_LEGAL_MASK,
                 x,
                 y,
                 out.mask[x * BOARD_SIZE + y] as f32,
@@ -445,24 +387,12 @@ pub(crate) fn encode_slot_into(slot: &EnvSlot, out: &mut EncodedSlot) {
         let mapped_player = player_map[player];
         if mapped_player < MAX_PLAYERS {
             let norm_score = scores[player] / total_capacity;
-            if compact {
-                set_scalar(
-                    scalar_bytes,
-                    SCALAR_PLAYER_SCORE_START + mapped_player,
-                    norm_score,
-                );
-            } else {
-                fill_plane(
-                    plane_bytes,
-                    PLANE_PLAYER_SCORE_START + mapped_player,
-                    norm_score,
-                );
-            }
-            let param_start = if compact {
-                SCALAR_ORACLE_PARAM_START + mapped_player * ORACLE_PARAMS_PER_PLAYER
-            } else {
-                PLANE_ORACLE_PARAM_START + mapped_player * ORACLE_PARAMS_PER_PLAYER
-            };
+            set_scalar(
+                scalar_bytes,
+                SCALAR_PLAYER_SCORE_START + mapped_player,
+                norm_score,
+            );
+            let param_start = SCALAR_ORACLE_PARAM_START + mapped_player * ORACLE_PARAMS_PER_PLAYER;
             for param_idx in 0..ORACLE_PARAMS_PER_PLAYER {
                 let posterior_value = if player > 0 {
                     let mean = posterior_means[player - 1];
@@ -489,11 +419,7 @@ pub(crate) fn encode_slot_into(slot: &EnvSlot, out: &mut EncodedSlot) {
                 } else {
                     0.0
                 };
-                if compact {
-                    set_scalar(scalar_bytes, param_start + param_idx, posterior_value);
-                } else {
-                    fill_plane(plane_bytes, param_start + param_idx, posterior_value);
-                }
+                set_scalar(scalar_bytes, param_start + param_idx, posterior_value);
                 let feature_idx = mapped_player * ORACLE_PARAMS_PER_PLAYER + param_idx;
                 let feature_offset = feature_idx * std::mem::size_of::<u16>();
                 critic_oracle_bytes[feature_offset..feature_offset + 2]
@@ -501,32 +427,6 @@ pub(crate) fn encode_slot_into(slot: &EnvSlot, out: &mut EncodedSlot) {
             }
         }
     }
-
-    let comp_start = if compact {
-        SPATIAL_COMP_START
-    } else {
-        PLANE_COMP_START
-    };
-    let reach_start = if compact {
-        SPATIAL_REACH_START
-    } else {
-        PLANE_REACH_START
-    };
-    let next_greedy_start = if compact {
-        SPATIAL_NEXT_GREEDY_START
-    } else {
-        PLANE_NEXT_GREEDY_START
-    };
-    let dist_owner_start = if compact {
-        SPATIAL_DIST_OWNER_START
-    } else {
-        PLANE_DIST_OWNER_START
-    };
-    let dist_comp_start = if compact {
-        SPATIAL_DIST_COMP_START
-    } else {
-        PLANE_DIST_COMP_START
-    };
 
     for player in 0..slot.input.M {
         let mapped_player = player_map[player];
@@ -538,21 +438,21 @@ pub(crate) fn encode_slot_into(slot: &EnvSlot, out: &mut EncodedSlot) {
             let y = idx % BOARD_SIZE;
             set_plane(
                 plane_bytes,
-                comp_start + mapped_player,
+                SPATIAL_COMP_START + mapped_player,
                 x,
                 y,
                 comp_masks[player][idx] as u8 as f32,
             );
             set_plane(
                 plane_bytes,
-                reach_start + mapped_player,
+                SPATIAL_REACH_START + mapped_player,
                 x,
                 y,
                 reach[player].0[idx] as u8 as f32,
             );
             set_plane(
                 plane_bytes,
-                next_greedy_start + mapped_player,
+                SPATIAL_NEXT_GREEDY_START + mapped_player,
                 x,
                 y,
                 next_move_planes[player][idx],
@@ -572,14 +472,14 @@ pub(crate) fn encode_slot_into(slot: &EnvSlot, out: &mut EncodedSlot) {
             let y = idx % BOARD_SIZE;
             set_plane(
                 plane_bytes,
-                dist_owner_start + mapped_player,
+                SPATIAL_DIST_OWNER_START + mapped_player,
                 x,
                 y,
                 dist_owner[idx],
             );
             set_plane(
                 plane_bytes,
-                dist_comp_start + mapped_player,
+                SPATIAL_DIST_COMP_START + mapped_player,
                 x,
                 y,
                 dist_comp[idx],
@@ -606,91 +506,41 @@ pub(crate) fn encode_slot_into(slot: &EnvSlot, out: &mut EncodedSlot) {
         }
 
         let level_capacity = (BOARD_SIZE * BOARD_SIZE * slot.input.U.max(1)) as f32;
-        if compact {
-            let agg_start = SCALAR_PLAYER_AGG_START + mapped_player * PLAYER_AGG_FEATURES;
-            set_scalar(
-                scalar_bytes,
-                agg_start + PLAYER_AGG_OWNER_LEVEL_SUM,
-                owner_level_sum / level_capacity.max(1.0),
-            );
-            set_scalar(
-                scalar_bytes,
-                agg_start + PLAYER_AGG_OWNER_LEVEL_VALUE_SUM,
-                owner_level_value_sum / total_capacity,
-            );
-            set_scalar(
-                scalar_bytes,
-                agg_start + PLAYER_AGG_COMP_LEVEL_SUM,
-                comp_level_sum / level_capacity.max(1.0),
-            );
-            set_scalar(
-                scalar_bytes,
-                agg_start + PLAYER_AGG_COMP_LEVEL_VALUE_SUM,
-                comp_level_value_sum / total_capacity,
-            );
-        } else {
-            let agg_start = PLANE_PLAYER_AGG_START + mapped_player * PLAYER_AGG_FEATURES;
-            fill_plane(
-                plane_bytes,
-                agg_start + PLAYER_AGG_OWNER_LEVEL_SUM,
-                owner_level_sum / level_capacity.max(1.0),
-            );
-            fill_plane(
-                plane_bytes,
-                agg_start + PLAYER_AGG_OWNER_LEVEL_VALUE_SUM,
-                owner_level_value_sum / total_capacity,
-            );
-            fill_plane(
-                plane_bytes,
-                agg_start + PLAYER_AGG_COMP_LEVEL_SUM,
-                comp_level_sum / level_capacity.max(1.0),
-            );
-            fill_plane(
-                plane_bytes,
-                agg_start + PLAYER_AGG_COMP_LEVEL_VALUE_SUM,
-                comp_level_value_sum / total_capacity,
-            );
-        }
+        let agg_start = SCALAR_PLAYER_AGG_START + mapped_player * PLAYER_AGG_FEATURES;
+        set_scalar(
+            scalar_bytes,
+            agg_start + PLAYER_AGG_OWNER_LEVEL_SUM,
+            owner_level_sum / level_capacity.max(1.0),
+        );
+        set_scalar(
+            scalar_bytes,
+            agg_start + PLAYER_AGG_OWNER_LEVEL_VALUE_SUM,
+            owner_level_value_sum / total_capacity,
+        );
+        set_scalar(
+            scalar_bytes,
+            agg_start + PLAYER_AGG_COMP_LEVEL_SUM,
+            comp_level_sum / level_capacity.max(1.0),
+        );
+        set_scalar(
+            scalar_bytes,
+            agg_start + PLAYER_AGG_COMP_LEVEL_VALUE_SUM,
+            comp_level_value_sum / total_capacity,
+        );
     }
 
     let (pos0_x, pos0_y) = slot.state.pos[0];
     let inv_board_span = 1.0_f32 / (BOARD_SIZE - 1) as f32;
-    if compact {
-        set_scalar(
-            scalar_bytes,
-            SCALAR_POS0_X_NORM,
-            pos0_x as f32 * inv_board_span,
-        );
-        set_scalar(
-            scalar_bytes,
-            SCALAR_POS0_Y_NORM,
-            pos0_y as f32 * inv_board_span,
-        );
-    } else {
-        for x in 0..BOARD_SIZE {
-            for y in 0..BOARD_SIZE {
-                let dx = (x as f32 - 4.5).abs();
-                let dy = (y as f32 - 4.5).abs();
-                set_plane(plane_bytes, PLANE_DIST_CENTER, x, y, (dx + dy) / 9.0);
-                set_plane(plane_bytes, PLANE_X_NORM, x, y, x as f32 * inv_board_span);
-                set_plane(plane_bytes, PLANE_Y_NORM, x, y, y as f32 * inv_board_span);
-                set_plane(
-                    plane_bytes,
-                    PLANE_POS0_X_NORM,
-                    x,
-                    y,
-                    pos0_x as f32 * inv_board_span,
-                );
-                set_plane(
-                    plane_bytes,
-                    PLANE_POS0_Y_NORM,
-                    x,
-                    y,
-                    pos0_y as f32 * inv_board_span,
-                );
-            }
-        }
-    }
+    set_scalar(
+        scalar_bytes,
+        SCALAR_POS0_X_NORM,
+        pos0_x as f32 * inv_board_span,
+    );
+    set_scalar(
+        scalar_bytes,
+        SCALAR_POS0_Y_NORM,
+        pos0_y as f32 * inv_board_span,
+    );
 
     let top1_player = if num_enemies > 0 { enemy_order[0] } else { 0 };
     let second_ai_score = if num_enemies > 1 {
@@ -873,7 +723,6 @@ pub struct Ahc061Config {
     pub fixed_u: Option<usize>,
     pub pf_particles: usize,
     pub seed_group_size: u64,
-    pub compact_obs: bool,
 }
 
 impl Default for Ahc061Config {
@@ -883,7 +732,6 @@ impl Default for Ahc061Config {
             fixed_u: None,
             pf_particles: DEFAULT_PF_PARTICLES,
             seed_group_size: 1,
-            compact_obs: false,
         }
     }
 }
@@ -925,8 +773,9 @@ impl EnvFactory for Ahc061Factory {
     }
 
     fn spec(&self) -> EnvSpec {
-        let mut observations = if self.config.compact_obs {
-            vec![
+        EnvSpec {
+            protocol_version: PROTOCOL_VERSION,
+            observations: vec![
                 TensorSpec {
                     name: "spatial_planes".to_owned(),
                     dtype: DType::F16,
@@ -937,34 +786,22 @@ impl EnvFactory for Ahc061Factory {
                     dtype: DType::F16,
                     shape: vec![NUM_SCALARS],
                 },
-            ]
-        } else {
-            vec![TensorSpec {
-                name: "planes".to_owned(),
-                dtype: DType::F16,
-                shape: vec![NUM_PLANES, BOARD_SIZE, BOARD_SIZE],
-            }]
-        };
-        observations.extend([
-            TensorSpec {
-                name: "action_features".to_owned(),
-                dtype: DType::F16,
-                shape: vec![ACTION_FEATURE_DIM, BOARD_SIZE, BOARD_SIZE],
-            },
-            TensorSpec {
-                name: "mask".to_owned(),
-                dtype: DType::U8,
-                shape: vec![BOARD_CELLS],
-            },
-            TensorSpec {
-                name: "critic_oracle".to_owned(),
-                dtype: DType::F16,
-                shape: vec![MAX_PLAYERS, ORACLE_PARAMS_PER_PLAYER],
-            },
-        ]);
-        EnvSpec {
-            protocol_version: PROTOCOL_VERSION,
-            observations,
+                TensorSpec {
+                    name: "action_features".to_owned(),
+                    dtype: DType::F16,
+                    shape: vec![ACTION_FEATURE_DIM, BOARD_SIZE, BOARD_SIZE],
+                },
+                TensorSpec {
+                    name: "mask".to_owned(),
+                    dtype: DType::U8,
+                    shape: vec![BOARD_CELLS],
+                },
+                TensorSpec {
+                    name: "critic_oracle".to_owned(),
+                    dtype: DType::F16,
+                    shape: vec![MAX_PLAYERS, ORACLE_PARAMS_PER_PLAYER],
+                },
+            ],
             metrics: vec![],
         }
     }
@@ -973,21 +810,16 @@ impl EnvFactory for Ahc061Factory {
         // Callers using seed_group_size > 1 must align seed_start to a multiple of
         // seed_group_size with seed_stride == 1 so each consecutive group shares one input.
         let group = self.config.seed_group_size.max(1);
-        Ok(EnvSlot::from_seed_with_options(
+        Ok(EnvSlot::from_seed_with_pf(
             seed / group,
             self.config.fixed_m,
             self.config.fixed_u,
             self.config.pf_particles,
-            self.config.compact_obs,
         ))
     }
 }
 
 impl ContestEnv for EnvSlot {
-    fn fork_for_search(&self) -> Result<Self, String> {
-        Ok(self.fork_for_pf_search())
-    }
-
     fn validate_action(&self, action: u32) -> Result<(), String> {
         let action = action as usize;
         if self.done {
@@ -1033,7 +865,7 @@ impl ContestEnv for EnvSlot {
             .as_ref()
             .expect("observation cache is initialized");
         match name {
-            "planes" | "spatial_planes" => {
+            "spatial_planes" => {
                 if destination.len() != encoded.plane_bytes.len() {
                     return Err(format!(
                         "{name} destination has {} bytes, expected {}",

@@ -135,15 +135,6 @@ class TokenPolicy(nn.Module):
         grid = cells.transpose(1, 2).reshape(x.shape[0], -1, BOARD_SIZE, BOARD_SIZE)
         return self.head(grid, x, action_features)
 
-    @torch.no_grad()
-    def trunk_feature_norm_stats(self, x: torch.Tensor) -> dict[str, float]:
-        norm = self.backbone(x)[:, :CELL_COUNT].float().norm(dim=-1)
-        return {
-            "trunk_feature_norm_mean": float(norm.mean()),
-            "trunk_feature_norm_std": float(norm.std(unbiased=False)),
-            "trunk_feature_norm_max": float(norm.max()),
-        }
-
 
 class TokenValue(nn.Module):
     def __init__(self, width: int, blocks: int, heads: int) -> None:

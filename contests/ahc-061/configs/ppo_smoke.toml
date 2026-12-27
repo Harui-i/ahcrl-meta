@@ -1,8 +1,8 @@
 [training]
-optimizer = "adamw"
+optimizer = "modula"
 weight_decay = 0.0
 modula_momentum = 0.95
-modula_nesterov = false
+modula_nesterov = true
 modula_diagnostics_interval = 100
 modula_initialize = true
 modula_project = false
@@ -12,30 +12,31 @@ total_steps = 128
 rollout_steps = 64
 seed_start = 0
 seed_stride = 1
+seed_group_size = 1
 device = "cpu"
 compile = false
 artifact_dir = "contests/ahc-061/artifacts/ppo"
 checkpoint_interval_updates = 1
 
 [ppo]
-lr = 0.0003
-gamma = 0.995
+lr = 0.00088296365
+gamma = 1.0
 gae_lambda = 0.95
 clip = 0.2
-epochs = 4
-minibatch_size = 1024
-entropy_coef = 0.01
+epochs = 1
+minibatch_size = 128
+entropy_coef = 0.00005
 value_coef = 0.5
 max_grad_norm = 0.5
-proximal_ewma = false
-proximal_ewma_com = 256.0
 reward_scale = true
-per_mu_reward_scale = true
+per_step_adv_norm = true
+grpo_weight = 0.0
 obs_norm = true
 
 [model]
-channels = 64
-blocks = 4
+channels = 8
+blocks = 1
+token_heads = 2
 
 [contest]
 fixed_m = 4

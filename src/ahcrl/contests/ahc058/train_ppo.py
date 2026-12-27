@@ -17,7 +17,6 @@ from torch.distributions import Categorical
 
 from ahcrl.contests.ahc058.encoder import ACTION_COUNT, EPISODE_STEPS, NUM_FEATURES
 from ahcrl.contests.ahc058.model import PPOModel
-from ahcrl.contests.ahc061.train_ppo import ProximalPolicyEWMA
 from ahcrl.envs import RustVecEnv, cargo_server_command
 from ahcrl.training import (
     ENTROPY_CONFIG_DEFAULTS,
@@ -26,6 +25,7 @@ from ahcrl.training import (
     FP32MasterWeights,
     HybridModularOptimizer,
     NormalizedEntropyAccumulator,
+    PolicyEWMA,
     RolloutBuffer,
     RolloutFieldSpec,
     RunningRewardScaler,
@@ -273,7 +273,7 @@ def update_model(
     args: argparse.Namespace,
     device: torch.device,
     master: FP32MasterWeights,
-    proximal: ProximalPolicyEWMA | None,
+    proximal: PolicyEWMA | None,
     proximal_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
     entropy_coef: float | None = None,
 ) -> dict[str, float]:
@@ -347,7 +347,7 @@ def update_model(
             optimizer.step()
             master.copy_master_to_model()
             if proximal is not None:
-                proximal.update(master.parameters)
+                proximal.update(raw_model.policy)
             totals["policy_loss"] += float(result.loss.item())
             totals["value_loss"] += float(value_loss.item())
             totals["entropy"] += float(entropy.item())
@@ -483,11 +483,7 @@ def main() -> None:
     ):
         optimizer.initialize_modular_parameters()
         master.copy_master_to_model()
-    proximal = (
-        ProximalPolicyEWMA(cast(Any, raw_model), master.parameters, args.proximal_ewma_com)
-        if args.proximal_ewma
-        else None
-    )
+    proximal = PolicyEWMA(raw_model.policy, args.proximal_ewma_com) if args.proximal_ewma else None
     scaler = RunningRewardScaler() if args.reward_scale else None
     entropy_controller = build_entropy_controller(vars(args))
     global_step = update = 0
