@@ -378,6 +378,9 @@ def test_rope_export_huffman_roundtrip_and_u1m2_render() -> None:
     assert "constexpr int SEARCH_MC_SAMPLES = 6;" in rendered_mc
     assert "forward_value_orient" in rendered_mc
     assert "mc_hyb_search" in rendered_mc
+    assert "vector<int> strata(S);" in rendered_mc
+    assert "if (st.m >= 3 && st.turn == T - 1)" in rendered_mc
+    assert "vector<int> strata(S);" not in rendered
     # Ensure rotated copy runs before in-place normalization on unrotated planes.
     assert rendered_mc.index("forward_value_orient(m,p,cf,pos0,true)") < rendered_mc.index(
         "forward_value_orient(m,p,cf,pos0,false)"
